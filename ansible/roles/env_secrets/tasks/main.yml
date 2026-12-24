@@ -1,0 +1,74 @@
+---
+# Per-environment generated material in environments/<env>/.secrets, which is
+# gitignored. Created once, reused on every run. The RKE2 token too, before
+# the first node exists (tasks/rke2_token.yml).
+
+- name: Create the secrets directory
+  ansible.builtin.file:
+    path: "{{ mainbus_secrets_dir }}"
+    state: directory
+    mode: "0700"
+
+# Before anything is generated: with the environment's nodes already there,
+# a missing SSH key, RKE2 token or root CA key stops the run
+# (https://docs.hardstaq.com/mainbus/operator-records.html). The preflight of `up` and `rebuild` has read
+# them already in this run, and stopped on a problem (roles/preflight);
+# mainbus secrets-init has no preflight and reads them here, as does a run
+# whose preflight left out its secrets group: the RKE2 token below is made
+# only on a judgement of this run (env_secrets_nodes_found).
+- name: Check the files an existing environment cannot do without
+  ansible.builtin.include_tasks: records.yml
+  when: env_secrets_nodes_found is not defined
+
+- name: Stop if the nodes exist and a file they depend on is missing
+  ansible.builtin.assert:
+    that: env_secrets_records_problem | default('') | length == 0
+    fail_msg: "{{ env_secrets_records_problem }}"
+    quiet: true
+
+- name: Generate the environment SSH key
+  ansible.builtin.command:
+    cmd: >-
+      ssh-keygen -q -t ed25519 -N ''
+      -C mainbus-{{ mainbus_environment }}
+      -f {{ mainbus_ssh_key }}
+    creates: "{{ mainbus_ssh_key }}"
+
+# Before the first node, never with nodes (tasks/rke2_token.yml).
+- name: The RKE2 token
+  ansible.builtin.include_tasks: rke2_token.yml
+
+# Flux's read-only key for the platform repository (ADR-0011). Separate from
+# the node key: it is handed to the cluster, the node key never is.
+- name: Generate the Flux deploy key
+  ansible.builtin.command:
+    cmd: >-
+      ssh-keygen -q -t ed25519 -N ''
+      -C mainbus-{{ mainbus_environment }}-flux
+      -f {{ mainbus_flux_deploy_key }}
+    creates: "{{ mainbus_flux_deploy_key }}"
+
+# With two sources (ADR-0040, a code section in environment.yml) the deploy
+# key above reads the environment repository, and the code has a key of its
+# own: read-only on the code repository, titled mainbus-<env>-code (Secret
+# mainbus-code, mainbus_code.deploy_key_hint).
+- name: Generate the Flux code key
+  ansible.builtin.command:
+    cmd: >-
+      ssh-keygen -q -t ed25519 -N ''
+      -C mainbus-{{ mainbus_environment }}-code
+      -f {{ mainbus_flux_code_key }}
+    creates: "{{ mainbus_flux_code_key }}"
+
+# The environment's age key for SOPS (ADR-0003). Its public key goes into
+# .sops.yaml once; from then on every committed *.sops.yaml of the environment
+# depends on this file. Never regenerated over an existing recipient: a new
+# key cannot read what the old one encrypted. Needs workstation_tools first.
+- name: Age key and SOPS recipient
+  ansible.builtin.include_tasks: age.yml
+
+# The environment's root CA (ADR-0030): created once, the key encrypted to
+# the age key above, so after age.yml. tasks/records.yml has already decided
+# whether a missing key may be created.
+- name: Root CA outside the cluster
+  ansible.builtin.include_tasks: ca.yml

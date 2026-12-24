@@ -1,0 +1,15 @@
+---
+# The environment's AMIs of the release's OS and architecture, whatever
+# their sha256: what aws_image_judged reads. A read only.
+- name: Look up the environment's AMIs of {{ aws_image_stem }}
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DescribeImages
+    params:
+      Owner: [self]
+      Filter:
+        - {Name: "tag:mainbus/env", Value: ["{{ aws_image_env }}"]}
+        - {Name: "tag:mainbus/os", Value: ["{{ aws_image_tags['mainbus/os'] }}"]}
+        - {Name: "tag:mainbus/arch", Value: ["{{ aws_image_tags['mainbus/arch'] }}"]}
+  register: aws_image_found

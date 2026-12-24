@@ -1,0 +1,30 @@
+---
+# Alloy scrapes the MainBus UI (platform/mainbus-ui/README.md, "Metrics"):
+# its PodMonitor, after monitoring-metrics has installed the CRD. Not after
+# mainbus-ui: a PodMonitor needs no pod to exist, and the UI waits in
+# ImagePullBackOff until `mainbus up` has pushed its image. Its own
+# Kustomization so that the UI never waits for the monitoring stack.
+# Nothing depends on it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: mainbus-ui-monitoring
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: monitoring-metrics
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/mainbus-ui/monitoring
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

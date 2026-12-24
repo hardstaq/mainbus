@@ -1,0 +1,10 @@
+---
+# Alloy scrapes Forgejo (README.md, "Configuration choices", Metrics). Its own
+# Flux Kustomization, forgejo-monitoring, applies this after the monitoring
+# stack has installed the ServiceMonitor CRD, so Forgejo, and the support
+# organisation and customer repository that wait for it, never wait for the
+# monitoring stack.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - servicemonitor.yaml

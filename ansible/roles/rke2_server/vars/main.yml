@@ -1,0 +1,336 @@
+---
+# The first server in the group initialises the cluster; the rest join it by
+# its own address, not the VIP or the Load Balancer, so joining never depends
+# on either. Its address on the nodes' network (mainbus_node_ip, ADR-0038):
+# on hcloud the supervisor port is closed on the public one.
+rke2_server_first: "{{ groups['rke2_servers'] | first }}"
+rke2_server_is_first: "{{ inventory_hostname == rke2_server_first }}"
+rke2_server_join_url: "https://{{ hostvars[rke2_server_first].mainbus_node_ip }}:9345"
+# The first-server guard (ADR-0038, "First-server guard"): the first server
+# gets a config.yaml without `server:` and would initialise a new cluster.
+# That is right on a fresh cluster and on every rerun, where the first
+# server is a member already (its own etcd directory exists), but not
+# beside a running one: a first server recreated while the others run would
+# start a second cluster with the same name and addresses. So when the
+# first server has no etcd directory of its own, tasks/main.yml probes every
+# other server's supervisor port (9345) from it and looks for their etcd
+# directory, and any that answers, has one, or cannot be checked refuses
+# the run: restore or rebuild, never init. Not the environment's
+# .secrets/kubeconfig: plain mainbus down keeps .secrets/, so that file would
+# refuse every fresh cluster after a down. A rebuild of the first server
+# does not get here: rebuild.yml makes another server rke2_server_first, so
+# the rebuilt node joins. rebuild.yml passes rke2_server_first as an include_role
+# var (the peer the rebuilt node joins through), which outranks this role var;
+# that is why it works from vars/. tests/rke2_server/judgements.yml feeds it
+# fixtures shaped like the registered results: rke2_server_first_etcd (a
+# stat), rke2_server_init_probe (wait_for in a loop, failed_when false:
+# state started when the port answered) and rke2_server_init_peer_etcd
+# (stat delegated in a loop, failed_when false and ignore_unreachable: no
+# stat when the server could not be read).
+rke2_server_etcd_dir: /var/lib/rancher/rke2/server/db/etcd
+rke2_server_init_peers: "{{ groups['rke2_servers'] | reject('equalto', rke2_server_first) | list }}"
+rke2_server_init_probe_timeout: 5
+rke2_server_init_answering: >-
+  {{ rke2_server_init_probe.results | default([]) | selectattr('state', 'defined')
+     | selectattr('state', 'equalto', 'started') | map(attribute='item') | list }}
+rke2_server_init_with_etcd: >-
+  {{ rke2_server_init_peer_etcd.results | default([]) | selectattr('stat', 'defined')
+     | selectattr('stat.exists', 'defined') | selectattr('stat.exists') | map(attribute='item') | list }}
+# A server counts as checked only with both results: a probe, and a stat
+# that read the directory. Anything else (unreachable, a failed stat, no
+# result at all) is a server nobody knows the state of.
+rke2_server_init_checked: >-
+  {{ rke2_server_init_peer_etcd.results | default([]) | selectattr('stat', 'defined')
+     | selectattr('stat.exists', 'defined') | map(attribute='item')
+     | intersect(rke2_server_init_probe.results | default([]) | map(attribute='item')) | list }}
+# One line per server and reason, none while the first server has its etcd.
+rke2_server_init_refusals_text: >-
+  {%- if not (rke2_server_first_etcd.stat.exists | default(false) | bool) -%}
+  {%- for peer in rke2_server_init_peers -%}
+  {%- if peer in rke2_server_init_answering -%}
+  {{ peer }} answers on {{ hostvars[peer].mainbus_node_ip }}:9345;{%- endif -%}
+  {%- if peer in rke2_server_init_with_etcd -%}
+  {{ peer }} has an etcd directory of its own ({{ rke2_server_etcd_dir }});{%- endif -%}
+  {%- if peer not in rke2_server_init_checked -%}
+  {{ peer }} cannot be checked (unreachable, or its etcd directory could not be read);{%- endif -%}
+  {%- endfor -%}
+  {%- endif -%}
+rke2_server_init_refusals: "{{ rke2_server_init_refusals_text | default('', true) | split(';') | select | list }}"
+# The network guard (ADR-0026): a cluster's
+# service and pod CIDRs are fixed at its first start (kube-apiserver keeps
+# every ClusterIP, each node its pod range), so a server whose config.yaml
+# already names others is refused before the file is rewritten. A key the
+# file does not have is RKE2's default, which is what a cluster started
+# without it runs (local before these keys existed). No config.yaml: a new
+# server, nothing to compare; one that joins a cluster on other ranges is
+# refused by RKE2 itself. tasks/main.yml reads the file into
+# rke2_server_config_before (slurp, failed_when false, no content when
+# there is none); tests/rke2_server/judgements.yml feeds it fixtures.
+rke2_server_config_file: /etc/rancher/rke2/config.yaml
+rke2_server_config_before_values: >-
+  {{ ((rke2_server_config_before.content | b64decode | from_yaml) or {})
+     if rke2_server_config_before.content is defined else {} }}
+rke2_server_network_wanted:
+  service-cidr: "{{ mainbus_service_cidr }}"
+  cluster-cidr: "{{ mainbus_pod_cidr }}"
+rke2_server_network_running:
+  service-cidr: >-
+    {{ rke2_server_config_before_values['service-cidr'] | default(mainbus_network_defaults.service_cidr) }}
+  cluster-cidr: >-
+    {{ rke2_server_config_before_values['cluster-cidr'] | default(mainbus_network_defaults.pod_cidr) }}
+# One line per key that differs: "<key> <on the server> <asked for>".
+rke2_server_network_refusals_text: >-
+  {%- if rke2_server_config_before.content is defined -%}
+  {%- for key, wanted in rke2_server_network_wanted.items() -%}
+  {%- if rke2_server_network_running[key] | string != wanted | string -%}
+  {{ key }} is {{ rke2_server_network_running[key] }} on this server, environment.yml asks for {{ wanted }};
+  {%- endif -%}
+  {%- endfor -%}
+  {%- endif -%}
+rke2_server_network_refusals: >-
+  {{ rke2_server_network_refusals_text | default('', true) | split(';') | map('trim') | select | list }}
+rke2_server_interface: "{{ ansible_facts.default_ipv4.interface }}"
+# kube-vip's static pod (libvirt only, tasks/main.yml).
+rke2_server_kube_vip_manifest: /var/lib/rancher/rke2/agent/pod-manifests/kube-vip.yaml
+# The kubelet's resolv.conf for pods, when the inventory sets
+# mainbus_pod_nameservers.
+rke2_server_resolv_conf: /etc/rancher/rke2/resolv.conf
+# RKE2 drop-ins: config.yaml.d is merged over config.yaml, in name order
+# (k3s pkg/configfilearg). 50-cluster-access.yaml is the cluster_access
+# role's (tasks/dropin.yml), written before the first start through its
+# tasks/first_start.yml; cluster_access_dropin_dir must be this directory.
+rke2_server_dropin_dir: /etc/rancher/rke2/config.yaml.d
+rke2_server_nonroot_devices_dropin: "{{ rke2_server_dropin_dir }}/40-nonroot-devices.yaml"
+rke2_server_ip_forward_dropin: "{{ rke2_server_dropin_dir }}/45-ip-forward.yaml"
+# RKE2's own crictl on its containerd socket. `crictl info` prints the CRI
+# configuration the running containerd uses, not what is on disk.
+rke2_server_crictl: >-
+  env CONTAINER_RUNTIME_ENDPOINT=unix:///run/k3s/containerd/containerd.sock
+  /var/lib/rancher/rke2/bin/crictl
+# The image of the VPN pod (platform/wg-portal), the release file's pin by
+# digest, pulled onto every server before the pod needs it
+# (tasks/wg_portal_image.yml). mainbus test checks that the manifests run
+# exactly this.
+rke2_server_wg_portal_image: "{{ release.vpn.wg_portal.image }}"
+# Judgement on its output (rke2_server_crictl_info, registered by
+# tasks/main.yml and tasks/restart.yml): does the running containerd give
+# block devices to non-root pods? No default: a key containerd renamed fails
+# the run instead of reading as off. tests/render/render.yml feeds it
+# fixtures.
+rke2_server_nonroot_devices_running: >-
+  {{ (rke2_server_crictl_info.stdout | from_json).config.device_ownership_from_security_context | bool }}
+# Written by the RKE2 installer (RPM method on SUSE systems).
+rke2_server_repo_file: /etc/zypp/repos.d/rancher-rke2.repo
+# The running kubelet's configuration (configz, through the API server):
+# does it let pods set net.ipv4.ip_forward (templates/ip-forward.yaml.j2)?
+# allowedUnsafeSysctls is absent when empty, which reads as no.
+# tests/render/render.yml feeds it fixtures.
+rke2_server_kubelet_configz_cmd: >-
+  {{ mainbus_rke2_kubectl }} get --raw /api/v1/nodes/{{ inventory_hostname }}/proxy/configz
+rke2_server_ip_forward_running: >-
+  {{ 'net.ipv4.ip_forward' in ((rke2_server_kubelet_configz.stdout | from_json).kubeletconfig.allowedUnsafeSysctls
+                               | default([], true)) }}
+# The kubelet's image garbage collection (templates/image-gc.yaml.j2), in
+# percent of the images filesystem, and whether the running kubelet uses
+# these thresholds (configz). tests/render/render.yml feeds it fixtures.
+rke2_server_image_gc_dropin: "{{ rke2_server_dropin_dir }}/46-image-gc.yaml"
+# rke2-canal's values (templates/canal-config.yaml.j2), in RKE2's manifests
+# directory, which its deploy controller applies at the start and on change.
+rke2_server_canal_config: /var/lib/rancher/rke2/server/manifests/mainbus-canal-config.yaml
+# On hcloud, flannel's interface: the one that holds the node's
+# mainbus_node_ip, the private Network's (ADR-0038, "Network"), not the
+# default route's public one. The HelmChartConfig is one object for the
+# cluster, written alike by every server, so it cannot name one node's
+# interface: a regex of every node's private address, which flannel (iface-regex,
+# rke2-canal's flannel.regexIface) matches against each interface's IPv4
+# addresses before their names (flannel v0.28.9, pkg/ipmatch; unchanged in
+# v0.28.11).
+rke2_server_flannel_iface_regex: >-
+  ^({{ mainbus_node_ips.values() | map('regex_escape') | join('|') }})$
+rke2_server_image_gc_high: 75
+rke2_server_image_gc_low: 65
+rke2_server_image_gc_running: >-
+  {{ (rke2_server_kubelet_configz.stdout | from_json).kubeletconfig.imageGCHighThresholdPercent | default(0) | int
+       == rke2_server_image_gc_high | int
+     and (rke2_server_kubelet_configz.stdout | from_json).kubeletconfig.imageGCLowThresholdPercent | default(0) | int
+       == rke2_server_image_gc_low | int }}
+# The kubelet's reservations and memory eviction (templates/kubelet-reserves.yaml.j2),
+# from environment.yml's kubelet section (mainbus_kubelet, group_vars: the
+# values are each environment's, judged by mainbus_kubelet_problems), as the
+# kubelet's flags take them. The disk signals are not the environment's:
+# they stay what RKE2 sets (5% each, k3s defaultKubeletConfig), which the
+# flag would otherwise reset to 0, and below them the image garbage
+# collection above (75%). tests/render/render.yml feeds the judgements
+# fixtures.
+rke2_server_kubelet_reserves_dropin: "{{ rke2_server_dropin_dir }}/47-kubelet-reserves.yaml"
+rke2_server_eviction_hard_disk:
+  nodefs.available: 5%
+  imagefs.available: 5%
+rke2_server_system_reserved:
+  cpu: "{{ mainbus_kubelet.system_reserved.cpu }}"
+  memory: "{{ mainbus_kubelet.system_reserved.memory }}"
+rke2_server_kube_reserved:
+  cpu: "{{ mainbus_kubelet.kube_reserved.cpu }}"
+  memory: "{{ mainbus_kubelet.kube_reserved.memory }}"
+rke2_server_eviction_hard: >-
+  {{ {'memory.available': mainbus_kubelet.eviction.hard_memory | string} | combine(rke2_server_eviction_hard_disk) }}
+rke2_server_eviction_soft:
+  memory.available: "{{ mainbus_kubelet.eviction.soft_memory }}"
+rke2_server_eviction_soft_grace:
+  memory.available: "{{ mainbus_kubelet.eviction.soft_grace_seconds }}s"
+rke2_server_eviction_max_pod_grace: "{{ mainbus_kubelet.eviction.max_pod_grace_seconds }}"
+# What they take off the node's capacity: Allocatable is the capacity less
+# both reservations and the hard memory threshold (CPU: the reservations).
+rke2_server_kubelet_reserved_total: "{{ mainbus_kubelet | mainbus_kubelet_reserved }}"
+# The size the node's facts report, for mainbus_kubelet_problems: on hcloud
+# the only one known (the server type's).
+rke2_server_kubelet_node_size:
+  cpu_m: "{{ ansible_facts.processor_vcpus | default(0) | int * 1000 }}"
+  memory_mib: "{{ ansible_facts.memtotal_mb | default(0) | int }}"
+  what: "{{ inventory_hostname }}"
+# Does the running kubelet have them (configz, through the API server)?
+# Each wanted key compared as a string with what configz shows (the flags
+# keep the quantities as written); keys the kubelet adds (the signals it
+# sets to 0) are not compared.
+rke2_server_kubelet_reserves_wanted:
+  systemReserved: "{{ rke2_server_system_reserved }}"
+  kubeReserved: "{{ rke2_server_kube_reserved }}"
+  evictionHard: "{{ rke2_server_eviction_hard }}"
+  evictionSoft: "{{ rke2_server_eviction_soft }}"
+  evictionSoftGracePeriod: "{{ rke2_server_eviction_soft_grace }}"
+rke2_server_kubelet_reserves_running: >-
+  {%- set kc = (rke2_server_kubelet_configz.stdout | from_json).kubeletconfig -%}
+  {%- set ns = namespace(ok=(kc.evictionMaxPodGracePeriod | default(0) | int
+                             == rke2_server_eviction_max_pod_grace | int)) -%}
+  {%- for field, wanted in rke2_server_kubelet_reserves_wanted.items() -%}
+  {%- for key, value in wanted.items() -%}
+  {%- if (kc[field] | default({}, true))[key] | default('') | string != value | string -%}
+  {%- set ns.ok = false -%}
+  {%- endif -%}
+  {%- endfor -%}
+  {%- endfor -%}
+  {{ ns.ok }}
+# The pods this running node holds against the Allocatable it will have
+# (mainbus_kubelet_fit, ansible/filter_plugins/mainbus_kubelet.py): the
+# kubelet admits them again when it restarts, and rejects one that no
+# longer fits (OutOfcpu, OutOfmemory) rather than keeping it.
+# tests/rke2_server/judgements.yml feeds it fixtures.
+rke2_server_kubelet_fit: >-
+  {{ (rke2_server_node_object.stdout | from_json)
+     | mainbus_kubelet_fit(rke2_server_node_pods.stdout | from_json, rke2_server_kubelet_reserved_total) }}
+# The memory the running node uses against the pods' cgroup limit and the
+# soft eviction threshold the same restart sets (mainbus_kubelet_memory_fit):
+# requests do not bound use. The pods' cgroup as the kubelet's systemd
+# cgroup driver names it on cgroup v2 (RKE2's on Leap Micro).
+rke2_server_kubepods_cgroup: /sys/fs/cgroup/kubepods.slice
+rke2_server_kubelet_memory_fit: >-
+  {{ (rke2_server_node_object.stdout | from_json)
+     | mainbus_kubelet_memory_fit(rke2_server_node_meminfo.stdout, rke2_server_kubepods_current.stdout,
+                                  rke2_server_kubepods_stat.stdout, mainbus_kubelet) }}
+# The installation's own registry (templates/registries.yaml.j2, ADR-0029).
+# RKE2 reads registries.yaml at its start and renders a hosts.toml per
+# registry under its containerd's certs.d (k3s pkg/agent/containerd,
+# getHostConfigs; RKE2's default data directory).
+rke2_server_registries: /etc/rancher/rke2/registries.yaml
+rke2_server_registry_hosts_toml: >-
+  /var/lib/rancher/rke2/agent/etc/containerd/certs.d/{{ mainbus_own_image_registry }}/hosts.toml
+# RKE2's containerd directory, the images disk's mount (node_base's
+# node_base_rke2_images_dir): labelled before RKE2's first start.
+rke2_server_containerd_dir: /var/lib/rancher/rke2/agent/containerd
+# The API server's static pod as the running RKE2 wrote it at its start
+# (RKE2's default data directory): does it evict pods from a lost node after
+# rke2_server_pod_eviction_seconds (defaults/main.yml)? A config.yaml
+# written by a run that failed before the restart is caught here on the next
+# run. RKE2 puts the flags in args; command is read too, so a move between
+# the two does not read as off. tests/render/render.yml feeds it fixtures.
+rke2_server_apiserver_manifest: /var/lib/rancher/rke2/agent/pod-manifests/kube-apiserver.yaml
+rke2_server_apiserver_container: >-
+  {{ (rke2_server_apiserver_pod.content | b64decode | from_yaml).spec.containers
+     | selectattr('name', 'equalto', 'kube-apiserver') | first }}
+rke2_server_pod_eviction_running: >-
+  {{ ['--default-not-ready-toleration-seconds=' ~ rke2_server_pod_eviction_seconds,
+      '--default-unreachable-toleration-seconds=' ~ rke2_server_pod_eviction_seconds]
+     is subset((rke2_server_apiserver_container.command | default([]))
+               + (rke2_server_apiserver_container.args | default([]))) }}
+# Graceful node shutdown (templates/kubelet-shutdown.conf.j2 and
+# logind-shutdown.conf.j2; the table is defaults/main.yml's). The kubelet's
+# drop-in goes into RKE2's own kubelet.conf.d, which RKE2 creates (0700)
+# and hands the kubelet as --config-dir, merged over its
+# 00-rke2-defaults.conf in name order (k3s pkg/agent/config and
+# pkg/daemons/agent; RKE2's docs, "Configuration Options", recommend
+# dropping a file there). It is under /var, which no snapshot carries.
+# logind's is under /etc, written before the installer's snapshot like
+# config.yaml.
+rke2_server_kubelet_dropin_dir: /var/lib/rancher/rke2/agent/etc/kubelet.conf.d
+rke2_server_shutdown_dropin: "{{ rke2_server_kubelet_dropin_dir }}/50-mainbus-shutdown.conf"
+rke2_server_logind_dropin: /etc/systemd/logind.conf.d/50-mainbus-kubelet-shutdown.conf
+# The IDs per pod with its own user namespace (templates/kubelet-userns.conf.j2;
+# ADR-0042, "The job pod's ID range"): a multiple of 65536, twice the
+# kubelet's default, so rootless BuildKit in a CI job pod has a whole 65536
+# IDs for its builds beside its own user. The running kubelet's value is in
+# configz (kubeletconfig.userNamespaces.idsPerPod, read in kind 1.36.4);
+# absent, the kubelet's default. Pods it gave a range to
+# keep a `userns` file in their directory under the kubelet's pods
+# directory, and the kubelet refuses to start with another value while one
+# is there. tests/render/render.yml feeds it fixtures.
+rke2_server_userns_dropin: "{{ rke2_server_kubelet_dropin_dir }}/50-mainbus-userns.conf"
+rke2_server_userns_ids_per_pod: 131072
+rke2_server_kubelet_pods_dir: /var/lib/kubelet/pods
+rke2_server_userns_running: >-
+  {{ ((rke2_server_kubelet_configz.stdout | from_json).kubeletconfig.userNamespaces | default({}, true)).idsPerPod
+     | default(65536, true) | int == rke2_server_userns_ids_per_pod | int }}
+rke2_server_shutdown_grace_total: >-
+  {{ rke2_server_shutdown_grace_by_priority | map(attribute='seconds') | map('int') | sum }}
+# Does the running kubelet have this table (configz,
+# kubeletconfig.shutdownGracePeriodByPodPriority, absent when empty)? Both
+# sides sorted by priority, as the kubelet sorts its own copy.
+# tests/render/render.yml feeds it fixtures.
+rke2_server_shutdown_wanted_text: >-
+  {%- for g in rke2_server_shutdown_grace_by_priority | sort(attribute='priority') -%}
+  {{ g.priority }}:{{ g.seconds }};
+  {%- endfor -%}
+rke2_server_shutdown_running_text: >-
+  {%- for g in (rke2_server_kubelet_configz.stdout | from_json).kubeletconfig.shutdownGracePeriodByPodPriority
+               | default([], true) | sort(attribute='priority') -%}
+  {{ g.priority }}:{{ g.shutdownGracePeriodSeconds }};
+  {%- endfor -%}
+rke2_server_shutdown_running: >-
+  {{ rke2_server_shutdown_running_text | default('', true) == rke2_server_shutdown_wanted_text }}
+# logind's limit for delay locks, as `busctl get-property` prints it
+# ("t 190000000", microseconds): at least the table's sum?
+rke2_server_logind_delay_ok: >-
+  {{ (rke2_server_logind_delay.stdout | default('') | regex_replace('^t\s+', '') | trim or '0') | int
+     >= rke2_server_shutdown_grace_total | int * 1000000 }}
+# The kubelet's delay lock, in `systemd-inhibit --list --no-legend` (WHO UID
+# USER PID COMM WHAT WHY MODE): who "kubelet", what "shutdown", mode
+# "delay" (k8s pkg/kubelet/nodeshutdown/systemd). Without it logind shuts
+# the node down without waiting.
+rke2_server_shutdown_lock_held: >-
+  {{ rke2_server_inhibitors.stdout_lines | default([])
+     | select('match', '^\s*kubelet\s.*\sshutdown\s.*\sdelay\s*$') | list | length > 0 }}
+# The seccomp profile of the CI job pods (tasks/seccomp.yml; ADR-0042,
+# "The CI seccomp profile"): containerd's RuntimeDefault plus what rootless
+# BuildKit needs inside its own user namespace. The kubelet resolves a pod's
+# `seccompProfile: {type: Localhost, localhostProfile: <name>}` under
+# <root-dir>/seccomp; RKE2 leaves the kubelet's root-dir at its default,
+# /var/lib/kubelet (config.yaml.j2 and the drop-ins set none; the kubelet's
+# graceful_node_shutdown_state is there). The CI pods name it
+# as mainbus-ci-buildkit.json.
+rke2_server_seccomp_dir: /var/lib/kubelet/seccomp
+rke2_server_ci_seccomp_profile: mainbus-ci-buildkit.json
+# What the profile was generated from and run with (ADR-0042, "When RKE2 or
+# BuildKit moves"): containerd's RuntimeDefault is the base, BuildKit's
+# syscalls the additions. mainbus test fails when the release's RKE2 or
+# BuildKit is another, until the profile is generated and run again.
+rke2_server_ci_seccomp_made_for:
+  rke2: v1.36.7+rke2r1
+  containerd: v2.3.7
+  buildkit: v0.35.1
+# The profile is for x86_64 nodes only (its architectures, and syscall
+# names such as arch_prctl): tasks/seccomp.yml refuses another node.
+rke2_server_ci_seccomp_arch: x86_64
+rke2_server_node_arch: "{{ ansible_facts['architecture'] | default('unknown') }}"
+# The profile's SELinux label as RKE2's policy gives the kubelet's
+# directory, compared and restored like containerd's. tests/render/render.yml
+# turns it off: the workstation has no such policy.
+rke2_server_seccomp_relabel: true

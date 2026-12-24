@@ -1,0 +1,18 @@
+---
+# Ansible collections, pinned. Bumped only as part of a MainBus release
+# (ADR-0009), never floating.
+collections:
+  - name: community.libvirt
+    version: "2.4.0"
+  - name: community.general
+    version: "14.1.0"
+  - name: ansible.posix
+    version: "2.2.2"
+  - name: kubernetes.core
+    version: "6.6.0"
+  # The provider layer on Hetzner Cloud (ADR-0038): its modules run on the
+  # controller with the pyproject extra `hcloud`. mainbus hcloud-smoke does not
+  # use it (its own module, https://docs.hardstaq.com/mainbus/hcloud.html).
+  # tests/hcloud_stub proves the stub API against them.
+  - name: hetzner.hcloud
+    version: "7.3.0"

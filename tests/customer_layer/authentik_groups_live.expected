@@ -1,0 +1,505 @@
+== The hole, with the blueprints of f92db14e
+ok   a customer admin holding only the role customer-admin: no superuser, no other role, no other group
+ok   [master] the role holds add_group and change_group ({'global': ['authentik_core.add_group', 'authentik_core.add_user', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_rbac.access_admin_interface'], 'initial': ['add_user_to_group', 'change_group', 'change_user', 'delete_group', 'delete_user', 'remove_user_from_group', 'reset_user_password'], 'group_rights': ['add_user_to_group', 'remove_user_from_group']})
+ok   [master] create a group with parent mainbus-vpn-users and the person as its member: 201
+ok   [master] create a group with parent mainbus-admins and the person as its member: 201
+ok   [master] create a group with parent customer-admins and the person as its member: 201
+ok   [master] create a group with parent authentik Read-only and the person as its member: 201
+ok   [master] create a group with the superuser group authentik Admins as parent (authentik's own guard): 400
+ok   [master] the person's direct groups are only the invented ones, yet it counts as a member of mainbus-vpn-users, mainbus-admins, customer-admins and authentik Read-only and holds the roles customer-admin and authentik Read-only ({'direct': ['nogroup-via-authentik Read-only', 'nogroup-via-customer-admins', 'nogroup-via-mainbus-admins', 'nogroup-via-mainbus-vpn-users'], 'counts_as_member_of': ['authentik Read-only', 'customer-admins', 'mainbus-admins', 'mainbus-vpn-users', 'nogroup-via-authentik Read-only', 'nogroup-via-customer-admins', 'nogroup-via-mainbus-admins', 'nogroup-via-mainbus-vpn-users'], 'roles': ['authentik Read-only', 'customer-admin']})
+ok   [master] create an ordinary group (kept as the old group of the upgrade): 201
+ok   [master] create a user (kept as the user it made): 201
+== Upgrade: this checkout's blueprints on that database
+ok   [upgrade] a blueprint only adds: the role still holds add_group after the new blueprint applied (['authentik_core.add_group', 'authentik_core.add_user', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_rbac.access_admin_interface'])
+ok   [upgrade] the initial permissions shrank by themselves to the three user ones (['change_user', 'delete_user', 'reset_user_password'])
+ok   [upgrade] old groups keep change_group and delete_group (['add_user_to_group', 'change_group', 'delete_group', 'remove_user_from_group'])
+ok   [upgrade, before revoke] PATCH its old own group: set the parents to customer-admins (the leftover change_group): 200
+ok   [upgrade, before revoke] create a group with parent mainbus-vpn-users (the leftover add_group): 201
+ok   [upgrade, before revoke] add a member to customer-developers: 204
+ok   [upgrade, before revoke] the checkout's policy FIRES on that change of parents of a group named nogroup-old-plain
+ok   [upgrade, before revoke] the checkout's policy FIRES on the creation of a group named nogroup-late (the older one was silent)
+ok   [upgrade, before revoke] the checkout's policy stays quiet on add_user and remove_user of customer-developers
+     RIGHTS FAIL role customer-admin holds the global permission authentik_core.add_group, which is not in blueprints/customer-admins.yaml, the permission POST /api/v3/core/groups/ asks for: the role creat
+     RIGHTS FAIL role customer-admin holds change_group, delete_group on the group nogroup-old-plain (8caaa42f-5721-407c-b1b3-d4a603304ae2): with change_group it can set the group's parents (the group pare
+     RIGHTS FAIL role customer-admin holds change_group, delete_group on the group nogroup-via-authentik Read-only (199fb1d5-0beb-4ff9-86c4-c8821b5f01a4): with change_group it can set the group's parents (
+     RIGHTS FAIL role customer-admin holds change_group, delete_group on the group nogroup-via-customer-admins (d1e940cd-ff2d-42dc-97c0-12fd2d5e2d24): with change_group it can set the group's parents (the 
+     RIGHTS FAIL role customer-admin holds change_group, delete_group on the group nogroup-via-mainbus-admins (0a6d67fa-7b0f-4bb4-ae31-985ddb0c4c73): with change_group it can set the group's parents (the g
+     RIGHTS FAIL role customer-admin holds change_group, delete_group on the group nogroup-via-mainbus-vpn-users (3d2ec703-a15a-4074-b50e-a0ebcfaed6a9): with change_group it can set the group's parents (th
+ok   [upgrade] check mode FAILS on the live role while it holds add_group (and names it)
+ok   [upgrade] show mode lists the hidden group nogroup-via-mainbus-admins with its parents, ancestors and members
+ok   [upgrade] show mode lists the group hidden in authentik Read-only too, marked REPAIR
+ok   [upgrade] check mode FAILS on the group hidden in authentik Read-only (the older check's hole, the role that reads every event)
+ok   [upgrade] check mode FAILS on the person who holds authentik Read-only through the hidden group
+ok   scripts/smoke.sh has the block '# >>> authentik customer rights >>>'
+     smoke: FAIL role customer-admin holds the global permission authentik_core.add_group, which is not in blueprints/customer-admins.yaml, the permission POST /api/v3/core/groups/ asks for: the role creates groups (a group with mainbus-vpn-u
+     smoke: FAIL role customer-admin holds change_group, delete_group on the group nogroup-old-plain (8caaa42f-5721-407c-b1b3-d4a603304ae2): with change_group it can set the group's parents (the group parents hole); only the member rights are
+     smoke: FAIL role customer-admin holds change_group, delete_group on the group nogroup-via-authentik Read-only (199fb1d5-0beb-4ff9-86c4-c8821b5f01a4): with change_group it can set the group's parents (the group parents hole); only the mem
+     smoke: FAIL role customer-admin holds change_group, delete_group on the group nogroup-via-customer-admins (d1e940cd-ff2d-42dc-97c0-12fd2d5e2d24): with change_group it can set the group's parents (the group parents hole); only the member 
+ok   [upgrade, before revoke] mainbus smoke's block FAILS (13 failures) on this installation, read from the live role
+ok   [upgrade, before revoke] (put the old group back by the same leftover right): 200
+     RIGHTS removed global authentik_core.add_group from customer-admin
+     RIGHTS removed change_group on group nogroup-old-plain from customer-admin
+     RIGHTS removed delete_group on group nogroup-old-plain from customer-admin
+     RIGHTS removed change_group on group nogroup-via-authentik Read-only from customer-admin
+     RIGHTS removed delete_group on group nogroup-via-authentik Read-only from customer-admin
+ok   [upgrade] revoke removes add_group and change_group on the old groups, and says so
+ok   [upgrade] revoke is idempotent
+ok   [upgrade] after revoke the role holds the declared list and only member rights on groups ({'global': ['authentik_core.add_user', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_rbac.access_admin_interface'], 'initial': ['change_user', 'delete_user', 'reset_user_password'], 'group_rights': ['add_user_to_group', 'remove_user_from_group']})
+ok   [upgraded] create a group with parent mainbus-vpn-users and the person as member: 403
+ok   [upgraded] create a group with parent mainbus-admins and the person as member: 403
+ok   [upgraded] create a group with parent customer-admins and the person as member: 403
+ok   [upgraded] create a group with parent authentik Read-only and the person as member: 403
+ok   [upgraded] create a group with parent authentik Admins and the person as member: 403
+ok   [upgraded] create any group, no parent: 403
+ok   [upgraded] create a group with children: 403
+ok   [upgraded] create a superuser group: 403
+ok   [upgraded] create a service account together with a group of its own: 403
+ok   [upgraded] PATCH mainbus-vpn-users: set the parents: 403
+ok   [upgraded] PATCH mainbus-vpn-users: rename: 403
+ok   [upgraded] PATCH mainbus-vpn-users: set children: 403
+ok   [upgraded] PATCH mainbus-vpn-users: give a role: 403
+ok   [upgraded] PATCH mainbus-vpn-users: set the members by PATCH: 403
+ok   [upgraded] DELETE mainbus-vpn-users: 403
+ok   [upgraded] PATCH customer-developers: set the parents: 403
+ok   [upgraded] PATCH customer-developers: rename: 403
+ok   [upgraded] PATCH customer-developers: set children: 403
+ok   [upgraded] PATCH customer-developers: give a role: 403
+ok   [upgraded] PATCH customer-developers: set the members by PATCH: 403
+ok   [upgraded] DELETE customer-developers: 403
+ok   [upgraded] PATCH customer-viewers: set the parents: 403
+ok   [upgraded] PATCH customer-viewers: rename: 403
+ok   [upgraded] PATCH customer-viewers: set children: 403
+ok   [upgraded] PATCH customer-viewers: give a role: 403
+ok   [upgraded] PATCH customer-viewers: set the members by PATCH: 403
+ok   [upgraded] DELETE customer-viewers: 403
+ok   [upgraded] PATCH its old own group: set the parents to customer-admins: 403
+ok   [upgraded] PATCH its old own group: set the parents to mainbus-admins: 403
+ok   [upgraded] PATCH its old own group: rename: 403
+ok   [upgraded] DELETE its old own group: 403
+ok   [upgraded] add a member to its old own group (the member right stays, the group's ancestry cannot move): 204
+ok   [upgraded] remove it again: 204
+ok   [upgraded] create a role: 403
+ok   [upgraded] put a user in its role through the role's endpoint: 403
+ok   [upgraded] assign a permission to a role: 403
+ok   [upgraded] create initial permissions: 403
+ok   [upgraded] give the role to a user it made (user endpoint): 400
+ok   [upgraded] give the role to a group (group endpoint): 403
+ok   [upgraded] PATCH a user the operator made: its groups: 403
+ok   [upgraded] PATCH a user the operator made: deactivate it: 403
+ok   [upgraded] create a user in the superuser group authentik Admins: 400
+ok   [upgraded] create a user: 201
+ok   [upgraded] PATCH a user it made: name and customer-developers: 200
+ok   [upgraded] add a member to customer-developers: 204
+ok   [upgraded] remove a member from customer-developers: 204
+ok   [upgraded] add a member to customer-viewers: 204
+ok   [upgraded] remove a member from customer-viewers: 204
+ok   [upgraded] add a member to mainbus-vpn-users: 204
+ok   [upgraded] remove a member from mainbus-vpn-users: 204
+ok   [upgraded] add a member to mainbus-admins: 403
+ok   [upgraded] add a member to customer-admins: 403
+ok   [upgraded] view users: 200
+ok   [upgraded] view groups: 200
+ok   [upgraded] open the admin interface: its own permissions list access_admin_interface: 200
+ok   [upgraded] /core/users/me/ lists authentik_rbac.access_admin_interface
+ok   [upgraded] STILL POSSIBLE, now detected: create a user in mainbus-admins (direct, visible; the claim drops mainbus-*): 201
+ok   [upgraded] STILL POSSIBLE, now detected: create a user in customer-admins (appoints a further customer admin): 201
+ok   [upgraded] STILL POSSIBLE, now detected: create a user in authentik Read-only (the role that reads every event, mail bodies included): 201
+ok   [upgraded] STILL POSSIBLE, now detected: create a user in authentik Agent-Users: 201
+ok   [upgraded] STILL POSSIBLE, now detected: PATCH a user it made into authentik Read-only: 200
+ok   [upgraded] STILL POSSIBLE, now detected: PATCH a user it made into customer-admins: 200
+ok   [upgraded] create a token naming another user in its user field (201, but the token is the caller's): 201
+ok   [upgraded] the token belongs to the caller, the user field is ignored ({'owner': 'nogroup-ca1'})
+ok   [upgraded] the customer admin holds the managed role of its token (['ak-managed-role--user-5', 'customer-admin'])
+ok   [upgraded] PATCH a user it made into type service_account (harmless: no right comes with the type): 200
+     event model_updated group 'nogroup-old-plain' POST /api/v3/core/groups/8caaa42f-5721-407c-b1b3-d4a603304ae2/add_user/: FIRES
+     event model_updated group 'nogroup-old-plain' POST /api/v3/core/groups/8caaa42f-5721-407c-b1b3-d4a603304ae2/remove_user/: FIRES
+     event model_created user 'A person' POST /api/v3/core/users/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+     event model_updated group 'customer-developers' POST /api/v3/core/groups/0b0f9bd4-21ff-4873-95c6-da03922fc06e/add_user/: quiet
+     event model_updated group 'customer-developers' POST /api/v3/core/groups/0b0f9bd4-21ff-4873-95c6-da03922fc06e/remove_user/: quiet
+     event model_updated group 'customer-viewers' POST /api/v3/core/groups/3eb8c39e-bd20-4737-bfb1-389377a54934/add_user/: quiet
+     event model_updated group 'customer-viewers' POST /api/v3/core/groups/3eb8c39e-bd20-4737-bfb1-389377a54934/remove_user/: quiet
+     event model_updated group 'mainbus-vpn-users' POST /api/v3/core/groups/f1a389fc-d3dd-475a-9422-d1132c31503e/add_user/: quiet
+     event model_updated group 'mainbus-vpn-users' POST /api/v3/core/groups/f1a389fc-d3dd-475a-9422-d1132c31503e/remove_user/: quiet
+     event model_created user 'nogroup-u2' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u2' POST /api/v3/core/users/: FIRES
+     event model_created user 'nogroup-u3' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u3' POST /api/v3/core/users/: FIRES
+     event model_created user 'nogroup-u4' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u4' POST /api/v3/core/users/: FIRES
+     event model_created user 'nogroup-u5' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u5' POST /api/v3/core/users/: FIRES
+     event model_updated user 'made by the customer admin' PATCH /api/v3/core/users/7/: FIRES
+     event model_updated user 'made by the customer admin' PATCH /api/v3/core/users/7/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+     event model_created token 'nogroup-tok (expires=2026-12-05 18:24:37.159429+00:00)' POST /api/v3/core/tokens/: quiet
+     event model_created role 'ak-managed-role--user-5' POST /api/v3/core/tokens/: FIRES
+     event model_updated user 'scratch customer admin' None None: quiet
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+ok   [upgraded] a token made by the customer admin makes a managed role event, and the alert fires on it (known false positive, to decide: ['ak-managed-role--user-5'])
+ok   [upgraded] the alert is quiet on every call of this matrix but the ones that put a user in mainbus-admins, customer-admins, authentik Read-only or authentik Agent-Users (and the member changes of an old group not named customer-*): the member changes of the three groups, a user it made in the groups it fills, a refused call (28 real events judged)
+ok   [upgraded] the customer admin's own settings page, with the managed role of its token, is quiet (1 events, none fires)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-made-user (2 events)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-u1 (7 events)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-u2 (2 events)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-u3 (2 events)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-u4 (2 events)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-u5 (2 events)
+ok   [upgraded] no group was created by any of the calls above (no group event of creation)
+     check: RIGHTS FAIL the user nogroup-made-user, who is not the operator, holds the role authentik Read-only and counts as a member of authentik Read-only: a customer admin puts a user it made in such a group through the user endpoint, whi
+     check: RIGHTS FAIL the user nogroup-u2, who is not the operator, counts as a member of mainbus-admins: a customer admin puts a user it made in such a group through the user endpoint, which no permission stops (the right to create users);
+     check: RIGHTS FAIL the user nogroup-u4, who is not the operator, holds the role authentik Read-only and counts as a member of authentik Read-only: a customer admin puts a user it made in such a group through the user endpoint, which no p
+     check: RIGHTS FAIL the user nogroup-u5, who is not the operator, holds the role authentik Agent-Users and counts as a member of authentik Agent-Users: a customer admin puts a user it made in such a group through the user endpoint, which 
+     check: RIGHTS FAIL the user nogroup-victim, who is not the operator, holds the role authentik Read-only and counts as a member of authentik Read-only, mainbus-admins: a customer admin puts a user it made in such a group through the user 
+ok   [upgraded] the check mode (mainbus smoke) FAILS and names the user nogroup-made-user
+ok   [upgraded] the check mode (mainbus smoke) FAILS and names the user nogroup-u2
+ok   [upgraded] the check mode (mainbus smoke) FAILS and names the user nogroup-u4
+ok   [upgraded] the check mode (mainbus smoke) FAILS and names the user nogroup-u5
+ok   [upgraded] the check mode does not name a user whose only difference is customer-admins (the alert watches that)
+ok   [upgrade] check still FAILS, now only for the hidden groups and the people put in the operator's groups: the operator repairs those, the role holds nothing more
+ok   scripts/smoke.sh has the block '# >>> authentik customer rights >>>'
+     smoke: FAIL the group nogroup-late, not declared in Git, has mainbus-vpn-users among its ancestors: its 0 member(s) count as members of them (run mode show, then repair it in the admin interface)
+     smoke: FAIL the group nogroup-via-authentik Read-only, not declared in Git, has authentik Read-only among its ancestors: its 1 member(s) count as members of them (run mode show, then repair it in the admin interface)
+     smoke: FAIL the group nogroup-via-customer-admins, not declared in Git, has customer-admins among its ancestors: its 1 member(s) count as members of them (run mode show, then repair it in the admin interface)
+     smoke: FAIL the group nogroup-via-mainbus-admins, not declared in Git, has mainbus-admins among its ancestors: its 1 member(s) count as members of them (run mode show, then repair it in the admin interface)
+ok   [upgraded, hidden groups left] mainbus smoke's block FAILS (10 failures) on this installation, read from the live role
+     operator repair: {'deleted': ['nogroup-late', 'nogroup-via-authentik Read-only', 'nogroup-via-customer-admins', 'nogroup-via-mainbus-admins', 'nogroup-via-mainbus-vpn-users'], 'deleted_users': ['nogroup-made-user', 'nogroup-u1', 'nogroup-u2', 'nogroup-u3', 'nogroup-u4', 'nogroup-u5']}
+ok   [upgrade] check passes once the hidden groups are repaired
+ok   scripts/smoke.sh has the block '# >>> authentik customer rights >>>'
+     smoke: ok   role customer-admin holds no group-creating or group-changing right, no group hides its members in a privileged group, and no one but the operator holds another role or a group of the operator layer
+ok   [upgraded, repaired] mainbus smoke's block passes on this installation, read from the live role
+== Candidates for taking add_group away by Git, on a database that holds it
+ok   [candidates] an entry with state absent for the role's permission assignment (guardian.rolemodelpermission) removes nothing: the model is not one a blueprint may carry ({'validate': True, 'apply': True, 'still_holds': True})
+     before: {'role_pk': 'd240dfc2-2a81-474c-b948-dd4a7c0ed26d', 'global': ['auth.add_group', 'authentik_core.add_group', 'authentik_core.add_user', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_rbac.access_admin_interface'], 'on_users': 18, 'on_groups': 16, 'held_by': ['customer-admins'], 'initial': 1}
+     after the role is deleted and made again in the same blueprint: {'validate': True, 'apply': True} {'role_pk': 'b8f24f6a-4f27-4669-b67e-0874560ef38a', 'global': ['authentik_core.add_user', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_rbac.access_admin_interface'], 'on_users': 0, 'on_groups': 0, 'held_by': ['customer-admins'], 'initial': 1}
+ok   [candidates] recreating the role under its name removes add_group (a new role, a new primary key)
+ok   [candidates] the same file gives the group customer-admins the new role and makes the initial permissions again
+ok   [candidates] but every object permission on the users the customer admins made is gone with the old role (18 before, 0 after), and so are the member rights on the three groups (16 before, 0 after) until customer-groups.yaml applies again: not a way to ship it
+== Fresh database with this checkout's blueprints
+ok   a customer admin holding only the role customer-admin
+ok   [fresh] the role holds the declared list and the three user initial permissions ({'global': ['authentik_core.add_user', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_rbac.access_admin_interface'], 'initial': ['change_user', 'delete_user', 'reset_user_password'], 'group_rights': ['add_user_to_group', 'remove_user_from_group']})
+ok   [fresh] check mode passes before the matrix (RIGHTS done check ok)
+ok   scripts/smoke.sh has the block '# >>> authentik customer rights >>>'
+     smoke: ok   role customer-admin holds no group-creating or group-changing right, no group hides its members in a privileged group, and no one but the operator holds another role or a group of the operator layer
+ok   [fresh] mainbus smoke's block passes on this installation, read from the live role
+ok   [fresh] create a group with parent mainbus-vpn-users and the person as member: 403
+ok   [fresh] create a group with parent mainbus-admins and the person as member: 403
+ok   [fresh] create a group with parent customer-admins and the person as member: 403
+ok   [fresh] create a group with parent authentik Read-only and the person as member: 403
+ok   [fresh] create a group with parent authentik Admins and the person as member: 403
+ok   [fresh] create any group, no parent: 403
+ok   [fresh] create a group with children: 403
+ok   [fresh] create a superuser group: 403
+ok   [fresh] create a service account together with a group of its own: 403
+ok   [fresh] PATCH mainbus-vpn-users: set the parents: 403
+ok   [fresh] PATCH mainbus-vpn-users: rename: 403
+ok   [fresh] PATCH mainbus-vpn-users: set children: 403
+ok   [fresh] PATCH mainbus-vpn-users: give a role: 403
+ok   [fresh] PATCH mainbus-vpn-users: set the members by PATCH: 403
+ok   [fresh] DELETE mainbus-vpn-users: 403
+ok   [fresh] PATCH customer-developers: set the parents: 403
+ok   [fresh] PATCH customer-developers: rename: 403
+ok   [fresh] PATCH customer-developers: set children: 403
+ok   [fresh] PATCH customer-developers: give a role: 403
+ok   [fresh] PATCH customer-developers: set the members by PATCH: 403
+ok   [fresh] DELETE customer-developers: 403
+ok   [fresh] PATCH customer-viewers: set the parents: 403
+ok   [fresh] PATCH customer-viewers: rename: 403
+ok   [fresh] PATCH customer-viewers: set children: 403
+ok   [fresh] PATCH customer-viewers: give a role: 403
+ok   [fresh] PATCH customer-viewers: set the members by PATCH: 403
+ok   [fresh] DELETE customer-viewers: 403
+ok   [fresh] create a role: 403
+ok   [fresh] put a user in its role through the role's endpoint: 403
+ok   [fresh] assign a permission to a role: 403
+ok   [fresh] create initial permissions: 403
+ok   [fresh] give the role to a user it made (user endpoint): 400
+ok   [fresh] give the role to a group (group endpoint): 403
+ok   [fresh] PATCH a user the operator made: its groups: 403
+ok   [fresh] PATCH a user the operator made: deactivate it: 403
+ok   [fresh] create a user in the superuser group authentik Admins: 400
+ok   [fresh] create a user: 201
+ok   [fresh] PATCH a user it made: name and customer-developers: 200
+ok   [fresh] add a member to customer-developers: 204
+ok   [fresh] remove a member from customer-developers: 204
+ok   [fresh] add a member to customer-viewers: 204
+ok   [fresh] remove a member from customer-viewers: 204
+ok   [fresh] add a member to mainbus-vpn-users: 204
+ok   [fresh] remove a member from mainbus-vpn-users: 204
+ok   [fresh] add a member to mainbus-admins: 403
+ok   [fresh] add a member to customer-admins: 403
+ok   [fresh] view users: 200
+ok   [fresh] view groups: 200
+ok   [fresh] open the admin interface: its own permissions list access_admin_interface: 200
+ok   [fresh] /core/users/me/ lists authentik_rbac.access_admin_interface
+ok   [fresh] STILL POSSIBLE, now detected: create a user in mainbus-admins (direct, visible; the claim drops mainbus-*): 201
+ok   [fresh] STILL POSSIBLE, now detected: create a user in customer-admins (appoints a further customer admin): 201
+ok   [fresh] STILL POSSIBLE, now detected: create a user in authentik Read-only (the role that reads every event, mail bodies included): 201
+ok   [fresh] STILL POSSIBLE, now detected: create a user in authentik Agent-Users: 201
+ok   [fresh] STILL POSSIBLE, now detected: PATCH a user it made into authentik Read-only: 200
+ok   [fresh] STILL POSSIBLE, now detected: PATCH a user it made into customer-admins: 200
+ok   [fresh] create a token naming another user in its user field (201, but the token is the caller's): 201
+ok   [fresh] the token belongs to the caller, the user field is ignored ({'owner': 'nogroup-ca1'})
+ok   [fresh] the customer admin holds the managed role of its token (['ak-managed-role--user-5', 'customer-admin'])
+ok   [fresh] PATCH a user it made into type service_account (harmless: no right comes with the type): 200
+     event model_created user 'A person' POST /api/v3/core/users/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+     event model_updated group 'customer-developers' POST /api/v3/core/groups/cd5af653-2af6-4c05-a43a-01970a3a5430/add_user/: quiet
+     event model_updated group 'customer-developers' POST /api/v3/core/groups/cd5af653-2af6-4c05-a43a-01970a3a5430/remove_user/: quiet
+     event model_updated group 'customer-viewers' POST /api/v3/core/groups/d001c930-2610-4a11-a9e3-fe705884bfc5/add_user/: quiet
+     event model_updated group 'customer-viewers' POST /api/v3/core/groups/d001c930-2610-4a11-a9e3-fe705884bfc5/remove_user/: quiet
+     event model_updated group 'mainbus-vpn-users' POST /api/v3/core/groups/f1cc3327-9e75-43a9-a83a-29101473515f/add_user/: quiet
+     event model_updated group 'mainbus-vpn-users' POST /api/v3/core/groups/f1cc3327-9e75-43a9-a83a-29101473515f/remove_user/: quiet
+     event model_created user 'nogroup-u2' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u2' POST /api/v3/core/users/: FIRES
+     event model_created user 'nogroup-u3' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u3' POST /api/v3/core/users/: FIRES
+     event model_created user 'nogroup-u4' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u4' POST /api/v3/core/users/: FIRES
+     event model_created user 'nogroup-u5' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u5' POST /api/v3/core/users/: FIRES
+     event model_updated user 'made' PATCH /api/v3/core/users/7/: FIRES
+     event model_updated user 'made' PATCH /api/v3/core/users/7/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+     event model_created token 'nogroup-tok (expires=2026-12-05 18:26:29.693896+00:00)' POST /api/v3/core/tokens/: quiet
+     event model_created role 'ak-managed-role--user-5' POST /api/v3/core/tokens/: FIRES
+     event model_updated user 'scratch customer admin' None None: quiet
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/8/: FIRES
+ok   [fresh] a token made by the customer admin makes a managed role event, and the alert fires on it (known false positive, to decide: ['ak-managed-role--user-5'])
+ok   [fresh] the alert is quiet on every call of this matrix but the ones that put a user in mainbus-admins, customer-admins, authentik Read-only or authentik Agent-Users (and the member changes of an old group not named customer-*): the member changes of the three groups, a user it made in the groups it fills, a refused call (26 real events judged)
+ok   [fresh] the customer admin's own settings page, with the managed role of its token, is quiet (1 events, none fires)
+ok   [fresh] the alert FIRES on the events of the user nogroup-made-user (2 events)
+ok   [fresh] the alert FIRES on the events of the user nogroup-u1 (7 events)
+ok   [fresh] the alert FIRES on the events of the user nogroup-u2 (2 events)
+ok   [fresh] the alert FIRES on the events of the user nogroup-u3 (2 events)
+ok   [fresh] the alert FIRES on the events of the user nogroup-u4 (2 events)
+ok   [fresh] the alert FIRES on the events of the user nogroup-u5 (2 events)
+ok   [fresh] no group was created by any of the calls above (no group event of creation)
+     check: RIGHTS FAIL the user nogroup-made-user, who is not the operator, holds the role authentik Read-only and counts as a member of authentik Read-only: a customer admin puts a user it made in such a group through the user endpoint, whi
+     check: RIGHTS FAIL the user nogroup-u2, who is not the operator, counts as a member of mainbus-admins: a customer admin puts a user it made in such a group through the user endpoint, which no permission stops (the right to create users);
+     check: RIGHTS FAIL the user nogroup-u4, who is not the operator, holds the role authentik Read-only and counts as a member of authentik Read-only: a customer admin puts a user it made in such a group through the user endpoint, which no p
+     check: RIGHTS FAIL the user nogroup-u5, who is not the operator, holds the role authentik Agent-Users and counts as a member of authentik Agent-Users: a customer admin puts a user it made in such a group through the user endpoint, which 
+ok   [fresh] the check mode (mainbus smoke) FAILS and names the user nogroup-made-user
+ok   [fresh] the check mode (mainbus smoke) FAILS and names the user nogroup-u2
+ok   [fresh] the check mode (mainbus smoke) FAILS and names the user nogroup-u4
+ok   [fresh] the check mode (mainbus smoke) FAILS and names the user nogroup-u5
+ok   [fresh] the check mode does not name a user whose only difference is customer-admins (the alert watches that)
+ok   [fresh] check mode FAILS on the people the matrix put in the operator's groups, and on nothing about the role
+ok   scripts/smoke.sh has the block '# >>> authentik customer rights >>>'
+     smoke: FAIL the user nogroup-made-user, who is not the operator, holds the role authentik Read-only and counts as a member of authentik Read-only: a customer admin puts a user it made in such a group through the user endpoint, which no p
+     smoke: FAIL the user nogroup-u2, who is not the operator, counts as a member of mainbus-admins: a customer admin puts a user it made in such a group through the user endpoint, which no permission stops (the right to create users); the op
+     smoke: FAIL the user nogroup-u4, who is not the operator, holds the role authentik Read-only and counts as a member of authentik Read-only: a customer admin puts a user it made in such a group through the user endpoint, which no permissi
+     smoke: FAIL the user nogroup-u5, who is not the operator, holds the role authentik Agent-Users and counts as a member of authentik Agent-Users: a customer admin puts a user it made in such a group through the user endpoint, which no perm
+ok   [fresh, people left in the operator's groups] mainbus smoke's block FAILS (4 failures) on this installation, read from the live role
+     operator repair: {'deleted': [], 'deleted_users': ['nogroup-made-user', 'nogroup-u1', 'nogroup-u2', 'nogroup-u3', 'nogroup-u4', 'nogroup-u5']}
+ok   [fresh] check mode passes once the operator has repaired them (RIGHTS done check ok)
+ok   scripts/smoke.sh has the block '# >>> authentik customer rights >>>'
+     smoke: ok   role customer-admin holds no group-creating or group-changing right, no group hides its members in a privileged group, and no one but the operator holds another role or a group of the operator layer
+ok   [fresh, repaired] mainbus smoke's block passes on this installation, read from the live role
+== The worker: a probe rule bound to the invariant policy
+ok   [fresh] a probe rule (local transport) is bound to the invariant policy
+ok   [fresh] worker: create the user nogroup-uw-cal: 201
+ok   [fresh] worker: a user kept in authentik Read-only is notified (seconds after the event: [0.26, 0.31])
+ok   [fresh] worker: create a puppet user in authentik Read-only: 201
+ok   [fresh] worker: delete it at once (window 0.19 s, shorter than the worker's latency: 0.31 s for the first events after it started, 1 to 3 s on a warm idle worker, up to 20 s under load): 204
+     events of the puppet: [('model_created', 'POST', 0.25), ('model_updated', 'POST', 0.3), ('model_deleted', 'DELETE', None)]
+ok   [fresh] worker: the creation of a puppet deleted within 0.19 s is NOTIFIED (it was quiet before the policy fired on a user that no longer exists)
+ok   [fresh] worker: every update event of that puppet (the membership is one) is notified too
+ok   [fresh] worker: the deletion of the puppet is not notified (it stays quiet)
+ok   [fresh] worker: create the user nogroup-uw-puppet2: 201
+ok   [fresh] worker: PATCH the plain user into authentik Read-only: 200
+ok   [fresh] worker: delete it at once (window 0.18 s): 204
+     events of the changed puppet: [('model_updated', 'PATCH', 0.62), ('model_updated', 'PATCH', 0.6), ('model_deleted', 'DELETE', None)]
+ok   [fresh] worker: the change of a user into authentik Read-only that was deleted within the window is NOTIFIED
+ok   [fresh] worker: the deletion of that user is not notified
+ok   [fresh] worker: create the user nogroup-uw-harmless: 201
+ok   [fresh] worker: delete a harmless user the worker has already read: 204
+     events of the deleted harmless user: [('model_deleted', 'DELETE', None)]
+ok   [fresh] worker: deleting an ordinary user raises no notification (1 events after the deletion)
+ok   [fresh] worker: create the user nogroup-uw-gap0: 201
+ok   [fresh] worker: create the user nogroup-uw-gap1: 201
+ok   [fresh] worker: create the user nogroup-uw-gap2: 201
+ok   [fresh] worker: PATCH a kept user into authentik Read-only and out again, window 0.18 s: 200/200
+ok   [fresh] worker: PATCH a kept user into authentik Read-only and out again, window 0.19 s: 200/200
+ok   [fresh] worker: PATCH a kept user into authentik Read-only and out again, window 0.18 s: 200/200
+     events of the kept users: [('model_updated', 'PATCH', 0.6), ('model_updated', 'PATCH', 0.5), ('model_updated', 'PATCH', None), ('model_updated', 'PATCH', None), ('model_updated', 'PATCH', None), ('model_updated', 'PATCH', None), ('model_updated', 'PATCH', None), ('model_updated', 'PATCH', None), ('model_updated', 'PATCH', None), ('model_updated', 'PATCH', None), ('model_updated', 'PATCH', None), ('model_updated', 'PATCH', None)]
+ok   [fresh] worker: ACCEPTED GAP, a membership added and removed again with the user kept goes unseen (10 of 12 update events quiet, windows 0.18, 0.19, 0.18 s, the worker took 0.31 s above)
+ok   [fresh] worker: delete the calibration user: 204
+== The impostor: a customer admin's user takes an operator's name
+ok   [fresh] impostor: create the user that will be appointed: 201
+ok   [fresh] impostor: the operator appoints it customer admin ({'roles': ['customer-admin'], 'groups': ['customer-admins']})
+ok   [fresh] impostor: the check passes while it still has its own name
+ok   [fresh] impostor: the operator's own account op1 exists
+ok   [fresh] impostor: rename itself to op1 while the operator's account op1 exists (unique name): 400
+ok   [fresh] impostor: the real operator account op1 is not flagged (RIGHTS done check ok)
+ok   [fresh] impostor: rename itself to op1 when no account op1 exists: 200
+ok   [fresh] impostor: the alert fires once on the rename ([('PATCH', 0.17)])
+     check: RIGHTS FAIL the user op1 carries the name of an operator and the role customer-admin holds rights on it, so a customer admin made it: the groups claim and the alert take it for the operator, so whatever groups it is put in reach t
+ok   [fresh] impostor: the check mode FAILS on the user op1 that a customer admin made
+ok   scripts/smoke.sh has the block '# >>> authentik customer rights >>>'
+     smoke: FAIL the user op1 carries the name of an operator and the role customer-admin holds rights on it, so a customer admin made it: the groups claim and the alert take it for the operator, so whatever groups it is put in reach the tool
+ok   [fresh, impostor] mainbus smoke's block FAILS (1 failures) on this installation, read from the live role
+     operator repair: {'deleted': ['op1']}
+ok   [fresh] impostor: the check passes once the operator deleted the user (RIGHTS done check ok)
+ok   scripts/smoke.sh has the block '# >>> authentik customer rights >>>'
+     smoke: ok   role customer-admin holds no group-creating or group-changing right, no group hides its members in a privileged group, and no one but the operator holds another role or a group of the operator layer
+ok   [fresh, impostor repaired] mainbus smoke's block passes on this installation, read from the live role
+     operator repair: {'deleted': [], 'deleted_users': ['nogroup-uw-gap0', 'nogroup-uw-gap1', 'nogroup-uw-gap2']}
+ok   [fresh] check mode passes after the worker and impostor rows (RIGHTS done check ok)
+
+146/146 matrix rows as wanted; 0 checks failed
+
+| Phase | Call | Status | Wanted |
+|---|---|---|---|
+| master | create a group with parent mainbus-vpn-users and the person as its member | 201 | 201 |
+| master | create a group with parent mainbus-admins and the person as its member | 201 | 201 |
+| master | create a group with parent customer-admins and the person as its member | 201 | 201 |
+| master | create a group with parent authentik Read-only and the person as its member | 201 | 201 |
+| master | create a group with the superuser group authentik Admins as parent (authentik's own guard) | 400 | 400 |
+| master | create an ordinary group (kept as the old group of the upgrade) | 201 | 201 |
+| master | create a user (kept as the user it made) | 201 | 201 |
+| upgrade, before revoke | PATCH its old own group: set the parents to customer-admins (the leftover change_group) | 200 | 200 |
+| upgrade, before revoke | create a group with parent mainbus-vpn-users (the leftover add_group) | 201 | 201 |
+| upgrade, before revoke | add a member to customer-developers | 204 | 204 |
+| upgrade, before revoke | (put the old group back by the same leftover right) | 200 | 200 |
+| upgraded | create a group with parent mainbus-vpn-users and the person as member | 403 | 403 |
+| upgraded | create a group with parent mainbus-admins and the person as member | 403 | 403 |
+| upgraded | create a group with parent customer-admins and the person as member | 403 | 403 |
+| upgraded | create a group with parent authentik Read-only and the person as member | 403 | 403 |
+| upgraded | create a group with parent authentik Admins and the person as member | 403 | 403 |
+| upgraded | create any group, no parent | 403 | 403 |
+| upgraded | create a group with children | 403 | 403 |
+| upgraded | create a superuser group | 403 | 403 |
+| upgraded | create a service account together with a group of its own | 403 | 403 |
+| upgraded | PATCH mainbus-vpn-users: set the parents | 403 | 403 |
+| upgraded | PATCH mainbus-vpn-users: rename | 403 | 403 |
+| upgraded | PATCH mainbus-vpn-users: set children | 403 | 403 |
+| upgraded | PATCH mainbus-vpn-users: give a role | 403 | 403 |
+| upgraded | PATCH mainbus-vpn-users: set the members by PATCH | 403 | 403 |
+| upgraded | DELETE mainbus-vpn-users | 403 | 403 |
+| upgraded | PATCH customer-developers: set the parents | 403 | 403 |
+| upgraded | PATCH customer-developers: rename | 403 | 403 |
+| upgraded | PATCH customer-developers: set children | 403 | 403 |
+| upgraded | PATCH customer-developers: give a role | 403 | 403 |
+| upgraded | PATCH customer-developers: set the members by PATCH | 403 | 403 |
+| upgraded | DELETE customer-developers | 403 | 403 |
+| upgraded | PATCH customer-viewers: set the parents | 403 | 403 |
+| upgraded | PATCH customer-viewers: rename | 403 | 403 |
+| upgraded | PATCH customer-viewers: set children | 403 | 403 |
+| upgraded | PATCH customer-viewers: give a role | 403 | 403 |
+| upgraded | PATCH customer-viewers: set the members by PATCH | 403 | 403 |
+| upgraded | DELETE customer-viewers | 403 | 403 |
+| upgraded | PATCH its old own group: set the parents to customer-admins | 403 | 403 |
+| upgraded | PATCH its old own group: set the parents to mainbus-admins | 403 | 403 |
+| upgraded | PATCH its old own group: rename | 403 | 403 |
+| upgraded | DELETE its old own group | 403 | 403 |
+| upgraded | add a member to its old own group (the member right stays, the group's ancestry cannot move) | 204 | 204 |
+| upgraded | remove it again | 204 | 204 |
+| upgraded | create a role | 403 | 403 |
+| upgraded | put a user in its role through the role's endpoint | 403 | 403 |
+| upgraded | assign a permission to a role | 403 | 403 |
+| upgraded | create initial permissions | 403 | 403 |
+| upgraded | give the role to a user it made (user endpoint) | 400 | 400 |
+| upgraded | give the role to a group (group endpoint) | 403 | 403 |
+| upgraded | PATCH a user the operator made: its groups | 403 | 403 |
+| upgraded | PATCH a user the operator made: deactivate it | 403 | 403 |
+| upgraded | create a user in the superuser group authentik Admins | 400 | 400 |
+| upgraded | create a user | 201 | 201 |
+| upgraded | PATCH a user it made: name and customer-developers | 200 | 200 |
+| upgraded | add a member to customer-developers | 204 | 204 |
+| upgraded | remove a member from customer-developers | 204 | 204 |
+| upgraded | add a member to customer-viewers | 204 | 204 |
+| upgraded | remove a member from customer-viewers | 204 | 204 |
+| upgraded | add a member to mainbus-vpn-users | 204 | 204 |
+| upgraded | remove a member from mainbus-vpn-users | 204 | 204 |
+| upgraded | add a member to mainbus-admins | 403 | 403 |
+| upgraded | add a member to customer-admins | 403 | 403 |
+| upgraded | view users | 200 | 200 |
+| upgraded | view groups | 200 | 200 |
+| upgraded | open the admin interface: its own permissions list access_admin_interface | 200 | 200 |
+| upgraded | STILL POSSIBLE, now detected: create a user in mainbus-admins (direct, visible; the claim drops mainbus-*) | 201 | 201 |
+| upgraded | STILL POSSIBLE, now detected: create a user in customer-admins (appoints a further customer admin) | 201 | 201 |
+| upgraded | STILL POSSIBLE, now detected: create a user in authentik Read-only (the role that reads every event, mail bodies included) | 201 | 201 |
+| upgraded | STILL POSSIBLE, now detected: create a user in authentik Agent-Users | 201 | 201 |
+| upgraded | STILL POSSIBLE, now detected: PATCH a user it made into authentik Read-only | 200 | 200 |
+| upgraded | STILL POSSIBLE, now detected: PATCH a user it made into customer-admins | 200 | 200 |
+| upgraded | create a token naming another user in its user field (201, but the token is the caller's) | 201 | 201 |
+| upgraded | PATCH a user it made into type service_account (harmless: no right comes with the type) | 200 | 200 |
+| fresh | create a group with parent mainbus-vpn-users and the person as member | 403 | 403 |
+| fresh | create a group with parent mainbus-admins and the person as member | 403 | 403 |
+| fresh | create a group with parent customer-admins and the person as member | 403 | 403 |
+| fresh | create a group with parent authentik Read-only and the person as member | 403 | 403 |
+| fresh | create a group with parent authentik Admins and the person as member | 403 | 403 |
+| fresh | create any group, no parent | 403 | 403 |
+| fresh | create a group with children | 403 | 403 |
+| fresh | create a superuser group | 403 | 403 |
+| fresh | create a service account together with a group of its own | 403 | 403 |
+| fresh | PATCH mainbus-vpn-users: set the parents | 403 | 403 |
+| fresh | PATCH mainbus-vpn-users: rename | 403 | 403 |
+| fresh | PATCH mainbus-vpn-users: set children | 403 | 403 |
+| fresh | PATCH mainbus-vpn-users: give a role | 403 | 403 |
+| fresh | PATCH mainbus-vpn-users: set the members by PATCH | 403 | 403 |
+| fresh | DELETE mainbus-vpn-users | 403 | 403 |
+| fresh | PATCH customer-developers: set the parents | 403 | 403 |
+| fresh | PATCH customer-developers: rename | 403 | 403 |
+| fresh | PATCH customer-developers: set children | 403 | 403 |
+| fresh | PATCH customer-developers: give a role | 403 | 403 |
+| fresh | PATCH customer-developers: set the members by PATCH | 403 | 403 |
+| fresh | DELETE customer-developers | 403 | 403 |
+| fresh | PATCH customer-viewers: set the parents | 403 | 403 |
+| fresh | PATCH customer-viewers: rename | 403 | 403 |
+| fresh | PATCH customer-viewers: set children | 403 | 403 |
+| fresh | PATCH customer-viewers: give a role | 403 | 403 |
+| fresh | PATCH customer-viewers: set the members by PATCH | 403 | 403 |
+| fresh | DELETE customer-viewers | 403 | 403 |
+| fresh | create a role | 403 | 403 |
+| fresh | put a user in its role through the role's endpoint | 403 | 403 |
+| fresh | assign a permission to a role | 403 | 403 |
+| fresh | create initial permissions | 403 | 403 |
+| fresh | give the role to a user it made (user endpoint) | 400 | 400 |
+| fresh | give the role to a group (group endpoint) | 403 | 403 |
+| fresh | PATCH a user the operator made: its groups | 403 | 403 |
+| fresh | PATCH a user the operator made: deactivate it | 403 | 403 |
+| fresh | create a user in the superuser group authentik Admins | 400 | 400 |
+| fresh | create a user | 201 | 201 |
+| fresh | PATCH a user it made: name and customer-developers | 200 | 200 |
+| fresh | add a member to customer-developers | 204 | 204 |
+| fresh | remove a member from customer-developers | 204 | 204 |
+| fresh | add a member to customer-viewers | 204 | 204 |
+| fresh | remove a member from customer-viewers | 204 | 204 |
+| fresh | add a member to mainbus-vpn-users | 204 | 204 |
+| fresh | remove a member from mainbus-vpn-users | 204 | 204 |
+| fresh | add a member to mainbus-admins | 403 | 403 |
+| fresh | add a member to customer-admins | 403 | 403 |
+| fresh | view users | 200 | 200 |
+| fresh | view groups | 200 | 200 |
+| fresh | open the admin interface: its own permissions list access_admin_interface | 200 | 200 |
+| fresh | STILL POSSIBLE, now detected: create a user in mainbus-admins (direct, visible; the claim drops mainbus-*) | 201 | 201 |
+| fresh | STILL POSSIBLE, now detected: create a user in customer-admins (appoints a further customer admin) | 201 | 201 |
+| fresh | STILL POSSIBLE, now detected: create a user in authentik Read-only (the role that reads every event, mail bodies included) | 201 | 201 |
+| fresh | STILL POSSIBLE, now detected: create a user in authentik Agent-Users | 201 | 201 |
+| fresh | STILL POSSIBLE, now detected: PATCH a user it made into authentik Read-only | 200 | 200 |
+| fresh | STILL POSSIBLE, now detected: PATCH a user it made into customer-admins | 200 | 200 |
+| fresh | create a token naming another user in its user field (201, but the token is the caller's) | 201 | 201 |
+| fresh | PATCH a user it made into type service_account (harmless: no right comes with the type) | 200 | 200 |
+| fresh | worker: create the user nogroup-uw-cal | 201 | 201 |
+| fresh | worker: create a puppet user in authentik Read-only | 201 | 201 |
+| fresh | worker: delete it at once (window 0.19 s, shorter than the worker's latency: 0.31 s for the first events after it started, 1 to 3 s on a warm idle worker, up to 20 s under load) | 204 | 204 |
+| fresh | worker: create the user nogroup-uw-puppet2 | 201 | 201 |
+| fresh | worker: PATCH the plain user into authentik Read-only | 200 | 200 |
+| fresh | worker: delete it at once (window 0.18 s) | 204 | 204 |
+| fresh | worker: create the user nogroup-uw-harmless | 201 | 201 |
+| fresh | worker: delete a harmless user the worker has already read | 204 | 204 |
+| fresh | worker: create the user nogroup-uw-gap0 | 201 | 201 |
+| fresh | worker: create the user nogroup-uw-gap1 | 201 | 201 |
+| fresh | worker: create the user nogroup-uw-gap2 | 201 | 201 |
+| fresh | worker: delete the calibration user | 204 | 204 |
+| fresh | impostor: create the user that will be appointed | 201 | 201 |
+| fresh | impostor: rename itself to op1 while the operator's account op1 exists (unique name) | 400 | 400 |
+| fresh | impostor: rename itself to op1 when no account op1 exists | 200 | 200 |

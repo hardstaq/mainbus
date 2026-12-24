@@ -1,0 +1,62 @@
+#!/bin/bash
+# MainBus seed for {{ hcloud_nodes_node }}, run in Hetzner's rescue system
+# before the node's first boot (hcloud_nodes, tasks/first_boot.yml; ADR-0038,
+# "Servers, image and first boot"). Writes the first-boot script (the role
+# first_boot's combustion.sh.j2) to the seed Volume, an ext4 labelled
+# combustion that Combustion reads at the first boot as combustion/script,
+# and formats the data Volume (ext4, longhorn) and the images Volume (XFS
+# with ftype=1, rke2-images), the labels node_base finds them by. Nothing
+# else: the server's own disk holds the snapshot and is never touched. No
+# secret: the first-boot script carries root's public key only.
+set -euo pipefail
+
+seed={{ hcloud_nodes_devices.seed }}
+data={{ hcloud_nodes_devices.data }}
+images={{ hcloud_nodes_devices.images }}
+
+# Only in the rescue system: never on a node that has booted (Combustion's
+# marker), never with / on a disk of the server.
+if [ -e /etc/mainbus-firstboot ]; then
+  echo "{{ hcloud_nodes_node }} runs its own system, not the rescue system: nothing written" >&2
+  exit 1
+fi
+case $(findmnt -n -o SOURCE /) in
+  /dev/sd* | /dev/vd* | /dev/nvme* | /dev/disk/*)
+    echo "/ is on a disk here, so this is not the rescue system: nothing written" >&2
+    exit 1
+    ;;
+esac
+for dev in "$seed" "$data" "$images"; do
+  if [ ! -b "$dev" ]; then
+    echo "no Volume at $dev: is it attached to {{ hcloud_nodes_node }}?" >&2
+    exit 1
+  fi
+done
+
+# The rescue system is Debian; xfsprogs may be missing from it.
+if ! command -v mkfs.xfs >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get -qq update
+  DEBIAN_FRONTEND=noninteractive apt-get -qq install -y xfsprogs
+fi
+
+# A seed of an earlier, interrupted run may still be mounted.
+for dev in "$seed" "$data" "$images"; do
+  if findmnt -n -S "$(readlink -f "$dev")" >/dev/null; then
+    umount "$(readlink -f "$dev")"
+  fi
+done
+
+mkfs.ext4 -q -F -L combustion "$seed"
+mnt=$(mktemp -d)
+mount "$seed" "$mnt"
+mkdir -p "$mnt/combustion"
+echo {{ first_boot_script | b64encode }} | base64 -d > "$mnt/combustion/script"
+chmod 0755 "$mnt/combustion/script"
+sync
+umount "$mnt"
+rmdir "$mnt"
+
+mkfs.ext4 -q -F -L longhorn "$data"
+mkfs.xfs -q -f -n ftype=1 -L rke2-images "$images"
+sync
+echo "mainbus seed written for {{ hcloud_nodes_node }}"

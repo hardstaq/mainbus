@@ -1,0 +1,86 @@
+---
+# What mainbus down and mainbus purge remove on Hetzner Cloud, from the listings
+# tasks/main.yml registers; tests/hcloud_teardown/judgements.yml checks them
+# on fixtures. Every listing asks for this environment's label, and every
+# object's labels are checked again here, whatever the API answered: nothing
+# without mainbus/env=<env> is ever deleted.
+hcloud_teardown_env: "{{ mainbus_environment }}"
+hcloud_teardown_selector: mainbus/env={{ hcloud_teardown_env }}
+hcloud_teardown_nodes: "{{ groups['mainbus_nodes'] | default([]) }}"
+
+# Every server of the project, labelled or not: the project is this
+# environment's alone (ADR-0038, "Projects and tokens").
+hcloud_teardown_servers: "{{ hcloud_teardown_server_info.hcloud_server_info | default([]) }}"
+hcloud_teardown_target_servers: >-
+  {{ hcloud_teardown_servers | selectattr('labels.mainbus/env', 'defined')
+     | selectattr('labels.mainbus/env', 'eq', hcloud_teardown_env) | list }}
+# Any other server stops both mainbus down and mainbus purge before any write: one
+# of another environment or made by hand may use the Network, the Firewall or
+# an address, and is never ours to delete.
+hcloud_teardown_foreign_servers: >-
+  {{ hcloud_teardown_servers
+     | rejectattr('id', 'in', hcloud_teardown_target_servers | map(attribute='id') | list)
+     | map(attribute='name') | list }}
+# Labelled for this environment but not a node of the inventory (a node
+# taken out of it, the temporary server of mainbus node-image, a smoke test's):
+# removed too, since it is ours and billed, and named in the output.
+hcloud_teardown_unlisted_servers: >-
+  {{ hcloud_teardown_target_servers | map(attribute='name') | reject('in', hcloud_teardown_nodes) | list }}
+
+# The data, images and seed Volumes, by label: deleted by
+# mainbus down with their servers (ADR-0038: down keeps the addresses, not the
+# Volumes; mainbus up formats new ones).
+hcloud_teardown_target_volumes: >-
+  {{ hcloud_teardown_volume_info.hcloud_volume_info | default([]) | selectattr('labels.mainbus/env', 'defined')
+     | selectattr('labels.mainbus/env', 'eq', hcloud_teardown_env) | list }}
+
+# mainbus purge only: the node image of mainbus node-image.
+hcloud_teardown_target_snapshots: >-
+  {{ hcloud_teardown_snapshot_info.hcloud_image_info | default([]) | selectattr('type', 'eq', 'snapshot')
+     | selectattr('labels.mainbus/env', 'defined')
+     | selectattr('labels.mainbus/env', 'eq', hcloud_teardown_env) | list }}
+
+# mainbus purge only: what mainbus reserve's absent (which purge runs for the
+# stable objects) refuses the environment for, checked before the first call
+# so a purge never deletes the servers, the Volumes and the snapshot and then
+# stops halfway (roles/hcloud_reserve, vars/main.yml).
+hcloud_teardown_purge_problems: >-
+  {{ (mainbus_env | default({}) | mainbus_hcloud_reserve_problems(mainbus_env_file, mainbus_node_ips))
+     if hcloud_teardown_purge else [] }}
+
+# mainbus purge --logs-bucket adds one: servers of this environment still
+# present, since Loki writes to the logs bucket. Foreign servers are refused
+# above already, so with the option no servers means none in the project.
+hcloud_teardown_refusals: >-
+  {{ (['The project holds servers not labelled mainbus/env=' ~ hcloud_teardown_env ~ ': '
+       ~ hcloud_teardown_foreign_servers | join(', ')
+       ~ '. mainbus down and mainbus purge delete nothing while it does: the project is this environment'
+       ~ "'s alone (ADR-0038), and such a server is another environment's or made by hand, and may use"
+       ~ " the environment's Network, Firewall or addresses. Delete it in the console or move it to a"
+       ~ ' project of its own, then run the command again.'] if hcloud_teardown_foreign_servers else [])
+     + (['The environment still has servers: ' ~ hcloud_teardown_target_servers | map(attribute='name') | join(', ')
+         ~ '. mainbus purge --logs-bucket deletes the logs bucket only once they are gone (Loki writes to it): run'
+         ~ ' mainbus down -e ' ~ hcloud_teardown_env ~ ' first, then this command again. Nothing was changed.']
+        if (mainbus_purge_logs_bucket | default(false) | bool) and hcloud_teardown_target_servers else []) }}
+
+# mainbus purge, after mainbus reserve's absent (which deletes the addresses named
+# for the inventory's nodes and the VPN): the addresses still labelled for
+# this environment. Deleted by label (a node taken out of the inventory
+# leaves its Primary IP), then listed again: any still there fails the run.
+hcloud_teardown_left_primary_ips: >-
+  {{ hcloud_teardown_primary_ip_info.hcloud_primary_ip_info | default([]) | selectattr('labels.mainbus/env', 'defined')
+     | selectattr('labels.mainbus/env', 'eq', hcloud_teardown_env) | list }}
+hcloud_teardown_left_floating_ips: >-
+  {{ hcloud_teardown_floating_ip_info.hcloud_floating_ip_info | default([])
+     | selectattr('labels.mainbus/env', 'defined')
+     | selectattr('labels.mainbus/env', 'eq', hcloud_teardown_env) | list }}
+# A Load Balancer holds its own IPv4.
+hcloud_teardown_left_load_balancers: >-
+  {{ hcloud_teardown_load_balancer_info.hcloud_load_balancer_info | default([])
+     | selectattr('labels.mainbus/env', 'defined')
+     | selectattr('labels.mainbus/env', 'eq', hcloud_teardown_env) | list }}
+hcloud_teardown_left_addresses: >-
+  {{ (hcloud_teardown_left_primary_ips | map(attribute='name') | map('regex_replace', '^', 'Primary IP ') | list)
+     + (hcloud_teardown_left_floating_ips | map(attribute='name') | map('regex_replace', '^', 'Floating IP ') | list)
+     + (hcloud_teardown_left_load_balancers | map(attribute='name') | map('regex_replace', '^', 'Load Balancer ')
+        | list) }}

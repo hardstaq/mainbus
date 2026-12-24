@@ -1,0 +1,66 @@
+---
+# The hcloud values of RKE2's rke2-traefik chart (40.1.29), replacing
+# ../helmchartconfig.yaml's valuesContent whole. Equal to those values but
+# for two things, which mainbus test holds:
+#
+# - service: a ClusterIP, no kube-vip annotation and no
+#   allocateLoadBalancerNodePorts (the API server refuses that field on a
+#   Service that is not a LoadBalancer). The Hetzner Load Balancer reaches
+#   the host ports, not this Service.
+# - web and websecure trust PROXY protocol and X-Forwarded-* only from
+#   ${ingress_trusted_ips}, the Load Balancer's private /32: never the node
+#   subnet, which customer pods can masquerade as. Another source is served
+#   with its own address (Traefik ignores its PROXY header), as the VPN's
+#   traefik-vpn callers are.
+#
+# No git-ssh entrypoint: Git goes over HTTPS only (ADR-0038).
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: rke2-traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    ingressClass:
+      enabled: true
+      name: traefik
+    service:
+      spec:
+        type: ClusterIP
+    ports:
+      web:
+        http:
+          redirections:
+            entryPoint:
+              to: websecure
+              scheme: https
+              permanent: true
+        proxyProtocol:
+          trustedIPs: ["${ingress_trusted_ips}"]
+        forwardedHeaders:
+          trustedIPs: ["${ingress_trusted_ips}"]
+      websecure:
+        asDefault: true
+        proxyProtocol:
+          trustedIPs: ["${ingress_trusted_ips}"]
+        forwardedHeaders:
+          trustedIPs: ["${ingress_trusted_ips}"]
+      vpn:
+        port: 8444
+        asDefault: true
+        expose:
+          default: false
+        protocol: TCP
+        http:
+          tls:
+            enabled: true
+    providers:
+      kubernetesCRD:
+        allowCrossNamespace: false
+        allowExternalNameServices: false
+      kubernetesIngress:
+        allowExternalNameServices: false
+    resources:
+      requests:
+        cpu: ${sizing_traefik_traefik_requests_cpu:=100m}
+        memory: ${sizing_traefik_traefik_requests_memory:=144Mi}

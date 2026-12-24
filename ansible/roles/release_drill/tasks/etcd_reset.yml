@@ -1,0 +1,114 @@
+---
+# On the first server (the one the others join, rke2_server's config.yaml):
+# the cluster reset restore from the local snapshot, then the start
+# (docs.rke2.io, "Backup and Restore", "Restoring Snapshots": `rke2 server
+# --cluster-reset --cluster-reset-restore-path=<PATH-TO-SNAPSHOT>`, then
+# `systemctl start rke2-server`). config.yaml enables etcd-s3, with which
+# RKE2 would read the path as an object name in the bucket; for a local
+# file the documentation adds --etcd-s3=false. RKE2 moves the current
+# database to db/etcd-old-<timestamp>.
+#
+# The reset runs as a transient systemd service, not from the SSH session.
+# A reset runs RKE2's own containerd and kubelet, and RKE2 picks the
+# systemd cgroup driver only when systemd started it (k3s
+# pkg/agent/containerd/config_linux.go: INVOCATION_ID set). Run from the
+# session it wrote containerd's config with
+# SystemdCgroup false and ran its kubelet with cgroupfs, and the restarted
+# rke2-server's kubelet still got cgroupfs from the runtime (most likely
+# the reset's containerd, still running). That kubelet, against containers
+# made with systemd cgroups, killed and recreated every pod on the server
+# (SandboxChanged), the Longhorn instance manager with the engines of the
+# volumes attached there among them, and those volumes faulted
+# (https://docs.hardstaq.com/mainbus/drills.html#etcd-rke2-cluster-reset-restore). As a service it
+# gets the same driver as rke2-server, and when RKE2 exits systemd stops what is left in the
+# service (its containerd and kubelet) before rke2-server starts.
+#
+# Around it: no etcd on the other servers before the reset and before the
+# start, and the restored etcd a cluster of one afterwards (etcd_stop.yml
+# says why).
+
+- name: Check that no etcd runs on the other servers before the reset
+  ansible.builtin.include_tasks: etcd_peers_gone.yml
+  vars:
+    release_drill_etcd_peers_why: before the cluster reset
+
+- name: Reset the cluster from {{ release_drill_etcd_snapshot_path }}
+  ansible.builtin.command:
+    argv:
+      - systemd-run
+      - --unit={{ release_drill_etcd_reset_unit }}
+      - --wait
+      - --pipe
+      - --collect
+      - --quiet
+      # As rke2-server.service: no notify (the reset never says READY), the
+      # cgroup delegated to RKE2, its limits.
+      - --property=Type=exec
+      - --property=Delegate=yes
+      - --property=LimitNOFILE=1048576
+      - --property=TasksMax=infinity
+      - --property=RuntimeMaxSec={{ release_drill_etcd_reset_timeout }}
+      - /usr/bin/rke2
+      - server
+      - --cluster-reset
+      - --etcd-s3=false
+      - --cluster-reset-restore-path={{ release_drill_etcd_snapshot_path }}
+  register: release_drill_etcd_reset_cmd
+  changed_when: true
+  failed_when: false
+
+- name: Check that RKE2 reset the cluster
+  ansible.builtin.assert:
+    that: release_drill_etcd_reset_ok | bool
+    fail_msg: >-
+      rke2 server --cluster-reset did not say "{{ release_drill_etcd_reset_message }}" (rc
+      {{ release_drill_etcd_reset_cmd.rc }}): {{ (release_drill_etcd_reset_cmd.stderr | default(''))[-1500:] }}
+      Every server is stopped. See https://docs.hardstaq.com/mainbus/drills.html#when-the-etcd-drill-stops.
+    success_msg: "{{ release_drill_etcd_reset_message }} (rc {{ release_drill_etcd_reset_cmd.rc }})."
+
+- name: Check that nothing of the reset still runs
+  ansible.builtin.include_tasks: etcd_runtime_gone.yml
+  vars:
+    release_drill_etcd_runtime_why: after the cluster reset
+
+- name: Check that no etcd runs on the other servers before the start
+  ansible.builtin.include_tasks: etcd_peers_gone.yml
+  vars:
+    release_drill_etcd_peers_why: before the first server starts
+
+- name: Start rke2-server on the first server
+  ansible.builtin.command:
+    cmd: timeout {{ release_drill_etcd_start_timeout }} systemctl start rke2-server.service
+  changed_when: true
+
+- name: Wait for the API on the first server
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} get --raw /readyz"
+  register: release_drill_etcd_readyz
+  until: release_drill_etcd_readyz.rc == 0
+  retries: 60
+  delay: 10
+  changed_when: false
+
+# The restore took only if the first server's etcd is a cluster of one,
+# itself: an old etcd still running elsewhere would have taken it back into
+# the old cluster, with all its members and newer data
+# (https://docs.hardstaq.com/mainbus/drills.html). Stops here, before any other server's database is moved.
+- name: Read etcd's members on the first server
+  ansible.builtin.script:
+    cmd: etcd-members.sh
+  register: release_drill_etcd_members_cmd
+  until: release_drill_etcd_members_cmd.rc == 0
+  retries: 6
+  delay: 10
+  changed_when: false
+  failed_when: false
+
+- name: Check that the restored etcd has only the first server as member
+  ansible.builtin.assert:
+    that: release_drill_etcd_reset_members_problems | length == 0
+    fail_msg: >-
+      etcd drill, after the reset: {{ release_drill_etcd_reset_members_problems | join('; ') }}.
+      The other servers are stopped and their databases untouched; see
+      https://docs.hardstaq.com/mainbus/drills.html#when-the-etcd-drill-stops.
+    success_msg: "etcd on {{ inventory_hostname }} is a cluster of one after the reset."

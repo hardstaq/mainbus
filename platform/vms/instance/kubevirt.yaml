@@ -1,0 +1,107 @@
+---
+# The KubeVirt custom resource: virt-operator installs KubeVirt 1.10.0 (its own
+# version) from it. Keys checked against the KubeVirt CRD in
+# ../operators/kubevirt/kubevirt-operator.yaml (kubeconform). See ../README.md.
+#
+# ${virtualization_infra_replicas} is the environment's
+# virtualization.infra_replicas (environment.yml), substituted by Flux from
+# the ConfigMap mainbus-environment.
+apiVersion: kubevirt.io/v1
+kind: KubeVirt
+metadata:
+  name: kubevirt
+  namespace: kubevirt
+spec:
+  certificateRotateStrategy: {}
+  configuration:
+    developerConfiguration:
+      # No feature gates. The nodes have /dev/kvm (hardware virtualisation,
+      # nested on the workstation), so no software emulation (useEmulation
+      # stays off). Live migration, DataVolumes and the serial console need
+      # no gate in 1.10. Beta gates are on unless disabled
+      # (pkg/virt-config/featuregate in 1.10.0): Snapshot and the others the
+      # release's feature-gates.json lists as Beta (1.10 adds UtilityVolumes
+      # and VSOCK among them); KubevirtSeccompProfile is GA in 1.10.
+      featureGates: []
+    # A node drain (mainbus maintain) live-migrates VMs whose volumes allow it
+    # (longhorn-migratable) and shuts down the others, which their
+    # runStrategy then starts elsewhere. The default, None, shuts every VM
+    # down without trying to migrate it; LiveMigrate would block the drain
+    # on every VM with a ReadWriteOnce disk.
+    evictionStrategy: LiveMigrateIfPossible
+    # virt-template (VirtualMachineTemplate, the Beta gate Template) is two
+    # more pods (virt-template-apiserver and -controller) that the lab does
+    # not use. Off until a template workflow is needed.
+    virtTemplateDeployment:
+      enabled: false
+    imagePullPolicy: IfNotPresent
+  # virt-api, virt-controller and virt-exportproxy: KubeVirt's default is 2
+  # each (virt-api scales with the node count). The environment sets it: 1 in
+  # the local lab, which also makes their PodDisruptionBudgets allow 0, so a
+  # drain never waits for them. virt-operator is a plain Deployment of the
+  # manifest (2 replicas), not governed by this field.
+  infra:
+    replicas: ${virtualization_infra_replicas}
+  # Requests sized from measurements (container working set and CPU, median
+  # over 6 h of the monitoring stack's data, rounded up), in place of
+  # the operator's built-in ones (virt-api 5m/500Mi, virt-controller
+  # 10m/275Mi, virt-exportproxy 5m/150Mi, virt-handler 10m/325Mi). No limits,
+  # as upstream. virt-handler grows with the VMs on its node: measured with
+  # one or two small test VMs. See ../README.md, Resources.
+  # The variables make the JSON lines longer than 120 characters; a
+  # literal block cannot be wrapped without changing the patch.
+  # yamllint disable rule:line-length
+  customizeComponents:
+    patches:
+      - resourceType: Deployment
+        resourceName: virt-api
+        type: strategic
+        patch: |
+          {"spec": {"template": {"spec": {"containers": [
+            {"name": "virt-api", "resources": {"requests": {"cpu": "${sizing_vms_virt_api_requests_cpu:=5m}", "memory": "${sizing_vms_virt_api_requests_memory:=224Mi}"}}}]}}}}
+      - resourceType: Deployment
+        resourceName: virt-controller
+        type: strategic
+        patch: |
+          {"spec": {"template": {"spec": {"containers": [
+            {"name": "virt-controller", "resources": {"requests": {"cpu": "${sizing_vms_virt_controller_requests_cpu:=5m}", "memory": "${sizing_vms_virt_controller_requests_memory:=96Mi}"}}}]}}}}
+      - resourceType: Deployment
+        resourceName: virt-exportproxy
+        type: strategic
+        patch: |
+          {"spec": {"template": {"spec": {"containers": [
+            {"name": "exportproxy", "resources": {"requests": {"cpu": "${sizing_vms_exportproxy_requests_cpu:=5m}", "memory": "${sizing_vms_exportproxy_requests_memory:=16Mi}"}}}]}}}}
+      - resourceType: DaemonSet
+        resourceName: virt-handler
+        type: strategic
+        patch: |
+          {"spec": {"template": {"spec": {"containers": [
+            {"name": "virt-handler", "resources": {"requests": {"cpu": "${sizing_vms_virt_handler_requests_cpu:=5m}", "memory": "${sizing_vms_virt_handler_requests_memory:=96Mi}"}}}]}}}}
+  # yamllint enable rule:line-length
+  imagePullPolicy: IfNotPresent
+  # Empty: running VMs keep the old virt-launcher after an upgrade, and the
+  # upstream alert OutdatedVirtualMachineInstanceWorkloads fires 24 h after
+  # it (../README.md, "Monitoring"; https://docs.hardstaq.com/mainbus/alerts.html). Setting it
+  # would move or restart running VMs during an upgrade.
+  workloadUpdateStrategy: {}
+  # Monitoring (../README.md, "Monitoring"). virt-operator writes a
+  # ServiceMonitor, a PrometheusRule (KubeVirt's upstream alerts) and a Role
+  # and RoleBinding kubevirt-monitoring only if monitorNamespace exists and
+  # holds the ServiceAccount monitorAccount when it builds the install
+  # strategy; its defaults (openshift-monitoring or monitoring,
+  # prometheus-k8s) do not exist here. Both point at kubevirt and the
+  # ServiceAccount vms-operators declares (../operators/monitor-account.yaml),
+  # so nothing here waits for the monitoring stack: virt-operator
+  # re-initialises when the Prometheus Operator CRDs appear, and Alloy's
+  # ClusterRole already reads services, endpoints and pods in every
+  # namespace. The three fields are part of the install strategy's ID, so
+  # changing them rebuilds it.
+  monitorNamespace: kubevirt
+  monitorAccount: monitor-account
+  serviceMonitorNamespace: kubevirt
+  # The KubeVirt resource cannot be deleted while VMs, VM instances or VM
+  # instance replica sets exist: virt-operator's webhook refuses. Empty (no
+  # default) lets it go, and the uninstall deletes KubeVirt's CRDs and with
+  # them every VM (release-1.10, pkg/virt-operator/webhooks/webhook.go).
+  # ../README.md, "Turning the VM component on and off".
+  uninstallStrategy: BlockUninstallIfWorkloadsExist

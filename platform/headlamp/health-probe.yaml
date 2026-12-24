@@ -1,0 +1,69 @@
+---
+# The health probe of Headlamp's console (README.md, "The health probe on
+# hcloud"). Headlamp 0.46.0 polls GET /clusters/<context>/healthz every 5
+# seconds (frontend/src/lib/k8s/api/v1/clusterApi.ts, testClusterHealth), also
+# on the sign-in dialog, where no token exists yet, and its backend forwards
+# the request to the API server as it came. On hcloud the API server admits
+# anonymous requests on /readyz alone (ADR-0038, "The API's health check"),
+# so that poll gets 401, and the red banner "Lost connection to the cluster.
+# Cluster <context> is not healthy" shows when the sign-in ends (the page
+# keeps the failed poll until the next one, which backs off by 5 s per
+# failure).
+#
+# The fix is here, not in the API server: this one path is rewritten to
+# /readyz, which the API server answers to anyone, signed in or not, and which
+# is the stronger check (it fails without etcd, /healthz does not). Nothing is
+# opened to anonymous callers, and sign-in is untouched.
+#
+# A second Ingress for the same host, for this one path only, as Forgejo's
+# git-limit.yaml does for Git: Traefik orders routers by rule length, so this
+# one wins over the chart's PathPrefix("/") for exactly this path. If the
+# Middleware is missing or wrong, Traefik drops this router and the request
+# falls through to the chart's Ingress: the console works and the banner
+# comes back, nothing more.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: headlamp-readyz
+  namespace: mainbus-headlamp
+  labels:
+    app.kubernetes.io/name: headlamp
+    app.kubernetes.io/part-of: headlamp
+spec:
+  # The in-cluster context is named after the environment
+  # (inClusterContextName in helmrelease.yaml).
+  replacePath:
+    path: /clusters/${mainbus_environment}/readyz
+---
+# The chart Ingress's class, host, entrypoints and certificate (helmrelease.yaml,
+# values.ingress), and Headlamp's own Service (fullnameOverride, port http).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: headlamp-health
+  namespace: mainbus-headlamp
+  labels:
+    app.kubernetes.io/name: headlamp
+    app.kubernetes.io/part-of: headlamp
+  annotations:
+    # exposure.headlamp in environment.yml (ADR-0026): vpn, or websecure,vpn.
+    traefik.ingress.kubernetes.io/router.entrypoints: ${headlamp_entrypoints}
+    # <namespace>-<name>@kubernetescrd.
+    traefik.ingress.kubernetes.io/router.middlewares: mainbus-headlamp-headlamp-readyz@kubernetescrd
+spec:
+  ingressClassName: traefik
+  tls:
+    - secretName: headlamp-tls
+      hosts:
+        - ${headlamp_host}
+  rules:
+    - host: ${headlamp_host}
+      http:
+        paths:
+          - path: /clusters/${mainbus_environment}/healthz
+            pathType: Exact
+            backend:
+              service:
+                name: headlamp
+                port:
+                  name: http

@@ -1,0 +1,49 @@
+---
+# The customer repository mainbus-operator/customer-objects in this
+# installation's Forgejo (ADR-0024; created by
+# platform/forgejo/customer-objects). Read over the in-cluster Service, plain
+# HTTP: Forgejo is VPN-only behind Traefik, whose vpn entrypoint does not
+# admit flux-system, and the account is mainbus-flux, restricted and
+# read-only, which sees this repository only.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: customer-objects
+  namespace: flux-system
+spec:
+  interval: 1m
+  timeout: 60s
+  url: http://forgejo-http.mainbus-forgejo.svc:3000/mainbus-operator/customer-objects.git
+  ref:
+    branch: master
+  # username and password of mainbus-flux (generated,
+  # clusters/<env>/secrets/customer-objects).
+  secretRef:
+    name: customer-objects-auth
+---
+# Applies namespaces/ of that repository as the identity customer-objects,
+# which may only create customer namespaces, their quota and limits, and
+# RoleBindings of admin to customer-* groups; the ValidatingAdmissionPolicies
+# (../policy) judge every object. No variable substitution and no
+# decryption: the repository holds plain manifests only.
+#
+# prune: an object removed from the repository is deleted, except
+# namespaces, which carry kustomize.toolkit.fluxcd.io/prune=disabled (the
+# policy requires it) and which the identity cannot delete anyway.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: customer-objects
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 1m
+  path: ./namespaces
+  prune: true
+  # Not waiting: a customer namespace has nothing that becomes Ready.
+  wait: false
+  timeout: 2m
+  serviceAccountName: customer-objects
+  sourceRef:
+    kind: GitRepository
+    name: customer-objects

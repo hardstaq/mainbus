@@ -1,0 +1,143 @@
+---
+# mainbus-ci's boundary (README.md, "Network"): written as the customer boundary is
+# (platform/customer-namespaces/policy/network.yaml, whose comments say how
+# Canal's Calico reads a ClusterNetworkPolicy), so nothing written in the
+# namespace can open it. Its pods reach CoreDNS, Traefik's websecure and vpn
+# entrypoints (Forgejo, its registry and Git at git.<domain>; the customers'
+# public applications), each other (a job's runner and the cache server)
+# and the public internet; no other pod or Service of the cluster, the
+# platform's and every customer namespace's alike, no node and no private
+# network. Forgejo's in-cluster Service is closed too: the runner and the
+# spawner use https://git.<domain>.
+#
+# Rules run in order, the first match decides, and none accepts: Pass hands
+# the packet on (to mainbus-ci's own NetworkPolicies, networkpolicy.yaml,
+# which deny by default); a packet that matches no rule here goes on to the
+# next Admin policy, the SMTP block (platform/mail-relay/egress, 200), which
+# covers mainbus-ci as it covers every namespace that is not a customer's:
+# a job sends no mail itself.
+#
+# Calico judges a packet after kube-proxy (and a hostPort) chose the pod
+# behind a Service address, so git.<domain> (traefik-vpn's ClusterIP), the
+# ingress address (on libvirt a kube-vip address on the nodes' network, a
+# LoadBalancer address kube-proxy takes in) and runner-cache.mainbus-ci.svc
+# arrive here as the pods behind them and pass before the Deny of the nodes
+# and private networks; an address no Service or hostPort claims, a node's
+# own port among them, is denied. The API server is a node's port too (the
+# kubernetes Service's endpoints are the servers' addresses): the spawner
+# alone reaches it, through mainbus-ci-spawner-api below.
+apiVersion: policy.networking.k8s.io/v1alpha2
+kind: ClusterNetworkPolicy
+metadata:
+  name: mainbus-ci-boundary
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  tier: Admin
+  # After the customer boundary (100), before the SMTP block (200); the
+  # customer boundary's subject never overlaps this one.
+  priority: 150
+  subject:
+    namespaces:
+      matchLabels:
+        kubernetes.io/metadata.name: mainbus-ci
+  egress:
+    - name: cluster-dns
+      action: Pass
+      to:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+      protocols:
+        - udp:
+            destinationPort:
+              number: 53
+        - tcp:
+            destinationPort:
+              number: 53
+    # git.<domain> resolves to traefik-vpn (the vpn entrypoint); a
+    # customer's public application to the ingress address (websecure).
+    - name: traefik
+      action: Pass
+      to:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: rke2-traefik
+                app.kubernetes.io/instance: rke2-traefik-kube-system
+      protocols:
+        - destinationNamedPort: websecure
+        - destinationNamedPort: vpn
+    - name: own-namespace
+      action: Pass
+      to:
+        - namespaces:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-ci
+    # Every other namespace: the platform's and the customers'.
+    - name: cluster
+      action: Deny
+      to:
+        - namespaces:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: NotIn
+                values: [mainbus-ci]
+    # The nodes and the private networks, every port and protocol: the
+    # nodes' own ports (kubelet, RKE2's supervisor, etcd, node exporters, the
+    # API server), the hypervisor's network and the operator's VPN peers,
+    # the providers' metadata services, every address of the pod and Service
+    # networks no rule above passed. ${ci_private_peers}: 10.0.0.0/8,
+    # 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 and 169.254.0.0/16, and,
+    # where they fall outside them, the nodes' networks, each node's
+    # addresses (its public one on hcloud and aws) and the VPN's address
+    # (group_vars mainbus_ci_private_peers). Not the public ingress address
+    # on hcloud and aws, a load balancer's and no node's: a job reaches the
+    # customers' public applications there as the internet does.
+    - name: nodes-and-private-networks
+      action: Deny
+      to: ${ci_private_peers}
+---
+# The spawner's way to the API server (rust/src/ci/kube.rs; its Role in
+# rbac.yaml): TCP 6443 on the nodes and private networks, where the
+# kubernetes Service's endpoints are (each server's address on the nodes'
+# network). Before the boundary (150), whose Deny of those networks would
+# take it; Pass hands the packet to the spawner's NetworkPolicy
+# (networkpolicy.yaml, mainbus-ci-spawner), which allows 6443 alone. The
+# job pods are not this policy's subject: they never reach a node's port,
+# the API server's included. The label is the spawner's Deployment's; the
+# Jobs' admission policy (admission.yaml) requires app.kubernetes.io/name:
+# ci-job on every Job's pod, so no pod the spawner's token makes carries
+# the spawner's (its Role creates Jobs, never Pods).
+apiVersion: policy.networking.k8s.io/v1alpha2
+kind: ClusterNetworkPolicy
+metadata:
+  name: mainbus-ci-spawner-api
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  tier: Admin
+  priority: 149
+  subject:
+    pods:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: mainbus-ci
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: runner-spawner
+  egress:
+    - name: api-server
+      action: Pass
+      to: ${ci_private_peers}
+      protocols:
+        - tcp:
+            destinationPort:
+              number: 6443

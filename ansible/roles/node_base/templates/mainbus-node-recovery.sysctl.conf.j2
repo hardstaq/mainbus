@@ -1,0 +1,14 @@
+# Managed by MainBus (node_base, tasks/recovery.yml). Changes here are
+# overwritten.
+#
+# The hung task detector: a task in D state for hung_task_timeout_secs is
+# reported in the kernel log with its stack (0, off, on Leap Micro
+# by default, which leaves a hang without one;
+# https://docs.hardstaq.com/mainbus/maintenance.html#a-node-cut-off-from-the-network).
+# With node_recovery on
+# (environment.yml) it also panics the node, which reboots kernel.panic
+# seconds later; kernel.panic is also what the kubelet sets.
+kernel.hung_task_timeout_secs = {{ mainbus_node_recovery_hung_task_secs }}
+kernel.hung_task_check_interval_secs = {{ mainbus_node_recovery_hung_task_check_secs }}
+kernel.hung_task_panic = {{ 1 if node_base_recovery | bool else 0 }}
+kernel.panic = {{ mainbus_node_recovery_panic_secs }}

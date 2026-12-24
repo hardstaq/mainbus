@@ -1,0 +1,64 @@
+---
+# One refusal of stub_run.yml: a running network under this environment's
+# name that is not this environment's (another environment's metadata, or
+# none and another domain or bridge). The role must stop at its ownership
+# check (tasks/owner.yml), having asked virsh nothing but to read, and leave both
+# definitions as they were.
+- name: Forget earlier calls ({{ case.name }})
+  ansible.builtin.file:
+    path: "{{ calls }}"
+    state: absent
+
+- name: Write the foreign network ({{ case.name }})
+  ansible.builtin.copy:
+    dest: "{{ item }}"
+    mode: "0600"
+    content: |
+      <network>
+        <name>{{ mainbus_network.name }}</name>
+        <uuid>{{ stub_uuid }}</uuid>
+      {% if case.owner %}
+        <metadata>
+          <mainbus:network xmlns:mainbus="{{ mainbus_vm_namespace }}">
+            <mainbus:environment>{{ case.owner }}</mainbus:environment>
+          </mainbus:network>
+        </metadata>
+      {% endif %}
+        <bridge name='{{ case.bridge }}' stp='on' delay='0'/>
+        <domain name='{{ case.domain }}' localOnly='yes'/>
+      </network>
+  loop: ["{{ persistent }}", "{{ live }}"]
+
+- name: Run the role ({{ case.name }})
+  block:
+    - name: Run libvirt_network ({{ case.name }})
+      ansible.builtin.include_role:
+        name: libvirt_network
+        tasks_from: "{{ case.tasks_from }}"
+      vars:
+        libvirt_network_virsh: "{{ stub }}"
+
+    - name: It should have refused ({{ case.name }})
+      ansible.builtin.fail:
+        msg: "{{ case.name }}: libvirt_network went on with a network that is not {{ mainbus_environment }}'s"
+  rescue:
+    - name: Read the calls ({{ case.name }})
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_file
+
+    - name: Check the refusal ({{ case.name }})
+      vars:
+        called: "{{ (calls_file.content | b64decode).splitlines() | map('split', ' ') | map('first') | list }}"
+      ansible.builtin.assert:
+        that:
+          - ansible_failed_task.name is search('this environment owns the network')
+          - ansible_failed_result.msg is search(case.says)
+          - ansible_failed_result.msg is search('Nothing was changed')
+          - called == ['net-dumpxml']
+          - lookup('ansible.builtin.file', persistent) is search(case.domain | regex_escape)
+          - lookup('ansible.builtin.file', live) is search(case.domain | regex_escape)
+        fail_msg: >-
+          {{ case.name }}: {{ ansible_failed_result.msg | default('') }};
+          calls {{ calls_file.content | b64decode }}
+        quiet: true

@@ -1,0 +1,48 @@
+---
+# Not an open relay (ADR-0018): only the namespaces of components that send
+# mail reach the relay, on its SMTP port only, and the relay itself reaches
+# only DNS and the upstream's port. Canal enforces NetworkPolicies (Calico's
+# Felix in policy-only mode; README.md, "NetworkPolicy"). mainbus test checks the
+# list against the components whose mail settings point at the relay.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-mail-relay-isolation
+  namespace: mainbus-mail-relay
+spec:
+  # The chart's selector labels (fullnameOverride does not change them).
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mail
+      app.kubernetes.io/instance: mail-relay
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                # authentik, Forgejo, Vaultwarden, monitoring (Grafana, Alertmanager), and the
+                # VPN portal (wg-portal mails peer configurations).
+                values: [mainbus-authentik, mainbus-forgejo, mainbus-monitoring, mainbus-vaultwarden, mainbus-vpn]
+      ports:
+        - protocol: TCP
+          port: 587
+  egress:
+    # RKE2's CoreDNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The upstream, on its submission port only (environment.yml, mail).
+    - ports:
+        - protocol: TCP
+          port: ${mail_upstream_port}

@@ -1,0 +1,197 @@
+---
+# Runs the vpn_operator_peer role itself against a stub kubectl
+# (stub_kubectl.py), which answers like wg-portal v2.3.1's REST API: the
+# first run creates the interface, the peer and the client file; a second run
+# changes nothing; a lost client file is fetched again without a new peer; an
+# interface changed by hand is put back; and with Flux not Ready yet the role
+# only says so. Run by `mainbus test`; needs no cluster.
+- name: The operator's peer with a stub kubectl
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    calls: "{{ stub_dir }}/calls"
+    conf: "{{ stub_dir }}/wg-local.conf"
+    role_vars: &role_vars
+      vpn_operator_peer_kubectl: "{{ stub_dir }}/kubectl"
+      vpn_operator_peer_conf: "{{ conf }}"
+      vpn_operator_peer_ready_timeout: 2
+      vpn_operator_peer_poll_delay: 1
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-vpn-peer-test-
+      register: stub_tmp
+
+    - name: Install the stub kubectl
+      ansible.builtin.copy:
+        src: stub_kubectl.py
+        dest: "{{ stub_dir }}/kubectl"
+        mode: "0755"
+
+    - name: Flux is not Ready yet
+      ansible.builtin.include_role:
+        name: vpn_operator_peer
+      vars: *role_vars
+
+    - name: Read the calls of the run before Flux is Ready
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_waiting
+
+    # The wait polls (a retry line per poll shows progress in `mainbus up`):
+    # timeout 2 s at 1 s per poll is one try and 2 retries.
+    # Then one read of Flux's Ready message, which the role quotes.
+    - name: Before Flux is Ready nothing is called but the polled wait and Flux's reason, and nothing is written
+      ansible.builtin.assert:
+        that:
+          - (calls_waiting.content | b64decode).splitlines() | length == 4
+          - (calls_waiting.content | b64decode).splitlines() | reject('search', 'wait') | list | length == 1
+          - (calls_waiting.content | b64decode).splitlines() | select('search', 'get kustomization/wg-portal')
+            | list | length == 1
+          - vpn_operator_peer_not_ready.stdout == "dependency 'flux-system/authentik' is not ready"
+          - not (lookup('ansible.builtin.fileglob', conf, wantlist=True))
+        fail_msg: "{{ calls_waiting.content | b64decode }}"
+        quiet: true
+
+    - name: Flux becomes Ready, the VPN resolver available
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ stub_dir }}/{{ item }}"
+        mode: "0644"
+      loop: [ready, vpn-dns-available]
+
+    - name: First run
+      ansible.builtin.include_role:
+        name: vpn_operator_peer
+      vars: *role_vars
+
+    - name: Read the first run's results
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop:
+        - "{{ calls }}"
+        - "{{ stub_dir }}/interface.json"
+      register: first
+
+    - name: Read the client file's mode
+      ansible.builtin.stat:
+        path: "{{ conf }}"
+      register: conf_stat
+
+    - name: The first run creates the interface, the peer, and a 0600 client file with the contract's values
+      ansible.builtin.assert:
+        that:
+          - "'POST /interface/new' in log"
+          - "'POST /provisioning/new-peer' in log"
+          - "'GET /provisioning/data/peer-config?PeerId=Pub%2BKey/Operator%3D' in log"
+          - iface.PrivateKey == 'SERVER-PRIVATE'
+          - iface.PeerDefDns == ['10.43.0.53']
+          - iface.PeerDefAllowedIPs == ['10.43.0.0/16']
+          - iface.PeerDefEndpoint == mainbus_env.vpn.endpoint
+          - iface.ListenPort == 51820
+          - conf_stat.stat.exists and conf_stat.stat.mode == '0600'
+          - "'Endpoint = ' ~ mainbus_env.vpn.endpoint in lookup('ansible.builtin.file', conf)"
+        fail_msg: "{{ log }}"
+        quiet: true
+      vars:
+        log: "{{ first.results[0].content | b64decode }}"
+        iface: "{{ first.results[1].content | b64decode | from_json }}"
+
+    - name: Second run
+      ansible.builtin.include_role:
+        name: vpn_operator_peer
+      vars: *role_vars
+
+    - name: Read the calls after the second run
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: second
+
+    - name: The second run only reads
+      ansible.builtin.assert:
+        that:
+          - new_calls | select('match', '^(POST|PUT|DELETE) ') | list == []
+          - new_calls | select('match', '^GET /provisioning/data/peer-config') | list == []
+        fail_msg: "{{ new_calls }}"
+        quiet: true
+      vars:
+        new_calls: >-
+          {{ (second.content | b64decode).splitlines()[(first.results[0].content | b64decode).splitlines() | length:]
+             | reject('equalto', '') | list }}
+
+    # The DNS an interface made before platform/vpn-dns has: the cluster
+    # CoreDNS. The next run moves the defaults to the VPN resolver.
+    - name: Lose the client file and give the interface the old DNS
+      ansible.builtin.shell:
+        cmd: >-
+          rm -f {{ conf | quote }} &&
+          python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["PeerDefDns"]=["10.43.0.10"];
+          json.dump(d, open(p, "w"))' {{ (stub_dir ~ '/interface.json') | quote }}
+      changed_when: true
+
+    - name: Third run
+      ansible.builtin.include_role:
+        name: vpn_operator_peer
+      vars: *role_vars
+
+    - name: Read the calls after the third run
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop:
+        - "{{ calls }}"
+        - "{{ stub_dir }}/peers.json"
+        - "{{ stub_dir }}/interface.json"
+      register: third
+
+    - name: The third run fetches the file again and repairs the interface, without a second peer
+      ansible.builtin.assert:
+        that:
+          - new_calls | select('match', '^POST /provisioning/new-peer') | list == []
+          - new_calls | select('match', '^PUT /interface/by-id/wg0') | list | length == 1
+          - new_calls | select('match', '^GET /provisioning/data/peer-config') | list | length == 1
+          - third.results[1].content | b64decode | from_json | length == 1
+          - (third.results[2].content | b64decode | from_json).PeerDefDns == ['10.43.0.53']
+          - lookup('ansible.builtin.fileglob', conf, wantlist=True) | length == 1
+        fail_msg: "{{ new_calls }}"
+        quiet: true
+      vars:
+        new_calls: >-
+          {{ (third.results[0].content | b64decode).splitlines()[(second.content | b64decode).splitlines() | length:]
+             | reject('equalto', '') | list }}
+
+    # The VPN resolver's gate (tasks/main.yml): an existing interface on the
+    # cluster CoreDNS keeps it while Flux has not applied vpn-dns or
+    # wg-portal at the source's revision (wg-portal Ready at the revision
+    # before: an existing cluster right after the push), or the Deployment is
+    # not available; a new interface then gets the cluster CoreDNS; once all
+    # hold, the interface moves to the resolver.
+    - name: The interface goes back to the cluster CoreDNS, as before platform/vpn-dns
+      ansible.builtin.shell:
+        cmd: >-
+          python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["PeerDefDns"]=["10.43.0.10"];
+          json.dump(d, open(p, "w"))' {{ (stub_dir ~ '/interface.json') | quote }}
+      changed_when: true
+
+    - name: The gate's cases
+      ansible.builtin.include_tasks: resolver_case.yml
+      loop:
+        - {name: vpn-dns at the old revision, revision: rev-3, vpn_dns: rev-2, wg_portal: rev-3, available: true,
+           fresh: false, expect: ['10.43.0.10']}
+        - {name: wg-portal at the old revision, revision: rev-3, vpn_dns: rev-3, wg_portal: rev-2, available: true,
+           fresh: false, expect: ['10.43.0.10']}
+        - {name: Deployment not available, revision: rev-3, vpn_dns: rev-3, wg_portal: rev-3, available: false,
+           fresh: false, expect: ['10.43.0.10']}
+        - {name: a new interface before the resolver, revision: rev-3, vpn_dns: rev-2, wg_portal: rev-3,
+           available: true, fresh: true, expect: ['10.43.0.10']}
+        - {name: the resolver serves, revision: rev-3, vpn_dns: rev-3, wg_portal: rev-3, available: true,
+           fresh: false, expect: ['10.43.0.53']}
+      loop_control:
+        loop_var: resolver_case
+        label: "{{ resolver_case.name }}"
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

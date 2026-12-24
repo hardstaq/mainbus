@@ -1,0 +1,18 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# When the kubelet deletes unused images: from {{ rke2_server_image_gc_high }}% use of the
+# filesystem containerd keeps them on, down to {{ rke2_server_image_gc_low }}%. That is the
+# images disk (node_base mounts it at containerd's directory; the kubelet
+# watches it apart from / as its imagefs), or / on a node created before
+# it. The kubelet's defaults, 85 and 80, start at the same 85% at which its
+# own default hard eviction (imagefs.available<15%) would evict pods, and
+# free only five points a pass: earlier and wider here, so images go before
+# pods do. RKE2 moves that eviction to 95% (imagefs.available<5%), which
+# kubelet-reserves.yaml.j2 keeps; the collection stays well below it.
+#
+# Appended (kubelet-arg+), so a kubelet-arg elsewhere is kept. RKE2 reads it
+# when it starts; on a running server the rke2_server role restarts RKE2 when
+# the running kubelet has other thresholds (tasks/main.yml).
+kubelet-arg+:
+  - image-gc-high-threshold={{ rke2_server_image_gc_high }}
+  - image-gc-low-threshold={{ rke2_server_image_gc_low }}

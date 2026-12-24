@@ -1,0 +1,13 @@
+---
+# The Flux Kustomizations of an environment on libvirt (VMs on the
+# workstation, the lab): the base, plus Traefik and wg-portal behind
+# kube-vip's LoadBalancer addresses. An environment's
+# clusters/<env>/platform.yaml applies it as ./layouts/libvirt, with
+# components: [../components/vms] where environment.yml has a
+# virtualization section (layouts/README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../base
+  - traefik.yaml
+  - wg-portal.yaml

@@ -1,0 +1,28 @@
+---
+# On a server whose RKE2 is stopped: waits until no containerd or kubelet
+# runs, neither the stopped rke2-server's (its ExecStopPost ends them) nor
+# the cluster reset's. The containers go on under their shims, which is
+# fine; a containerd still running is not: it holds its database and its
+# socket, the next rke2-server's own containerd cannot open them, and the
+# new kubelet talks to the old runtime with its settings
+# (https://docs.hardstaq.com/mainbus/drills.html). release_drill_etcd_runtime_why: when.
+
+- name: Wait until no containerd or kubelet runs {{ release_drill_etcd_runtime_why }}
+  ansible.builtin.command:
+    cmd: pgrep -a -x 'containerd|kubelet'
+  register: release_drill_etcd_runtime_left
+  until: release_drill_etcd_runtime_left.rc != 0
+  retries: "{{ release_drill_etcd_runtime_retries }}"
+  delay: 5
+  changed_when: false
+  failed_when: false
+
+- name: Check that no containerd or kubelet runs {{ release_drill_etcd_runtime_why }}
+  ansible.builtin.assert:
+    that: release_drill_etcd_runtime_left.rc == 1
+    fail_msg: >-
+      Still running on {{ inventory_hostname }} {{ release_drill_etcd_runtime_why }}:
+      {{ release_drill_etcd_runtime_left.stdout_lines | default([]) | join(', ') or 'pgrep failed' }}.
+      Starting rke2-server now would leave its kubelet on that runtime. Every server is stopped;
+      see https://docs.hardstaq.com/mainbus/drills.html#when-the-etcd-drill-stops.
+    quiet: true

@@ -1,0 +1,151 @@
+---
+# The provider switch on the aws sample's real inventory (ADR-0046): run by
+# tests/aws_env/test_aws_env.py with examples/environments/aws-sample's
+# inventory, so environment.yml and provider.yml are read as Ansible reads
+# them. The sample is aws; its ingress and API are the load balancer's
+# Elastic IP, its VPN address the floating private one (what AWS translates
+# the VPN's Elastic IP to); Traefik trusts the load balancer's subnet; the
+# provider-neutral flags are on; the backup bucket needs Object Lock on pre
+# and prod only; the names and tags are ADR-0046's; and the sample passes
+# mainbus up's judgement with the one warning of its open operator sources.
+- name: The aws sample's provider values
+  hosts: localhost
+  gather_facts: false
+  vars:
+    sample_env: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/environment.yml')
+          | from_yaml).all.vars.mainbus_env }}
+    sample_provider: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/provider.yml')
+          | from_yaml).all.vars }}
+  tasks:
+    - name: The sample is aws, with ADR-0046's addresses, endpoints and flags
+      ansible.builtin.assert:
+        that:
+          - mainbus_environment == 'aws-sample'
+          - mainbus_provider == 'aws'
+          - mainbus_provider_sections == ['aws']
+          - mainbus_api_on_loadbalancer | bool
+          - mainbus_vpn_address_keepalived | bool
+          - >-
+            mainbus_addresses == {'ingress': sample_provider.mainbus_provider_addresses.loadbalancer,
+                                   'vpn': sample_env.aws.network.vpn_private_ip}
+          - mainbus_api_endpoint == sample_provider.mainbus_provider_addresses.loadbalancer
+          - mainbus_ingress_ip == '198.51.100.10'
+          - mainbus_ingress_trusted_ips == '10.0.2.0/24'
+          - mainbus_firewall_lb_sources == ['10.0.2.0/24']
+          - mainbus_node_network_mtu | int == 1500
+          - mainbus_pod_network_backend == 'vxlan'
+          - mainbus_node_data_disk == '/dev/disk/by-label/longhorn'
+          - mainbus_node_images_disk == '/dev/disk/by-label/rke2-images'
+          - mainbus_pod_nameservers == []
+          - not (mainbus_vm_component | bool)
+          - >-
+            mainbus_node_ips == {'mainbus-node-1': '10.0.1.11', 'mainbus-node-2': '10.0.1.12',
+                                 'mainbus-node-3': '10.0.1.13'}
+          - groups['mainbus_nodes'] | map('extract', hostvars, 'ansible_host') | list
+            == ['198.51.100.11', '198.51.100.12', '198.51.100.13']
+          - mainbus_env_problems == []
+          - mainbus_env_warnings | length == 1
+          - mainbus_env_warnings[0] is search('operator_sources is open')
+        fail_msg: >-
+          provider {{ mainbus_provider }}, addresses {{ mainbus_addresses }}, API {{ mainbus_api_endpoint }},
+          trusted {{ mainbus_ingress_trusted_ips }}, problems {{ mainbus_env_problems }},
+          warnings {{ mainbus_env_warnings }}
+        quiet: true
+
+    - name: Flux gets the aws values and no new variable
+      ansible.builtin.assert:
+        that:
+          - mainbus_flux_variables.ingress_ip == '198.51.100.10'
+          - mainbus_flux_variables.vpn_ip == '10.0.1.10'
+          - mainbus_flux_variables.ingress_trusted_ips == '10.0.2.0/24'
+          - mainbus_flux_variables.storage_replicas == '1'
+          - mainbus_flux_variables.backup_store_endpoint == 'https://s3.eu-west-1.amazonaws.com'
+          - mainbus_flux_variables.backup_store_region == 'eu-west-1'
+          - mainbus_flux_variables.logs_bucket == 'mainbusawssamplelogs'
+          - mainbus_flux_variables.backup_object_lock_check_suspend == 'true'
+          - "'virtualization_infra_replicas' not in mainbus_flux_variables"
+          - mainbus_flux_variables.keys() | select('match', '^aws') | list == []
+        fail_msg: "{{ mainbus_flux_variables | string }}"
+        quiet: true
+
+    - name: The aws variables of group_vars
+      vars:
+        names: "{{ mainbus_environment | mainbus_aws_names(groups['mainbus_nodes']) }}"
+      ansible.builtin.assert:
+        that:
+          - mainbus_aws.region == 'eu-central-1'
+          - mainbus_aws_region == 'eu-central-1'
+          - mainbus_aws_backup_region == 'eu-west-1'
+          - mainbus_aws_account_id == '123456789012'
+          - mainbus_aws_stack == 'mainbus-aws-sample' and mainbus_aws_stack == names.stack
+          - mainbus_aws_user_prefix == 'mainbus-aws-sample-'
+          - mainbus_aws_node_role == 'mainbus-aws-sample-node' and mainbus_aws_node_role == names.node_role
+          - "mainbus_aws_tags == {'mainbus/env': 'aws-sample'}"
+          - mainbus_aws_os_tags['mainbus/arch'] == 'x86_64'
+          - mainbus_aws_os_tags['mainbus/os'] == 'openSUSE-Leap-Micro.x86_64-6.2-Base-Build12.9'
+          - mainbus_aws_os_tags['mainbus/sha256'] == release.nodes.os.raw.sha256
+          - mainbus_aws_endpoint_override == ''
+          - mainbus_aws_imds_endpoint == 'http://169.254.169.254'
+          - mainbus_aws_vpn_allocation_id == 'eipalloc-0a1b2c3d4e5f60031'
+          - names.backup_bucket == sample_env.backup_store.bucket
+          - names.logs_bucket == sample_env.logs.bucket
+          - names.target_groups.https == 'mainbus-aws-sample-https'
+          - names.logical_ids['mainbus-node-1'] == 'MainbusNode1'
+          - names.instances['mainbus-node-2'] == 'aws-sample-mainbus-node-2'
+          - hostvars['mainbus-node-3'].mainbus_node_eni == 'eni-0a1b2c3d4e5f60043'
+          - mainbus_env_required_aws_keys | length == 10
+        fail_msg: "{{ names | string }}"
+        quiet: true
+
+    - name: On aws pre and prod the backup bucket needs Object Lock and its check runs
+      ansible.builtin.assert:
+        that:
+          - mainbus_backup_object_lock_required | bool
+          - mainbus_flux_variables.backup_object_lock_check_suspend == 'false'
+          - mainbus_env_problems == []
+        fail_msg: "{{ item }}: {{ mainbus_backup_object_lock_required }} {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ sample_env | combine({'stage': item, 'code': {'ref': 'refs/tags/v0.2.0'},
+                                   'metrics': {'retention': '14d'}, 'firewall': {'open_accepted': true}},
+                                  recursive=true) }}
+        mainbus_release_status: certified
+      loop: [pre, prod]
+
+    - name: A missing aws key is named, with the sample that has each
+      ansible.builtin.assert:
+        that:
+          - >-
+            mainbus_env_problems | select('search', 'lacks aws.zone_id.*aws-sample has each of aws')
+            | list | length == 1
+        fail_msg: "{{ mainbus_env_problems | string }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ sample_env | combine({'aws': sample_env.aws | dict2items | rejectattr('key', 'eq', 'zone_id')
+                                   | items2dict}) }}
+
+    - name: Two provider sections are refused, aws among them
+      ansible.builtin.assert:
+        that:
+          - mainbus_provider == ''
+          - mainbus_env_problems | select('search', 'exactly one provider section.*aws .*Found. hcloud and aws')
+            | list | length == 1
+        fail_msg: "{{ mainbus_provider }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ sample_env | combine({'hcloud': {'location': 'nbg1'}}) }}"
+
+    - name: Without provider.yml's addresses, mainbus reserve is named
+      ansible.builtin.assert:
+        that:
+          - >-
+            mainbus_env_problems | select('search', 'Run mainbus reserve, which creates them in AWS')
+            | list | length == 1
+        fail_msg: "{{ mainbus_env_problems | string }}"
+        quiet: true
+      vars:
+        mainbus_provider_addresses: {}

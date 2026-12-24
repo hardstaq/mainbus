@@ -1,0 +1,98 @@
+---
+# The operator's WireGuard peer (ADR-0026). Runs on the workstation after
+# Flux and cluster access (playbooks/46-vpn-operator.yml). Reaches wg-portal
+# only through the Kubernetes API: `kubectl exec` into its pod, where the
+# admin's API token already is (files/api.sh). Idempotent: the interface is
+# created once and kept at this role's settings, the peer is created once
+# (found again by its name), and the client file is written when the peer is
+# new or the file is missing.
+
+# Polled rather than one long `kubectl wait`, so `mainbus up` prints a
+# "retries left" line per poll instead of sitting silent for up to 30 minutes
+# on a first install (the platform database, then authentik, then wg-portal).
+- name: >-
+    Wait for Flux to have wg-portal Ready (a first install takes 10 to 20
+    min), one line per poll, seconds between polls: {{ vpn_operator_peer_poll_delay }}
+  ansible.builtin.command:
+    cmd: >-
+      {{ vpn_operator_peer_kubectl }} -n flux-system wait kustomization/wg-portal
+      --for=condition=Ready --timeout=1s
+  register: vpn_operator_peer_ready
+  until: vpn_operator_peer_ready.rc == 0
+  retries: "{{ (vpn_operator_peer_ready_timeout / vpn_operator_peer_poll_delay) | int }}"
+  delay: "{{ vpn_operator_peer_poll_delay }}"
+  changed_when: false
+  failed_when: false
+
+# Flux's own reason, quoted in the message below: the wait can run
+# out because authentik, a dependency, does not roll out, not only because of
+# a missing secret.
+- name: Read why Flux has wg-portal not Ready
+  ansible.builtin.command:
+    cmd: >-
+      {{ vpn_operator_peer_kubectl }} -n flux-system get kustomization/wg-portal
+      -o 'jsonpath={.status.conditions[?(@.type=="Ready")].message}'
+  register: vpn_operator_peer_not_ready
+  changed_when: false
+  failed_when: false
+  when: vpn_operator_peer_ready.rc != 0
+
+- name: Say why the operator's peer is not created in this run
+  ansible.builtin.debug:
+    msg: >-
+      wg-portal is not Ready after {{ vpn_operator_peer_ready_timeout }} s;
+      Flux says: {{ vpn_operator_peer_not_ready.stdout | default('', true) or 'nothing' }}
+      (a dependency not ready: that one's own status first; secrets not
+      committed and pushed; `kubectl -n flux-system get kustomizations`). The
+      operator's peer and {{ vpn_operator_peer_conf }} are created by the next
+      `mainbus up` once it is.
+  when: vpn_operator_peer_ready.rc != 0
+
+# The VPN resolver serves (defaults/main.yml, vpn_operator_peer_dns): Flux
+# applied vpn-dns and wg-portal at the source's current revision, both Ready,
+# and the Deployment is available. Ready alone is not enough on an existing
+# cluster: it holds for the revision before the one that adds vpn-dns.
+- name: >-
+    Wait for the VPN resolver to serve at Flux's current revision, one line per
+    poll, seconds between polls: {{ vpn_operator_peer_poll_delay }}
+  when: vpn_operator_peer_ready.rc == 0
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      k() { {{ vpn_operator_peer_kubectl }} "$@"; }
+      src=$(k -n flux-system get gitrepository/mainbus -o 'jsonpath={.status.artifact.revision}')
+      for ks in vpn-dns wg-portal; do
+        got=$(k -n flux-system get "kustomization/$ks" \
+          -o 'jsonpath={.status.lastAppliedRevision} {.status.conditions[?(@.type=="Ready")].status}')
+        if [ "$got" != "$src True" ]; then
+          echo "$ks: applied and Ready '$got', source at '$src'"
+          exit 1
+        fi
+      done
+      k -n mainbus-vpn-dns wait deploy/vpn-dns --for=condition=Available --timeout=1s
+  register: vpn_operator_peer_dns_wait
+  until: vpn_operator_peer_dns_wait.rc == 0
+  retries: "{{ (vpn_operator_peer_dns_ready_timeout / vpn_operator_peer_poll_delay) | int }}"
+  delay: "{{ vpn_operator_peer_poll_delay }}"
+  changed_when: false
+  failed_when: false
+
+- name: Say that new peers do not get the VPN resolver yet
+  ansible.builtin.debug:
+    msg: >-
+      The VPN resolver (platform/vpn-dns) does not serve after
+      {{ vpn_operator_peer_dns_ready_timeout }} s:
+      {{ vpn_operator_peer_dns_wait.stdout | default('', true) or vpn_operator_peer_dns_wait.stderr | default('') }}.
+      wg-portal's DNS default stays as it is (a new interface gets the cluster
+      CoreDNS); the next `mainbus up` moves it once the resolver serves.
+  when: vpn_operator_peer_ready.rc == 0 and vpn_operator_peer_dns_wait.rc != 0
+
+- name: The server interface and the operator's peer
+  when: vpn_operator_peer_ready.rc == 0
+  block:
+    - name: The server interface
+      ansible.builtin.include_tasks: interface.yml
+
+    - name: The operator's peer and its client file
+      ansible.builtin.include_tasks: peer.yml

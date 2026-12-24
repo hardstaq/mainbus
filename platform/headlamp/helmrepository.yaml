@@ -1,0 +1,11 @@
+---
+# The official Headlamp chart (Kubernetes SIG UI), published with the
+# releases of kubernetes-sigs/headlamp.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: headlamp
+  namespace: mainbus-headlamp
+spec:
+  url: https://kubernetes-sigs.github.io/headlamp/
+  interval: 12h

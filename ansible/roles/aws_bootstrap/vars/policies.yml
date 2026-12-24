@@ -1,0 +1,514 @@
+---
+# The IAM policy of every MainBus identity on AWS (ADR-0046, "Credentials";
+# https://docs.hardstaq.com/mainbus/aws.html#the-account-and-the-bootstrap): by kind, the statements of
+# its policy, IAM's own JSON as YAML. Rendered by mainbus aws-bootstrap into
+# the bootstrap stack mainbus-<env>-iam (roles/aws_bootstrap), which the
+# account's administrator deploys by hand; read by the tests' harness too
+# (tests/aws_stub/policy.py), which holds every call of every suite to the
+# Allow and Deny actions here.
+#
+# Placeholders, replaced at render (mainbus_aws_policy):
+#   {account}        aws.account_id
+#   {region}         aws.region, the cluster's
+#   {backup_region}  aws.backup_region, both buckets'
+#   {env}            the environment's name
+#   {backup_bucket}  backup_store.bucket
+#   {logs_bucket}    logs.bucket
+#
+# The kinds: cluster_read, cluster_write, cluster_failover and backup_write
+# are the operator's (environments/<env>/secrets/aws.sops.yaml, decrypted
+# with the operator's own keys only); backup_store and logs_store the cluster's typed Secrets; node the
+# role of the nodes' instance profile (IMDSv2, no static key).
+#
+# No identity holds an iam: action but cluster_write's iam:PassRole of the
+# node role to EC2: Elastic Load Balancing's service-linked role, which the
+# first load balancer of an account needs, is the bootstrap stack's own
+# (mainbus_aws_bootstrap_template), deployed by hand. No identity may
+# delete the backup bucket or a version in it. Verify every action in
+# the IAM Policy Simulator and with mainbus aws-smoke before the first
+# mainbus up of an account (https://docs.hardstaq.com/mainbus/aws.html#new-account-checklist): tag conditions of
+# AssociateAddress, AssignPrivateIpAddresses, ELBv2 and the EBS direct APIs,
+# and the condition keys of denies (c) for security groups, (e) and (f),
+# above all.
+aws_bootstrap_policies:
+  # mainbus status, mainbus drift, mainbus aws-smoke: reads, and a change set
+  # of the stack (the plan) that it can never execute.
+  cluster_read:
+    - Sid: ReadTheRegion
+      Effect: Allow
+      Action:
+        - ec2:Describe*
+        - elasticloadbalancing:Describe*
+        - cloudtrail:LookupEvents
+        - servicequotas:GetServiceQuota
+        - cloudformation:DescribeStacks
+        - cloudformation:DescribeStackEvents
+        - cloudformation:DescribeStackResources
+        - cloudformation:DescribeStackDriftDetectionStatus
+        - cloudformation:GetTemplate
+        - cloudformation:GetTemplateSummary
+        - cloudformation:ValidateTemplate
+      Resource: "*"
+      Condition:
+        StringEquals:
+          aws:RequestedRegion: "{region}"
+    - Sid: PlanTheStack
+      Effect: Allow
+      Action:
+        - cloudformation:CreateChangeSet
+        - cloudformation:DescribeChangeSet
+        - cloudformation:DeleteChangeSet
+        - cloudformation:DetectStackDrift
+        - cloudformation:DescribeStackResourceDrifts
+      Resource: arn:aws:cloudformation:{region}:{account}:stack/mainbus-{env}/*
+    - Sid: ReadTheBuckets
+      Effect: Allow
+      Action:
+        - s3:ListBucket
+        - s3:GetBucketLocation
+        - s3:GetBucketVersioning
+        - s3:GetBucketObjectLockConfiguration
+        - s3:GetLifecycleConfiguration
+        - s3:GetBucketPublicAccessBlock
+        - s3:GetEncryptionConfiguration
+        - s3:GetBucketOwnershipControls
+        - s3:GetBucketPolicy
+        - s3:GetBucketTagging
+      Resource:
+        - arn:aws:s3:::{backup_bucket}
+        - arn:aws:s3:::{logs_bucket}
+
+  # mainbus reserve, node-image, up, down, purge: the stack, the nodes, the
+  # node image, the logs bucket. Never the backup bucket (backup_write's),
+  # never another environment's resources (the denies by tag).
+  cluster_write:
+    - Sid: Ec2InTheRegion
+      Effect: Allow
+      Action:
+        - ec2:Describe*
+        - ec2:CreateVpc
+        - ec2:DeleteVpc
+        - ec2:ModifyVpcAttribute
+        - ec2:CreateSubnet
+        - ec2:DeleteSubnet
+        - ec2:ModifySubnetAttribute
+        - ec2:CreateInternetGateway
+        - ec2:DeleteInternetGateway
+        - ec2:AttachInternetGateway
+        - ec2:DetachInternetGateway
+        - ec2:CreateRouteTable
+        - ec2:DeleteRouteTable
+        - ec2:AssociateRouteTable
+        - ec2:DisassociateRouteTable
+        - ec2:CreateRoute
+        - ec2:DeleteRoute
+        - ec2:ReplaceRoute
+        - ec2:CreateSecurityGroup
+        - ec2:DeleteSecurityGroup
+        - ec2:AuthorizeSecurityGroupIngress
+        - ec2:AuthorizeSecurityGroupEgress
+        - ec2:RevokeSecurityGroupIngress
+        - ec2:RevokeSecurityGroupEgress
+        - ec2:ModifySecurityGroupRules
+        - ec2:UpdateSecurityGroupRuleDescriptionsIngress
+        - ec2:UpdateSecurityGroupRuleDescriptionsEgress
+        - ec2:CreateNetworkInterface
+        - ec2:DeleteNetworkInterface
+        - ec2:ModifyNetworkInterfaceAttribute
+        - ec2:AssignPrivateIpAddresses
+        - ec2:UnassignPrivateIpAddresses
+        - ec2:AllocateAddress
+        - ec2:ReleaseAddress
+        - ec2:AssociateAddress
+        - ec2:DisassociateAddress
+        - ec2:CreatePlacementGroup
+        - ec2:DeletePlacementGroup
+        - ec2:CreateTags
+        - ec2:DeleteTags
+        - ec2:RunInstances
+        - ec2:TerminateInstances
+        - ec2:StartInstances
+        - ec2:ModifyInstanceAttribute
+        - ec2:ModifyInstanceMetadataOptions
+        - ec2:ModifyInstanceMaintenanceOptions
+        - ec2:DeleteVolume
+        - ec2:DetachVolume
+        - ec2:DeleteSnapshot
+        - ec2:RegisterImage
+        - ec2:DeregisterImage
+        - ebs:StartSnapshot
+        - ebs:PutSnapshotBlock
+        - ebs:CompleteSnapshot
+        - ebs:ListSnapshotBlocks
+        - servicequotas:GetServiceQuota
+        - cloudtrail:LookupEvents
+      Resource: "*"
+      Condition:
+        StringEquals:
+          aws:RequestedRegion: "{region}"
+    - Sid: LoadBalancerInTheRegion
+      Effect: Allow
+      Action:
+        - elasticloadbalancing:Describe*
+        - elasticloadbalancing:CreateLoadBalancer
+        - elasticloadbalancing:DeleteLoadBalancer
+        - elasticloadbalancing:ModifyLoadBalancerAttributes
+        - elasticloadbalancing:SetSecurityGroups
+        - elasticloadbalancing:SetSubnets
+        - elasticloadbalancing:CreateTargetGroup
+        - elasticloadbalancing:DeleteTargetGroup
+        - elasticloadbalancing:ModifyTargetGroup
+        - elasticloadbalancing:ModifyTargetGroupAttributes
+        - elasticloadbalancing:RegisterTargets
+        - elasticloadbalancing:DeregisterTargets
+        - elasticloadbalancing:CreateListener
+        - elasticloadbalancing:DeleteListener
+        - elasticloadbalancing:ModifyListener
+        - elasticloadbalancing:AddTags
+        - elasticloadbalancing:RemoveTags
+      Resource: "*"
+      Condition:
+        StringEquals:
+          aws:RequestedRegion: "{region}"
+    - Sid: TheStack
+      Effect: Allow
+      Action:
+        - cloudformation:CreateStack
+        - cloudformation:UpdateStack
+        - cloudformation:DeleteStack
+        - cloudformation:DescribeStacks
+        - cloudformation:DescribeStackEvents
+        - cloudformation:DescribeStackResource
+        - cloudformation:DescribeStackResources
+        - cloudformation:GetTemplate
+        - cloudformation:GetStackPolicy
+        - cloudformation:SetStackPolicy
+        - cloudformation:CreateChangeSet
+        - cloudformation:DescribeChangeSet
+        - cloudformation:ExecuteChangeSet
+        - cloudformation:DeleteChangeSet
+        - cloudformation:ListChangeSets
+        - cloudformation:UpdateTerminationProtection
+        - cloudformation:DetectStackDrift
+        - cloudformation:DescribeStackResourceDrifts
+        - cloudformation:TagResource
+      Resource: arn:aws:cloudformation:{region}:{account}:stack/mainbus-{env}/*
+    - Sid: TemplatesInTheRegion
+      Effect: Allow
+      Action:
+        - cloudformation:ValidateTemplate
+        - cloudformation:GetTemplateSummary
+        - cloudformation:DescribeStackDriftDetectionStatus
+      Resource: "*"
+      Condition:
+        StringEquals:
+          aws:RequestedRegion: "{region}"
+    - Sid: PassTheNodeRoleToEc2
+      Effect: Allow
+      Action: iam:PassRole
+      Resource: arn:aws:iam::{account}:role/mainbus-{env}-node
+      Condition:
+        StringEquals:
+          iam:PassedToService: ec2.amazonaws.com
+    - Sid: TheLogsBucket
+      Effect: Allow
+      Action:
+        - s3:CreateBucket
+        - s3:ListBucket
+        - s3:GetBucketLocation
+        - s3:GetBucketVersioning
+        - s3:PutBucketVersioning
+        - s3:GetLifecycleConfiguration
+        - s3:PutLifecycleConfiguration
+        - s3:GetBucketPublicAccessBlock
+        - s3:PutBucketPublicAccessBlock
+        - s3:GetEncryptionConfiguration
+        - s3:PutEncryptionConfiguration
+        - s3:GetBucketOwnershipControls
+        - s3:PutBucketOwnershipControls
+        - s3:GetBucketPolicy
+        - s3:PutBucketPolicy
+        - s3:GetBucketTagging
+        - s3:PutBucketTagging
+      Resource: arn:aws:s3:::{logs_bucket}
+      Condition:
+        StringEquals:
+          aws:RequestedRegion: "{backup_region}"
+    # (a) Never a resource another environment's tag names.
+    - Sid: DenyOtherEnvironmentsResources
+      Effect: Deny
+      Action:
+        - ec2:*
+        - elasticloadbalancing:*
+        - ebs:*
+      Resource: "*"
+      Condition:
+        "Null":
+          aws:ResourceTag/mainbus/env: "false"
+        StringNotEquals:
+          aws:ResourceTag/mainbus/env: "{env}"
+    # (b) Never a new resource tagged for another environment.
+    - Sid: DenyOtherEnvironmentsTags
+      Effect: Deny
+      Action:
+        - ec2:*
+        - elasticloadbalancing:*
+        - ebs:*
+      Resource: "*"
+      Condition:
+        "Null":
+          aws:RequestTag/mainbus/env: "false"
+        StringNotEquals:
+          aws:RequestTag/mainbus/env: "{env}"
+    # (c) Nothing untagged destroyed, stopped or cut off: only what MainBus
+    # made (and tagged) for an environment. Every resource type these
+    # actions are authorised on (Service Authorization Reference) is one
+    # MainBus tags: the stack's route table, internet gateway, VPC, ENIs,
+    # Elastic IPs, listeners and target groups (aws_reserve.py), the
+    # instances and their volumes (RunInstances' TagSpecification), the
+    # snapshots (StartSnapshot's tags), the AMIs (RegisterImage's).
+    - Sid: DenyDestroyingUntagged
+      Effect: Deny
+      Action:
+        - ec2:TerminateInstances
+        - ec2:StopInstances
+        - ec2:ModifyInstanceAttribute
+        - ec2:ModifyInstanceMetadataOptions
+        - ec2:DeleteVolume
+        - ec2:DetachVolume
+        - ec2:DeleteSnapshot
+        - ec2:DeregisterImage
+        - ec2:ReleaseAddress
+        - ec2:DisassociateAddress
+        - ec2:UnassignPrivateIpAddresses
+        - ec2:DeleteNetworkInterface
+        - ec2:DeleteSecurityGroup
+        - ec2:DeleteSubnet
+        - ec2:DeleteVpc
+        - ec2:DeleteInternetGateway
+        - ec2:DetachInternetGateway
+        - ec2:DeleteRouteTable
+        - ec2:DeleteRoute
+        - ec2:ReplaceRoute
+        - ec2:DisassociateRouteTable
+        - ec2:DeletePlacementGroup
+        - elasticloadbalancing:DeleteLoadBalancer
+        - elasticloadbalancing:DeleteTargetGroup
+        - elasticloadbalancing:DeleteListener
+        - elasticloadbalancing:ModifyListener
+        - elasticloadbalancing:DeregisterTargets
+      Resource: "*"
+      Condition:
+        "Null":
+          aws:ResourceTag/mainbus/env: "true"
+    # (c) for a security group's rules: no rule revoked or changed on an
+    # untagged group. On the group only: ModifySecurityGroupRules is also
+    # authorised on each security-group-rule, which MainBus never tags (the
+    # stack's rules are untagged), so "*" would refuse it on the
+    # environment's own groups. CloudFormation is let through, as in (e):
+    # it revokes only rules the stack made (and the default egress of a
+    # group it creates, which may not carry its tags yet at that moment),
+    # and (f) keeps a foreign group out of the stack.
+    - Sid: DenyChangingUntaggedSecurityGroups
+      Effect: Deny
+      Action:
+        - ec2:RevokeSecurityGroupIngress
+        - ec2:RevokeSecurityGroupEgress
+        - ec2:ModifySecurityGroupRules
+      Resource: arn:aws:ec2:{region}:{account}:security-group/*
+      Condition:
+        "Null":
+          aws:ResourceTag/mainbus/env: "true"
+        StringNotEquals:
+          aws:CalledViaFirst: cloudformation.amazonaws.com
+    # (d) The backup bucket is backup_write's alone.
+    - Sid: DenyTheBackupBucket
+      Effect: Deny
+      Action: s3:*
+      Resource:
+        - arn:aws:s3:::{backup_bucket}
+        - arn:aws:s3:::{backup_bucket}/*
+    # (e) Nothing untagged tagged for the environment afterwards, which
+    # would take it past (a) and (c): a tag goes on an EC2 or ELB resource
+    # without mainbus/env only at its creation (ec2:CreateAction, RunInstances
+    # and RegisterImage with their TagSpecification) or when CloudFormation
+    # makes the stack's resources (aws:CalledViaFirst; tagged on create, their
+    # schemas say). Snapshots too, whose ARN has no account: MainBus tags an
+    # existing snapshot only when it carries mainbus/env already (the seed's
+    # mainbus/launched, the image's mainbus/disk-size), which the condition
+    # lets through. That StartSnapshot's own tags (the EBS direct APIs
+    # authorise ec2:CreateTags on the new snapshot) carry ec2:CreateAction
+    # is on the new account's checklist (https://docs.hardstaq.com/mainbus/aws.html#new-account-checklist).
+    - Sid: DenyTaggingUntagged
+      Effect: Deny
+      Action:
+        - ec2:CreateTags
+        - ec2:DeleteTags
+        - elasticloadbalancing:AddTags
+        - elasticloadbalancing:RemoveTags
+      Resource:
+        - arn:aws:ec2:{region}:{account}:*/*
+        - arn:aws:ec2:{region}::image/*
+        - arn:aws:ec2:{region}::snapshot/*
+        - arn:aws:elasticloadbalancing:{region}:{account}:*
+      Condition:
+        "Null":
+          aws:ResourceTag/mainbus/env: "true"
+          ec2:CreateAction: "true"
+        StringNotEquals:
+          aws:CalledViaFirst: cloudformation.amazonaws.com
+    # (f) Nothing taken into the stack that MainBus did not make: an import
+    # would let CloudFormation tag it, past (e). MainBus never imports.
+    - Sid: DenyImportingIntoTheStack
+      Effect: Deny
+      Action: cloudformation:CreateChangeSet
+      Resource: "*"
+      Condition:
+        ForAnyValue:StringLike:
+          cloudformation:ImportResourceTypes: "*"
+
+  # mainbus failover (break-glass): the VPN address to another node, and
+  # nothing else. The same as the nodes' role.
+  cluster_failover:
+    - Sid: SeeTheAddresses
+      Effect: Allow
+      Action:
+        - ec2:DescribeAddresses
+        - ec2:DescribeNetworkInterfaces
+        - ec2:DescribeInstances
+      Resource: "*"
+      Condition:
+        StringEquals:
+          aws:RequestedRegion: "{region}"
+    - Sid: MoveTheVpnAddress
+      Effect: Allow
+      Action:
+        - ec2:AssignPrivateIpAddresses
+        - ec2:AssociateAddress
+      Resource: "*"
+      Condition:
+        StringEquals:
+          aws:RequestedRegion: "{region}"
+          aws:ResourceTag/mainbus/env: "{env}"
+
+  # mainbus up: creates and converges the backup bucket (Object Lock on
+  # stage pre and prod). Never deletes it or a version in it, never lifts a
+  # retention.
+  backup_write:
+    - Sid: TheBackupBucket
+      Effect: Allow
+      Action:
+        - s3:CreateBucket
+        - s3:ListBucket
+        - s3:GetBucketLocation
+        - s3:GetBucketVersioning
+        - s3:PutBucketVersioning
+        - s3:GetBucketObjectLockConfiguration
+        - s3:PutBucketObjectLockConfiguration
+        - s3:GetLifecycleConfiguration
+        - s3:PutLifecycleConfiguration
+        - s3:GetBucketPublicAccessBlock
+        - s3:PutBucketPublicAccessBlock
+        - s3:GetEncryptionConfiguration
+        - s3:PutEncryptionConfiguration
+        - s3:GetBucketOwnershipControls
+        - s3:PutBucketOwnershipControls
+        - s3:GetBucketPolicy
+        - s3:PutBucketPolicy
+        - s3:GetBucketTagging
+        - s3:PutBucketTagging
+      Resource: arn:aws:s3:::{backup_bucket}
+      Condition:
+        StringEquals:
+          aws:RequestedRegion: "{backup_region}"
+    - Sid: NeverDeleteTheBackups
+      Effect: Deny
+      Action:
+        - s3:DeleteBucket
+        - s3:DeleteBucketPolicy
+        - s3:DeleteObjectVersion
+        - s3:BypassGovernanceRetention
+        - s3:PutObjectRetention
+        - s3:PutObjectLegalHold
+      Resource:
+        - arn:aws:s3:::{backup_bucket}
+        - arn:aws:s3:::{backup_bucket}/*
+
+  # The typed Secret backup-store (the backup gateway, the CronJob
+  # backup-object-lock): objects in the backup bucket. A delete only makes a
+  # delete marker (the bucket is versioned); a version is never deleted.
+  backup_store:
+    - Sid: TheBackupObjects
+      Effect: Allow
+      Action:
+        - s3:PutObject
+        - s3:GetObject
+        - s3:GetObjectRetention
+        - s3:DeleteObject
+        - s3:AbortMultipartUpload
+        - s3:ListMultipartUploadParts
+      Resource: arn:aws:s3:::{backup_bucket}/*
+    - Sid: TheBackupBucket
+      Effect: Allow
+      Action:
+        - s3:ListBucket
+        - s3:ListBucketMultipartUploads
+        - s3:GetBucketLocation
+        - s3:GetBucketVersioning
+        - s3:GetBucketObjectLockConfiguration
+      Resource: arn:aws:s3:::{backup_bucket}
+    - Sid: NeverAVersionOrTheConfiguration
+      Effect: Deny
+      Action:
+        - s3:DeleteObjectVersion
+        - s3:DeleteBucket*
+        - s3:PutBucket*
+        - s3:PutLifecycleConfiguration
+        - s3:PutEncryptionConfiguration
+        - s3:PutObjectRetention
+        - s3:PutObjectLegalHold
+        - s3:BypassGovernanceRetention
+      Resource:
+        - arn:aws:s3:::{backup_bucket}
+        - arn:aws:s3:::{backup_bucket}/*
+
+  # The typed Secret logs-store (Loki): the logs bucket, unversioned.
+  logs_store:
+    - Sid: TheLogsObjects
+      Effect: Allow
+      Action:
+        - s3:PutObject
+        - s3:GetObject
+        - s3:DeleteObject
+        - s3:AbortMultipartUpload
+      Resource: arn:aws:s3:::{logs_bucket}/*
+    - Sid: TheLogsBucket
+      Effect: Allow
+      Action:
+        - s3:ListBucket
+        - s3:GetBucketLocation
+      Resource: arn:aws:s3:::{logs_bucket}
+
+  # The nodes' instance profile (keepalived's reconcile through IMDSv2):
+  # the same two moves as cluster_failover.
+  node:
+    - Sid: SeeTheAddresses
+      Effect: Allow
+      Action:
+        - ec2:DescribeAddresses
+        - ec2:DescribeNetworkInterfaces
+        - ec2:DescribeInstances
+      Resource: "*"
+      Condition:
+        StringEquals:
+          aws:RequestedRegion: "{region}"
+    - Sid: MoveTheVpnAddress
+      Effect: Allow
+      Action:
+        - ec2:AssignPrivateIpAddresses
+        - ec2:AssociateAddress
+      Resource: "*"
+      Condition:
+        StringEquals:
+          aws:RequestedRegion: "{region}"
+          aws:ResourceTag/mainbus/env: "{env}"

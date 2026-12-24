@@ -1,0 +1,53 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# Structured authentication configuration of the Kubernetes API server
+# (ADR-0017): it trusts authentik as a token issuer, one JWT
+# authenticator per OIDC client in cluster_access_oidc_clients. The API server
+# re-reads this file every minute and switches to a changed one only once its
+# issuers answer; until then it keeps the previous one. Certificates and
+# service account tokens do not depend on it.
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+jwt:
+{% for client in cluster_access_oidc_clients %}
+  - issuer:
+      url: {{ cluster_access_issuer_base }}/{{ client.application }}/
+      audiences:
+        - {{ client.client_id }}
+      # mainbus-ca: authentik is reached through Traefik, whose certificate comes
+      # from the platform CA.
+      certificateAuthority: |
+        {{ cluster_access_ca | trim | indent(8) }}
+    claimMappings:
+      # sub: authentik's hashed user ID (sub_mode hashed_user_id), stable
+      # across renames and the same for every client of the same authentik.
+      username:
+        claim: sub
+        prefix: "{{ cluster_access_prefix }}"
+      groups:
+        claim: groups
+        prefix: "{{ cluster_access_prefix }}"
+      uid:
+        claim: sub
+      # The readable user name, for audit logs only. RBAC binds groups, never
+      # this: users can change their user name in authentik.
+      extra:
+        - key: mainbus.hardstaq.com/username
+          valueExpression: "claims.?preferred_username.orValue('')"
+{% if client.refused_groups | default([]) | length > 0 %}
+    # This client's tokens never carry these groups' rights: a token whose
+    # mapped groups hold one of them is refused (401), whatever else it holds.
+    userValidationRules:
+      - expression: "!user.groups.exists(g, g in [{% for g in client.refused_groups %}'{{ cluster_access_prefix }}{{ g }}'{{ '' if loop.last else ', ' }}{% endfor %}])"
+        message: "{{ client.client_id }} tokens are not accepted for members of {{ client.refused_groups | join(', ') }}"
+{% endif %}
+{% endfor %}
+{% if cluster_access_anonymous_readyz | bool %}
+# Anonymous requests on /readyz only, for the Load Balancer's health check
+# (cluster_access vars/main.yml). The same as in the first start's
+# configuration: the API server refuses a reload that changes it.
+anonymous:
+  enabled: true
+  conditions:
+    - path: /readyz
+{% endif %}

@@ -1,0 +1,24 @@
+---
+# Cluster access through authentik (ADR-0017): RBAC for authentik groups. Only built-in
+# ClusterRoles, so it needs nothing else; the bindings take effect once the
+# API server trusts authentik (ansible/roles/cluster_access).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: cluster-access
+  namespace: flux-system
+spec:
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/cluster-access
+  prune: true
+  wait: true
+  timeout: 2m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

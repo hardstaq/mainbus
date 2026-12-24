@@ -1,0 +1,155 @@
+---
+# After `start` has booted the VMs: wait for the API, wake the platform database if `stop`
+# hibernated it (tasks/hibernate.yml), uncordon the nodes it cordoned,
+# delete the pods the nodes' graceful shutdown left Failed, then wait until
+# the cluster is healthy
+# (nodes Ready, Longhorn volumes not degraded, the platform database awake, healthy and
+# with every instance ready, every Flux Kustomization Ready, every pod that
+# has not finished Ready and, after a boot, Ready since the boot; judgements
+# in ../vars/main.yml). The wait after the wake is the same one: until the
+# operator has woken the platform database, its hibernation condition and its pods keep
+# it from passing. `start` finishes only then, or fails naming what is
+# still missing.
+
+- name: Wait for the API through the VIP
+  ansible.builtin.command:
+    cmd: "{{ env_power_kubectl }} --request-timeout=5s get --raw /readyz"
+  register: env_power_start_api
+  until: env_power_start_api.rc == 0
+  retries: "{{ (env_power_api_timeout | int / 5) | round(0, 'ceil') | int }}"
+  delay: 5
+  changed_when: false
+  failed_when: false
+
+- name: Stop if the API never answered
+  ansible.builtin.assert:
+    that: env_power_start_api.rc == 0
+    fail_msg: >-
+      The API did not answer through the VIP within {{ env_power_api_timeout }} s
+      after the VMs started ({{ env_power_start_api.stderr | default('') | trim | truncate(200) }}).
+      Check the nodes with `mainbus status` and ssh; `mainbus start` again waits again.
+    quiet: true
+
+# `start` only (start.yml sets env_power_flux_missing; a drill's health
+# check changes nothing): a code push that added a Flux variable leaves the
+# ConfigMap mainbus-environment without it until `mainbus up`, and the
+# Kustomizations that name it fail the wait below for its whole timeout. The
+# flux role adds the keys it lacks and changes no
+# value it has (its tasks/missing.yml), with this kubectl.
+- name: Add the Flux variables the ConfigMap lacks
+  when: env_power_flux_missing | bool
+  ansible.builtin.include_role:
+    name: flux
+    tasks_from: missing
+  vars:
+    mainbus_rke2_kubectl: "{{ env_power_kubectl }}"  # noqa: var-naming[no-role-prefix]
+
+- name: Read the platform database's Cluster
+  ansible.builtin.command:
+    cmd: >-
+      {{ env_power_kubectl }} --request-timeout=30s -n {{ env_power_cnpg_namespace }}
+      get clusters.postgresql.cnpg.io {{ env_power_cnpg_name }} --ignore-not-found -o json
+  register: env_power_cnpg_cmd
+  # The API may still be settling right after it first answers.
+  until: env_power_cnpg_cmd.rc == 0
+  retries: 12
+  delay: 5
+  changed_when: false
+
+# Retried: right after boot the API answers before CloudNativePG's webhook
+# does, and the first annotate fails with "failed calling webhook
+# mcluster.cnpg.io ... context deadline exceeded" (seen on the lab).
+- name: Wake the platform database (remove cnpg.io/hibernation)
+  when: env_power_cnpg_hibernated | bool
+  ansible.builtin.command:
+    cmd: >-
+      {{ env_power_kubectl }} --request-timeout=30s -n {{ env_power_cnpg_namespace }}
+      annotate clusters.postgresql.cnpg.io {{ env_power_cnpg_name }} cnpg.io/hibernation-
+      --field-manager={{ env_power_field_manager }}
+  register: env_power_wake
+  until: env_power_wake.rc == 0
+  retries: "{{ (env_power_api_timeout | int / ([env_power_wake_delay | int, 1] | max)) | round(0, 'ceil') | int }}"
+  delay: "{{ env_power_wake_delay }}"
+  changed_when: true
+
+# `stop` cordoned the nodes it found schedulable, with an annotation
+# (tasks/quiesce.yml), so the pods it deleted stayed Pending. Uncordoned
+# here, before the health wait, whose node judgement names every cordoned
+# node but the first server. Only nodes with that annotation: one cordoned
+# for another reason stays so, and the wait names it.
+- name: Read the nodes stop cordoned
+  ansible.builtin.command:
+    cmd: "{{ env_power_kubectl }} --request-timeout=30s get nodes -o json"
+  register: env_power_wake_nodes_cmd
+  until: env_power_wake_nodes_cmd.rc == 0
+  retries: 12
+  delay: 5
+  changed_when: false
+
+- name: Uncordon the nodes stop cordoned
+  ansible.builtin.command:
+    cmd: >-
+      {{ env_power_kubectl }} --request-timeout=30s patch node {{ item }} --type=merge
+      --field-manager={{ env_power_field_manager }}
+      -p '{"spec": {"unschedulable": null},
+      "metadata": {"annotations": {"{{ env_power_cordon_annotation }}": null}}}'
+  loop: "{{ env_power_uncordon }}"
+  register: env_power_uncordon_cmd
+  until: env_power_uncordon_cmd.rc == 0
+  retries: 12
+  delay: 5
+  changed_when: true
+
+# The pods the nodes' graceful shutdown stopped (rke2_server's
+# kubelet-shutdown.conf.j2) stay as objects in phase Failed: their
+# controllers create new ones and leave these, and `mainbus smoke` fails on
+# them. Deleted here, before the health wait, but a Job's, which its Job
+# judges (env_power_shutdown_pods in ../vars/main.yml).
+- name: Read the pods that failed
+  ansible.builtin.command:
+    cmd: >-
+      {{ env_power_kubectl }} --request-timeout=30s get pods --all-namespaces
+      --field-selector=status.phase=Failed -o json
+  register: env_power_failed_pods_cmd
+  until: env_power_failed_pods_cmd.rc == 0
+  retries: 12
+  delay: 5
+  changed_when: false
+
+- name: Delete the pods a node's shutdown stopped
+  ansible.builtin.command:
+    cmd: >-
+      {{ env_power_kubectl }} --request-timeout=30s -n {{ item.split('/')[0] }}
+      delete pod {{ item.split('/')[1] }} --ignore-not-found --wait=false
+  loop: "{{ env_power_shutdown_pods }}"
+  register: env_power_shutdown_delete
+  until: env_power_shutdown_delete.rc == 0
+  retries: 12
+  delay: 5
+  changed_when: true
+
+# node_maintenance's judgements of nodes and volumes (start.yml loads its
+# vars), fed this reading under the names they read.
+- name: Wait until the cluster is healthy
+  vars:
+    node_maintenance_node: "{{ env_power_node }}"
+    node_maintenance_nodes_cmd: {stdout: "{{ env_power_nodes_json }}"}
+    node_maintenance_volumes_cmd: {stdout: "{{ env_power_volumes_json }}"}
+  block:
+    - name: Read the cluster until nothing is missing
+      ansible.builtin.script:
+        cmd: >-
+          start-state.sh {{ env_power_cnpg_namespace }} {{ env_power_cnpg_name }}
+          {{ env_power_kubectl }} --request-timeout=10s
+      register: env_power_cluster_cmd
+      until: env_power_start_problems | length == 0
+      retries: "{{ (env_power_healthy_timeout | int / env_power_poll_delay | int) | round(0, 'ceil') | int }}"
+      delay: "{{ env_power_poll_delay }}"
+      changed_when: false
+      failed_when: false
+
+    - name: Check the cluster is healthy
+      ansible.builtin.assert:
+        that: env_power_start_problems | length == 0
+        fail_msg: "{{ env_power_start_timeout_message }}"
+        success_msg: "{{ env_power_start_summary }}"

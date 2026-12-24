@@ -1,0 +1,71 @@
+---
+# Read-only checks, part of the preflight (roles/preflight): whether the
+# workstation has been prepared by scripts/prepare-workstation.sh. Fails
+# nothing itself; hypervisor_check_problem says what is wrong and how to fix
+# it, empty when nothing is, and the preflight reports it with the rest.
+
+- name: Check that KVM is available
+  ansible.builtin.stat:
+    path: "{{ hypervisor_check_kvm_device }}"
+  register: hypervisor_check_kvm
+
+- name: Check nested virtualisation (needed for KubeVirt inside the nodes)
+  ansible.builtin.shell: |
+    set -o pipefail
+    cat /sys/module/kvm_amd/parameters/nested /sys/module/kvm_intel/parameters/nested 2>/dev/null | head -n 1
+  args:
+    executable: /bin/bash
+  register: hypervisor_check_nested
+  changed_when: false
+  failed_when: false
+
+# Also the check that virsh is installed: without it the command cannot run
+# (rc 2, no stderr) and the judgement below says so.
+- name: Check that the system libvirt daemon answers without sudo
+  ansible.builtin.command: virsh --connect {{ mainbus_libvirt_uri }} version
+  register: hypervisor_check_connect
+  changed_when: false
+  failed_when: false
+
+- name: Nothing wrong with the workstation yet
+  ansible.builtin.set_fact:
+    hypervisor_check_problem: ""
+
+- name: Say what is missing on the workstation
+  ansible.builtin.set_fact:
+    hypervisor_check_problem: >-
+      The workstation is not ready{{ (': there is no ' ~ hypervisor_check_kvm_device)
+      if not hypervisor_check_kvm.stat.exists else '' }}. Run `sudo scripts/prepare-workstation.sh`
+      (it installs QEMU and libvirt, which brings virsh), then log out and
+      back in so the libvirt group applies, and retry.
+      {{ '' if hypervisor_check_connect.rc == 0
+         else 'virsh is not installed (or not on PATH).'
+         if not hypervisor_check_connect.stderr | default('')
+         else 'libvirt said: ' ~ hypervisor_check_connect.stderr | default('') }}
+  when: not hypervisor_check_kvm.stat.exists or hypervisor_check_connect.rc != 0
+
+- name: Warn if nested virtualisation is off
+  ansible.builtin.debug:
+    msg: >-
+      Nested virtualisation is off. The cluster works, but KubeVirt
+      will not run VMs inside the nodes.
+  when: hypervisor_check_nested.stdout | trim not in ['1', 'Y']
+
+# mainbus secret-new and secret-edit edit only in nvim, vim or vi, whatever
+# EDITOR says (https://docs.hardstaq.com/mainbus/secrets.html). Not needed to bring the environment up, so
+# a warning, not a failure; the targets themselves refuse without one.
+- name: Check for a terminal editor for the secret targets (nvim, vim or vi)
+  ansible.builtin.shell: command -v nvim || command -v vim || command -v vi
+  args:
+    executable: /bin/bash
+  register: hypervisor_check_editor
+  changed_when: false
+  failed_when: false
+
+- name: Warn if there is no nvim, vim or vi
+  ansible.builtin.debug:
+    msg: >-
+      None of nvim, vim or vi is installed. mainbus secret-new and mainbus
+      secret-edit need one of them (mainbus secret-set does not): run
+      `sudo scripts/prepare-workstation.sh` or install vim.
+  when: hypervisor_check_editor.rc != 0

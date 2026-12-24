@@ -1,0 +1,54 @@
+---
+# mainbus aws-smoke (https://docs.hardstaq.com/mainbus/aws.html#mainbus-aws-smoke): every stored key
+# proven without creating anything. Each kind's identity (its account and
+# IAM user), then the probes of vars/main.yml: EC2 calls with DryRun, which
+# AWS answers from the policy without doing anything, and reads of the
+# buckets' versioning. One line per kind; the run fails when a key is
+# another's or a probe answers what its policy should not.
+- name: Each key is the environment's
+  ansible.builtin.include_role:
+    name: aws_reserve
+    tasks_from: identity
+  vars:
+    aws_reserve_identity_kind: "{{ item }}"
+  loop: [cluster_read, cluster_write, cluster_failover, backup_write]
+
+- name: Probe each key's policy
+  mainbus_aws:
+    kind: "{{ item.kind }}"
+    service: "{{ item.service }}"
+    region: "{{ mainbus_aws_backup_region if item.service == 's3' else mainbus_aws_region }}"
+    action: "{{ item.action }}"
+    params: "{{ (item.params | default({})) | combine({'DryRun': true} if item.service == 'ec2' else {}) }}"
+    bucket: "{{ aws_ops_buckets[item.bucket] if item.service == 's3' else omit }}"
+    expected_bucket_owner: "{{ mainbus_aws_account_id if item.service == 's3' else omit }}"
+    mutates: false
+    allow_errors: "{{ aws_ops_probe_codes }}"
+    endpoint_override: "{{ mainbus_aws_endpoint_override }}"
+  register: aws_ops_probed
+  loop: "{{ aws_ops_probes }}"
+  loop_control:
+    label: "{{ item.kind }} {{ item.service }}:{{ item.action }} {{ item.bucket | default('') }}"
+  # Judged below, every probe at once.
+  failed_when: false
+
+- name: The verdicts
+  ansible.builtin.set_fact:
+    aws_ops_verdicts: >-
+      {{ aws_ops_probed.results | aws_ops_verdicts }}
+
+- name: One line per key
+  ansible.builtin.debug:
+    msg: >-
+      {{ ['cluster_read', 'cluster_write', 'cluster_failover', 'backup_write']
+         | map('aws_ops_smoke_line', aws_ops_verdicts, mainbus_aws_user_prefix, mainbus_aws_account_id) | list }}
+
+- name: Stop when a probe answered what its policy should not
+  ansible.builtin.assert:
+    that: aws_ops_verdicts | rejectattr('ok') | list | length == 0
+    fail_msg: >-
+      mainbus aws-smoke: {{ aws_ops_verdicts | rejectattr('ok') | map(attribute='kind')
+      | zip(aws_ops_verdicts | rejectattr('ok') | map(attribute='line')) | map('join', ' ') | join('; ') }}.
+      Check the policies of the bootstrap stack (mainbus aws-bootstrap -e {{ aws_ops_env }}, then the stack in the
+      CloudFormation console) and the keys stored (mainbus aws-key-set).
+    quiet: true

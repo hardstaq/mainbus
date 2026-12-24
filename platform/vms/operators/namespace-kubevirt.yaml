@@ -1,0 +1,22 @@
+---
+# KubeVirt: virt-operator and what it installs (virt-api,
+# virt-controller, virt-handler, virt-exportproxy). Moved here from the
+# release's kubevirt-operator.yaml with its labels (kubevirt/ deletes it
+# there). No volumes: VMs and their disks live in the users'
+# namespaces.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubevirt
+  labels:
+    kubevirt.io: ""
+    # virt-handler is privileged: it runs QEMU's helpers and manages the
+    # nodes' devices (/dev/kvm, tap devices).
+    pod-security.kubernetes.io/enforce: privileged
+  annotations:
+    # Turning KubeVirt off is a procedure (platform/vms/README.md, "Turning
+    # the VM component on and off", run by mainbus up): the
+    # KubeVirt resource first, while the operator is still there to
+    # uninstall. Pruning the namespace with it would leave both stuck. Flux
+    # never prunes it.
+    kustomize.toolkit.fluxcd.io/prune: disabled

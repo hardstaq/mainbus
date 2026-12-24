@@ -1,0 +1,188 @@
+---
+# mainbus node-image's names, labels and judgements (ADR-0038, "Servers, image
+# and first boot"). The judgements read only what tasks/lookup.yml
+# registers (GETs), so tests/hcloud_image/judgements.yml checks them on
+# fixtures.
+hcloud_image_env: "{{ mainbus_environment }}"
+hcloud_image_cfg: "{{ mainbus_env.hcloud | default({}) }}"
+hcloud_image_location: "{{ hcloud_image_cfg.location | default('') }}"
+hcloud_image_node_type: "{{ hcloud_image_cfg.server_type | default('') }}"
+hcloud_image_prefix: mainbus-{{ hcloud_image_env }}
+# What mainbus reserve made (roles/hcloud_reserve, vars/main.yml): the SSH key
+# the rescue system takes, the nodes' Firewall the temporary server gets in
+# its create call.
+hcloud_image_ssh_key: "{{ mainbus_hcloud_ssh_key }}"
+hcloud_image_firewall: "{{ hcloud_image_prefix }}-nodes"
+# The temporary server: labelled mainbus/role=image, never server, so the
+# Load Balancer's target (mainbus/role=server) never takes it.
+hcloud_image_server: "{{ hcloud_image_prefix }}-image"
+hcloud_image_server_labels:
+  mainbus/env: "{{ hcloud_image_env }}"
+  mainbus/role: image
+
+# Before any call: what the environment and the release lack. Empty when
+# nothing; each with its fix.
+hcloud_image_env_problems: >-
+  {{ (['mainbus node-image runs only on Hetzner Cloud, and ' ~ mainbus_env_file ~ ' has no hcloud section'
+       ~ ' (or a libvirt one too; ADR-0038).'] if mainbus_provider != 'hcloud' else [])
+     + ([mainbus_env_file ~ ' names no release: mainbus node-image builds the OS its release file pins'
+         ~ ' (releases/<release>.yaml, nodes.os.raw). Add release: like examples/environments/hcloud-sample.']
+        if mainbus_env.release is not defined else [])
+     + (['The release file ' ~ mainbus_release_file ~ ' has no nodes.os.raw with arch, image, url and sha256'
+         ~ ' (the raw.xz mainbus node-image writes; releases/v0.2.0.yaml has them).']
+        if mainbus_env.release is defined and not hcloud_image_raw_complete | bool else [])
+     + (['hcloud.location and hcloud.server_type must be set in ' ~ mainbus_env_file
+         ~ ' (https://docs.hardstaq.com/mainbus/hcloud.html).']
+        if not hcloud_image_location or not hcloud_image_node_type else []) }}
+hcloud_image_raw_complete: >-
+  {{ mainbus_release_file is file
+     and (release.nodes.os.raw | default({})).keys() | intersect(['arch', 'image', 'url', 'sha256'])
+         | length == 4
+     and release.nodes.os.raw.sha256 | default('') is match('^[0-9a-f]{64}$')
+     and release.nodes.os.raw.url | default('') is match('https://')
+     and mainbus_hcloud_os_labels['mainbus/arch'] | length > 0 }}
+
+# The raw image, once hcloud_image_env_problems is empty.
+hcloud_image_raw: "{{ release.nodes.os.raw }}"
+# The snapshot: found by this selector, labelled with it and its disk.
+hcloud_image_labels: "{{ {'mainbus/env': hcloud_image_env} | combine(mainbus_hcloud_os_labels) }}"
+hcloud_image_selector: >-
+  {{ hcloud_image_labels | dict2items | map(attribute='key')
+     | zip(hcloud_image_labels | dict2items | map(attribute='value')) | map('join', '=') | join(',') }}
+# The description records the raw image's sha256, so a snapshot of another
+# build under the same name is replaced, never kept.
+hcloud_image_description: "{{ hcloud_image_prefix }} node OS, raw.xz sha256:{{ hcloud_image_raw.sha256 }}"
+
+# From tasks/lookup.yml. Server types by name: the nodes' and the temporary
+# server's.
+hcloud_image_types: >-
+  {{ dict(hcloud_image_type_info.hcloud_server_type_info | default([]) | map(attribute='name')
+          | zip(hcloud_image_type_info.hcloud_server_type_info | default([]))) }}
+hcloud_image_node_type_info: "{{ hcloud_image_types[hcloud_image_node_type] | default({}) }}"
+hcloud_image_build_type_info: "{{ hcloud_image_types[hcloud_image_server_type] | default({}) }}"
+# Orderable in the location: listed there as available and not deprecated
+# (GET /server_types, locations[]), as mainbus hcloud-smoke judges it.
+hcloud_image_orderable: >-
+  {{ hcloud_image_type_info.hcloud_server_type_info | default([]) | mainbus_hcloud_orderable(hcloud_image_location) }}
+hcloud_image_build_type_here: "{{ hcloud_image_server_type in hcloud_image_orderable }}"
+# What the refusal suggests instead: orderable types of the node type's
+# architecture whose disk the node type takes, smallest disk first.
+hcloud_image_alternatives: >-
+  {{ hcloud_image_types.values() | selectattr('name', 'in', hcloud_image_orderable)
+     | selectattr('architecture', 'eq', hcloud_image_node_type_info.architecture | default(''))
+     | selectattr('disk', 'le', hcloud_image_node_type_info.disk | default(0) | int)
+     | sort(attribute='disk,cores') | map(attribute='name') | list }}
+
+# What mainbus reserve made, by name, with this environment's label.
+hcloud_image_reserved_key: >-
+  {{ hcloud_image_key_info.hcloud_ssh_key_info | default([])
+     | selectattr('labels.mainbus/env', 'defined') | selectattr('labels.mainbus/env', 'eq', hcloud_image_env)
+     | first | default(none) }}
+hcloud_image_reserved_firewall: >-
+  {{ hcloud_image_firewall_info.hcloud_firewall_info | default([])
+     | selectattr('labels.mainbus/env', 'defined') | selectattr('labels.mainbus/env', 'eq', hcloud_image_env)
+     | first | default(none) }}
+hcloud_image_old_server: "{{ hcloud_image_server_info.hcloud_server_info | default([]) | first | default(none) }}"
+hcloud_image_not_reserved: >-
+  {{ ([] if hcloud_image_reserved_key is not none else ['the SSH key ' ~ hcloud_image_ssh_key])
+     + ([] if hcloud_image_reserved_firewall is not none else ['the Firewall ' ~ hcloud_image_firewall])
+     + ([] if hcloud_image_fingerprint | length > 0 else ["the environment's SSH key " ~ mainbus_ssh_key]) }}
+
+# Refused after the lookups, before any write; each with its fix.
+hcloud_image_refusals: >-
+  {{ (['mainbus node-image runs after mainbus reserve -e ' ~ hcloud_image_env ~ ', and did not find '
+       ~ hcloud_image_not_reserved | join(', ') ~ ' (in the project, labelled mainbus/env=' ~ hcloud_image_env
+       ~ '). Run mainbus reserve -e ' ~ hcloud_image_env ~ ' first.'] if hcloud_image_not_reserved else [])
+     + (["The project's SSH key " ~ hcloud_image_ssh_key ~ ' is not ' ~ mainbus_ssh_key ~ '.pub (made again'
+         ~ ' since?), so the rescue system would not take the key this run logs in with. Run mainbus reserve -e '
+         ~ hcloud_image_env ~ ', which says what to do.']
+        if hcloud_image_reserved_key is not none and hcloud_image_fingerprint | length > 0
+           and hcloud_image_reserved_key.fingerprint != hcloud_image_fingerprint else [])
+     + (['Server type ' ~ hcloud_image_node_type ~ ' (hcloud.server_type) is not a Hetzner server type.']
+        if not hcloud_image_node_type_info else [])
+     + (['Server type ' ~ hcloud_image_server_type ~ ' (hcloud_image_server_type, the temporary server) is not'
+         ~ ' a Hetzner server type.'] if not hcloud_image_build_type_info else [])
+     + (['The release pins an image for ' ~ hcloud_image_raw.arch ~ ' (' ~ mainbus_hcloud_os_labels['mainbus/arch']
+         ~ ') and the node type ' ~ hcloud_image_node_type ~ ' is ' ~ hcloud_image_node_type_info.architecture
+         ~ ': the nodes could not boot it.']
+        if hcloud_image_node_type_info
+           and hcloud_image_node_type_info.architecture != mainbus_hcloud_os_labels['mainbus/arch'] else [])
+     + (['The temporary server type ' ~ hcloud_image_server_type ~ ' is ' ~ hcloud_image_build_type_info.architecture
+         ~ ' and the node type ' ~ hcloud_image_node_type ~ ' ' ~ hcloud_image_node_type_info.architecture
+         ~ ': a snapshot is bound to its architecture, so the nodes could not use it. Set'
+         ~ ' hcloud_image_server_type to a ' ~ hcloud_image_node_type_info.architecture ~ ' type.']
+        if hcloud_image_node_type_info and hcloud_image_build_type_info
+           and hcloud_image_build_type_info.architecture != hcloud_image_node_type_info.architecture else [])
+     + (['The temporary server type ' ~ hcloud_image_server_type ~ ' is not orderable in ' ~ hcloud_image_location
+         ~ ' now. Set hcloud_image_server_type (-e) to the cheapest orderable type there of the node type'
+         ~ "'s architecture with a disk no larger than its; orderable now, smallest disk first: "
+         ~ (hcloud_image_alternatives | join(', ') or 'none') ~ '.']
+        if hcloud_image_build_type_info and not hcloud_image_build_type_here | bool else [])
+     + (['The temporary server type ' ~ hcloud_image_server_type ~ ' has a ' ~ hcloud_image_build_type_info.disk
+         ~ ' GB disk and the node type ' ~ hcloud_image_node_type ~ ' ' ~ hcloud_image_node_type_info.disk
+         ~ ' GB: a server cannot take a snapshot of a larger disk. Set hcloud_image_server_type to a smaller type.']
+        if hcloud_image_node_type_info and hcloud_image_build_type_info
+           and hcloud_image_build_type_info.disk | int > hcloud_image_node_type_info.disk | int else [])
+     + (['A server named ' ~ hcloud_image_server ~ ' exists without the labels mainbus/env=' ~ hcloud_image_env
+         ~ ',mainbus/role=image: mainbus node-image deletes only its own temporary server. Rename or delete it'
+         ~ ' in the Hetzner console.']
+        if hcloud_image_old_server is not none
+           and hcloud_image_old_server.labels | default({}) != hcloud_image_server_labels else []) }}
+
+# The snapshots of this release's OS for this environment, as Hetzner listed
+# them by hcloud_image_selector, judged by mainbus_hcloud_snapshots
+# (ansible/filter_plugins/mainbus_env.py), which checks every label again:
+# nothing without them is ever kept or deleted, whatever the API answers.
+# Hetzner's image status: available, creating (a snapshot being taken, of an
+# earlier run that stopped while it waited) or unavailable (failed). Usable:
+# available, this raw image's sha256 in its description, and a disk the node
+# type takes.
+hcloud_image_snapshots: >-
+  {{ hcloud_image_info.hcloud_image_info | default([])
+     | mainbus_hcloud_snapshots(hcloud_image_labels, hcloud_image_description,
+                                hcloud_image_node_type_info.disk | default(0)) }}
+hcloud_image_creating: "{{ hcloud_image_snapshots.creating }}"
+hcloud_image_usable: "{{ hcloud_image_snapshots.usable }}"
+hcloud_image_stale: >-
+  {{ hcloud_image_snapshots.matching | rejectattr('status', 'eq', 'creating')
+     | rejectattr('id', 'in', [] if hcloud_image_rebuild | bool else hcloud_image_usable | map(attribute='id') | list)
+     | list }}
+#   wait     a snapshot of an earlier run is being taken: wait for it, then judge again
+#   keep     a usable snapshot exists
+#   replace  only snapshots that are not usable (failed, another build of the
+#            same name, too large a disk), or hcloud_image_rebuild: build,
+#            then delete those
+#   build    none
+hcloud_image_action: >-
+  {{ 'wait' if hcloud_image_creating
+     else 'keep' if hcloud_image_usable and not hcloud_image_rebuild | bool
+     else 'replace' if hcloud_image_stale
+     else 'build' }}
+# The snapshot's labels: the selector's, and the disk it holds (the
+# temporary server's), which mainbus up compares with the node type's disk.
+hcloud_image_snapshot_labels: >-
+  {{ hcloud_image_labels | combine({'mainbus/disk-size': hcloud_image_build_type_info.disk | string}) }}
+
+# ssh into the rescue system: the environment's key only, a known_hosts file
+# of this run only (the rescue system's host key is new on every boot).
+hcloud_image_ssh_argv:
+  - "{{ hcloud_image_ssh }}"
+  - -F
+  - /dev/null
+  - -i
+  - "{{ mainbus_ssh_key }}"
+  - -o
+  - IdentitiesOnly=yes
+  - -o
+  - BatchMode=yes
+  - -o
+  - UserKnownHostsFile={{ hcloud_image_known_hosts.path | default('/dev/null') }}
+  - -o
+  - StrictHostKeyChecking=accept-new
+  - -o
+  - ConnectTimeout=5
+  - -o
+  - ServerAliveInterval=15
+  - -o
+  - ServerAliveCountMax=8
+  - root@{{ hcloud_image_ip | default('') }}

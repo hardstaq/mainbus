@@ -1,0 +1,23 @@
+---
+# CoreDNS's prometheus plugin (coredns_dns_requests_total and the rest, by
+# server and zone) on the Service's metrics port, which the NetworkPolicy
+# keeps open for Alloy on the host network. Applied by vpn-dns-monitoring.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: vpn-dns
+  namespace: mainbus-vpn-dns
+  labels:
+    app.kubernetes.io/name: vpn-dns
+    app.kubernetes.io/part-of: vpn
+spec:
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 60s
+  namespaceSelector:
+    matchNames:
+      - mainbus-vpn-dns
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vpn-dns

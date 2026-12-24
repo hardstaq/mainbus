@@ -1,0 +1,23 @@
+---
+# What Hetzner gave this environment's stable objects (ADR-0038, "Addresses"):
+# in a real environment mainbus reserve writes this file, it is committed and
+# never edited, and mainbus up refuses when Hetzner and it disagree. Here it is
+# written by hand in that shape, with documentation addresses (RFC 5737).
+# Read with environment.yml as part of the inventory: the addresses become
+# mainbus_addresses (group_vars), each node's Primary IPv4 its ansible_host.
+all:
+  vars:
+    mainbus_provider_addresses:
+      # The Load Balancer's own IPv4: ingress (80, 443) and the API (6443).
+      loadbalancer: 203.0.113.10
+      # The VPN Floating IP (UDP 51821), on lo of every server.
+      vpn: 203.0.113.20
+  children:
+    mainbus_nodes:
+      hosts:
+        mainbus-node-1:
+          ansible_host: 203.0.113.11
+        mainbus-node-2:
+          ansible_host: 203.0.113.12
+        mainbus-node-3:
+          ansible_host: 203.0.113.13

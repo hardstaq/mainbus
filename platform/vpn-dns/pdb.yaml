@@ -1,0 +1,15 @@
+---
+# Two replicas (deployment.yaml, ADR-0032): a drain keeps one answering.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: vpn-dns
+  namespace: mainbus-vpn-dns
+  labels:
+    app.kubernetes.io/name: vpn-dns
+    app.kubernetes.io/part-of: vpn
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vpn-dns

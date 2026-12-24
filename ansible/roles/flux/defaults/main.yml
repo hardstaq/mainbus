@@ -1,0 +1,46 @@
+---
+# Directory on the first server where the Flux manifests are written (mode 0700).
+flux_work_dir: /root/mainbus
+
+# How long to wait for the rollout of deployment/flux-operator (kubectl rollout status).
+flux_operator_timeout: 300s
+
+# How long to wait for the FluxInstance to be Ready (kubectl wait fluxinstance/flux).
+flux_sync_timeout: 600s
+
+# Tries for the reads and the apply of tasks/cluster-id.yml and tasks/missing.yml while the API settles.
+flux_api_retries: 12
+
+# Seconds between those tries.
+flux_api_delay: 5
+
+# Where the VM component is off (tasks/vms-off.yml): how many times, and how
+# many seconds apart, to look for Flux to have deleted the Kustomizations vms
+# and vms-operators before stopping (Flux syncs the environment repository
+# once a minute).
+flux_vms_off_retries: 12
+flux_vms_off_delay: 10
+
+# How long KubeVirt's and CDI's operators get to uninstall, and the namespaces
+# kubevirt and cdi to go (kubectl delete --timeout).
+flux_vms_off_timeout: 900s
+
+# Variables the role sets itself. They must never get a value in this file.
+#
+# flux_apply_files and flux_apply_stdin are vars of the include of apply.yml.
+# apply.yml tests that flux_apply_stdin is defined and uses default(omit), so a
+# default here would send an empty stdin and hide every apply.
+#
+# flux_environment_data and flux_mainbus_image are set with set_fact in
+# missing.yml and image.yml and are read by the templates.
+#
+# flux_backup_cluster_id is set with set_fact in cluster-id.yml.
+#
+# flux_vms_off_crds and flux_vms_off_namespaces are set with set_fact in
+# vms-off.yml.
+#
+# Shared inputs the role reads, set in the inventory group_vars and in the
+# release file, by name only: mainbus_rke2_kubectl, mainbus_env_problems,
+# mainbus_flux_variables, mainbus_flux_sources, mainbus_age_key,
+# mainbus_sizing_flux_patches (the FluxInstance's sizing patches, ADR-0044),
+# mainbus_environment and release.gitops.*.

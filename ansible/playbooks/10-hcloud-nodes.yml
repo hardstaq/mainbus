@@ -1,0 +1,18 @@
+---
+# The nodes on Hetzner Cloud (ADR-0038, "Servers, image and first boot";
+# https://docs.hardstaq.com/mainbus/hcloud.html#the-nodes): the missing servers and their Volumes, each
+# booted first into the rescue system, seeded and then booted once with
+# Combustion; the others converged. After mainbus reserve (05-reserve.yml) and
+# mainbus node-image (07-node-image.yml); mainbus up runs it on hcloud where
+# 10-vms.yml runs on libvirt. Run by bin/mainbus, which holds
+# the environment's lock and hands the cluster project's Write token to this
+# process only, as HCLOUD_TOKEN.
+- name: Hetzner Cloud, the nodes
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  roles:
+    - hcloud_nodes

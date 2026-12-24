@@ -1,0 +1,137 @@
+---
+# What the nodes need (mainbus reserve's stack and its objects, the AMI of
+# mainbus node-image, the type in the zone) and what they have (instances,
+# seeds of an earlier run), before any change: Describe calls only.
+# aws_nodes_found is the judgement's input (vars/main.yml, aws_nodes_plan).
+# By filters, never by ids that may be gone: a filter answers an empty list
+# where an id would be an error. Run with the module's defaults of the
+# caller (tasks/main.yml, tasks/check.yml).
+- name: Look up the stack of mainbus reserve
+  mainbus_aws:
+    service: cloudformation
+    action: DescribeStacks
+    params: {StackName: "{{ aws_nodes_names.stack }}"}
+    allow_errors: [ValidationError]
+  register: aws_nodes_stack
+
+- name: Look up the instances in the environment's network, and by their names
+  mainbus_aws:
+    service: ec2
+    action: DescribeInstances
+    params:
+      Filter:
+        - Name: "{{ item.name }}"
+          Value: "{{ item['values'] }}"
+        - Name: instance-state-name
+          Value: [pending, running, stopping, stopped, shutting-down]
+    paginate: true
+  loop:
+    - {name: vpc-id, values: ["{{ aws_nodes_provider.vpc_id | default('') }}"]}
+    - {name: "tag:Name", values: "{{ aws_nodes_nodes | map('extract', aws_nodes_names.instances) | list }}"}
+  loop_control:
+    label: "{{ item.name }}"
+  register: aws_nodes_instances_read
+
+- name: Look up the nodes' network interfaces
+  mainbus_aws:
+    service: ec2
+    action: DescribeNetworkInterfaces
+    params:
+      Filter:
+        - Name: network-interface-id
+          Value: "{{ aws_nodes_spec.enis.values() | select | list or ['none'] }}"
+  register: aws_nodes_interfaces
+
+- name: Look up the nodes' Elastic IPs
+  mainbus_aws:
+    service: ec2
+    action: DescribeAddresses
+    params:
+      Filter:
+        - Name: allocation-id
+          Value: "{{ aws_nodes_spec.allocations.values() | select | list or ['none'] }}"
+  register: aws_nodes_addresses
+
+- name: Look up the nodes' subnet
+  mainbus_aws:
+    service: ec2
+    action: DescribeSubnets
+    params:
+      Filter:
+        - Name: subnet-id
+          Value: ["{{ aws_nodes_provider.nodes_subnet_id | default('none') }}"]
+  register: aws_nodes_subnets
+
+- name: Look up the nodes' security group
+  mainbus_aws:
+    service: ec2
+    action: DescribeSecurityGroups
+    params:
+      Filter:
+        - Name: group-id
+          Value: ["{{ aws_nodes_provider.nodes_security_group_id | default('none') }}"]
+  register: aws_nodes_security_groups
+
+- name: Look up the placement group
+  mainbus_aws:
+    service: ec2
+    action: DescribePlacementGroups
+    params:
+      Filter:
+        - Name: group-name
+          Value: ["{{ aws_nodes_provider.placement_group | default('none') }}"]
+  register: aws_nodes_placement_groups
+
+- name: Look up the AMIs of mainbus node-image for this release
+  mainbus_aws:
+    service: ec2
+    action: DescribeImages
+    params:
+      Owner: [self]
+      Filter: "{{ mainbus_aws_tags | combine(mainbus_aws_os_tags) | mainbus_aws_tag_filters }}"
+  register: aws_nodes_images
+
+- name: Look up whether the zone offers the instance type
+  mainbus_aws:
+    service: ec2
+    action: DescribeInstanceTypeOfferings
+    params:
+      LocationType: availability-zone-id
+      Filter:
+        - Name: location
+          Value: ["{{ aws_nodes_spec.zone_id }}"]
+        - Name: instance-type
+          Value: ["{{ aws_nodes_spec.instance_type }}"]
+  register: aws_nodes_offerings
+
+- name: Look up the seed snapshots of earlier runs
+  mainbus_aws:
+    service: ec2
+    action: DescribeSnapshots
+    params:
+      Owner: [self]
+      Filter:
+        - Name: tag:mainbus/env
+          Value: ["{{ aws_nodes_env }}"]
+        - Name: tag:mainbus/role
+          Value: [seed]
+  register: aws_nodes_seed_snapshots
+
+- name: What exists
+  ansible.builtin.set_fact:
+    aws_nodes_found:
+      stack: "{{ aws_nodes_stack }}"
+      # Both lookups' instances (the judgement counts each once).
+      instances:
+        result:
+          reservationSet: >-
+            {{ aws_nodes_instances_read.results | map(attribute='result.reservationSet', default=[])
+               | map('mainbus_aws_list') | flatten(1) }}
+      interfaces: "{{ aws_nodes_interfaces }}"
+      addresses: "{{ aws_nodes_addresses }}"
+      subnets: "{{ aws_nodes_subnets }}"
+      security_groups: "{{ aws_nodes_security_groups }}"
+      placement_groups: "{{ aws_nodes_placement_groups }}"
+      images: "{{ aws_nodes_images }}"
+      offerings: "{{ aws_nodes_offerings }}"
+      seeds: "{{ aws_nodes_seed_snapshots }}"

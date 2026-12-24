@@ -1,0 +1,100 @@
+---
+# Traefik's pods (ADR-0026): everything as before, except the vpn entrypoint,
+# which admits the platform pods listed and customer namespaces.
+# Ports by their container port names in the chart. A node's own traffic to
+# its pods (kubelet probes, the API server through traefik-vpn) is always
+# admitted by NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-traefik-ingress
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/part-of: networking
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: rke2-traefik
+      app.kubernetes.io/instance: rke2-traefik-kube-system
+  policyTypes: [Ingress]
+  ingress:
+    # Open to every source, as without a policy: the public entrypoints
+    # (host ports and the LoadBalancer), the metrics port Alloy scrapes from
+    # the host network of every node (monitoring, ADR-0012), and Traefik's own
+    # port (ping for the probes).
+    - ports:
+        - protocol: TCP
+          port: web
+        - protocol: TCP
+          port: websecure
+        - protocol: TCP
+          port: metrics
+        - protocol: TCP
+          port: traefik
+    # The vpn entrypoint: wg-portal, which masquerades VPN clients, so the
+    # source is its pod; and the pods that call authentik's OIDC endpoints as
+    # auth.<domain> (CoreDNS sends them to traefik-vpn): discovery, token and
+    # userinfo.
+    - ports:
+        - protocol: TCP
+          port: vpn
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-vpn
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-forgejo
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: forgejo
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-headlamp
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: headlamp
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: grafana
+        # >>> Password manager (platform/vaultwarden): its only sign-in >>>
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-vaultwarden
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vaultwarden
+        # <<< Password manager <<<
+        # >>> MainBus UI (platform/mainbus-ui) >>>
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-ui
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mainbus-ui
+        # <<< MainBus UI <<<
+        # >>> CI runners (platform/ci-runners) >>>
+        # Every pod of mainbus-ci: the spawner, and each job's runner, Git
+        # and BuildKit, reach Forgejo and its registry as git.<domain>
+        # (../ci-runners/README.md, "Network"); mainbus-ci's own boundary passes
+        # this port on to this policy.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-ci
+        # <<< CI runners <<<
+    # The vpn entrypoint from customer pods: a customer application calling
+    # authentik's OIDC endpoints as auth.<domain>
+    # (platform/customer-namespaces/README.md, "Exceptions"). The
+    # customer boundary only passes this port on to this policy, which
+    # decides. Every host on the entrypoint is then reachable from customer
+    # pods, each behind its own sign-in.
+    - ports:
+        - protocol: TCP
+          port: vpn
+      from:
+        - namespaceSelector:
+            matchLabels:
+              mainbus.hardstaq.com/layer: customer

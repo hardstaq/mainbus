@@ -1,0 +1,46 @@
+---
+# Creates the environment's node VMs. "Immutable VMs": an existing domain is
+# never modified; to change one, tear it down and create it again
+# (mainbus down, then mainbus up).
+
+- name: List existing domains
+  community.libvirt.virt:
+    uri: "{{ mainbus_libvirt_uri }}"
+    command: list_vms
+  register: libvirt_vm_existing
+
+# An existing domain is skipped and started (node.yml): only when MainBus
+# created it for this environment, as node_rebuild checks before it
+# destroys one. A domain of a node's name from another environment (a copy
+# of this one that kept the node names) or made by hand is never booted as
+# that node. Every one is checked before any node is created or started.
+- name: Read the existing domains of the nodes
+  ansible.builtin.command:
+    cmd: virsh --connect {{ mainbus_libvirt_uri }} dumpxml --inactive {{ item }}
+  loop: "{{ libvirt_vm_nodes | select('in', libvirt_vm_existing.list_vms) | list }}"
+  register: libvirt_vm_domains
+  changed_when: false
+
+- name: Check that MainBus created every existing node domain for this environment
+  ansible.builtin.assert:
+    that: libvirt_vm_foreign | length == 0
+    fail_msg: >-
+      {{ libvirt_vm_foreign | join(', ') }} at {{ mainbus_libvirt_uri }}
+      {{ 'has' if libvirt_vm_foreign | length == 1 else 'have' }} no MainBus metadata for environment
+      {{ mainbus_environment }}; refusing to start {{ 'it' if libvirt_vm_foreign | length == 1 else 'them' }}
+      as its nodes. Nothing was changed.
+    quiet: true
+
+- name: Create each node
+  ansible.builtin.include_tasks: node.yml
+  loop: "{{ libvirt_vm_nodes }}"
+  loop_control:
+    loop_var: libvirt_vm_node
+
+- name: Wait for SSH on every node
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[item].ansible_host }}"
+    port: 22
+    timeout: 600
+    search_regex: OpenSSH
+  loop: "{{ libvirt_vm_nodes }}"

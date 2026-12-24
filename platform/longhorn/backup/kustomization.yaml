@@ -1,0 +1,11 @@
+---
+# Longhorn's backups to the backup store (ADR-0031): the recurring jobs, and
+# the VolumeSnapshotClass longhorn-offsite whose snapshots are Longhorn
+# backups (ADR-0045). Applied by its own Flux Kustomization (longhorn-backup)
+# once the longhorn HelmRelease has installed the CRDs. The backup target and
+# the default class that puts volumes in the group are in ../helmrelease.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - recurringjobs.yaml
+  - volumesnapshotclass.yaml

@@ -1,0 +1,177 @@
+---
+# Loads the new ruleset so that a mistake cannot lock the operator out:
+#
+# 1. a transient systemd timer is armed first, to remove the table
+#    node_firewall_rollback_seconds later, whatever happens to this run;
+# 2. the ruleset is loaded;
+# 3. the run confirms it from outside: a NEW SSH connection (the old one
+#    survives as an established connection, so it proves nothing), the API
+#    from the controller on every address it answered on before, and, on a
+#    running server, every other node reaching the cluster's ports here and
+#    VXLAN to every other node;
+# 4. only then the timer is stopped, and the table checked to be still
+#    there (a timer that fired first means the confirmation came too late);
+# 5. and only then the file the node loads at boot is replaced.
+#
+# A failed check removes the table at once (the timer does it if this node
+# cannot be reached any more) and keeps the previous file for the next boot.
+
+- name: Read whether RKE2 runs here
+  ansible.builtin.command: "{{ node_firewall_systemctl }} is-active rke2-server.service"
+  register: node_firewall_rke2
+  changed_when: false
+  failed_when: false
+
+- name: Read where the API answers before the change
+  ansible.builtin.command: >-
+    {{ node_firewall_curl }} --silent --insecure --output /dev/null --max-time 5
+    --write-out '%{http_code}' https://{{ item }}:6443/readyz
+  loop: "{{ node_firewall_api_targets }}"
+  register: node_firewall_api_before
+  delegate_to: "{{ node_firewall_controller }}"
+  changed_when: false
+  failed_when: false
+
+- name: Stop a rollback left by an earlier run
+  ansible.builtin.command: >-
+    {{ node_firewall_systemctl }} stop
+    {{ node_firewall_rollback_unit }}.timer {{ node_firewall_rollback_unit }}.service
+  changed_when: false
+  failed_when: false
+
+- name: Clear its units
+  ansible.builtin.command: >-
+    {{ node_firewall_systemctl }} reset-failed
+    {{ node_firewall_rollback_unit }}.timer {{ node_firewall_rollback_unit }}.service
+  changed_when: false
+  failed_when: false
+
+- name: Arm the rollback
+  ansible.builtin.command:
+    argv:
+      - "{{ node_firewall_systemd_run }}"
+      - --unit={{ node_firewall_rollback_unit }}
+      - --description=MainBus firewall rollback (removes table inet mainbus)
+      - --on-active={{ node_firewall_rollback_seconds }}
+      - --timer-property=AccuracySec=1s
+      - "{{ node_firewall_nft }}"
+      - "{{ node_firewall_remove_statement }}"
+  changed_when: true
+
+- name: Load and confirm the new ruleset
+  block:
+    - name: Load the new ruleset
+      ansible.builtin.command: "{{ node_firewall_nft }} -f {{ node_firewall_candidate }}"
+      changed_when: true
+
+    - name: Drop the SSH connection opened before the change
+      ansible.builtin.meta: reset_connection
+
+    - name: Reach the node on a new connection
+      ansible.builtin.wait_for_connection:
+        timeout: "{{ node_firewall_connection_timeout }}"
+
+    - name: Read where the API answers after the change
+      ansible.builtin.command: >-
+        {{ node_firewall_curl }} --silent --insecure --output /dev/null --max-time 5
+        --write-out '%{http_code}' https://{{ item.item }}:6443/readyz
+      loop: "{{ node_firewall_api_before.results | rejectattr('stdout', 'in', ['', '000']) | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      register: node_firewall_api_after
+      delegate_to: "{{ node_firewall_controller }}"
+      until: node_firewall_api_after.stdout not in ['', '000']
+      retries: 2
+      delay: 2
+      changed_when: false
+      failed_when: false
+
+    - name: Check the API answers where it answered before
+      ansible.builtin.assert:
+        that: node_firewall_api_lost | length == 0
+        fail_msg: "the API stopped answering from the controller on {{ node_firewall_api_lost | join(', ') }}"
+        quiet: true
+      vars:
+        node_firewall_api_lost: >-
+          {{ node_firewall_api_after.results | selectattr('stdout', 'in', ['', '000'])
+             | map(attribute='item.item') | list }}
+
+    # On the address the nodes use between them (mainbus_node_ip): on hcloud
+    # these ports are closed on the public one.
+    - name: Check every other node reaches the cluster's ports here
+      ansible.builtin.wait_for:
+        host: "{{ hostvars[inventory_hostname].mainbus_node_ip | default(inventory_hostname, true) }}"
+        port: "{{ item[1] }}"
+        timeout: "{{ node_firewall_peer_timeout }}"
+      loop: "{{ node_firewall_peers | product(node_firewall_peer_ports) | list }}"
+      delegate_to: "{{ item[0] }}"
+      when: node_firewall_rke2.stdout == 'active'
+
+    # VXLAN both ways: an echo to the other node's flannel.1 address is
+    # carried in UDP 8472 between the two nodes' addresses.
+    - name: Read the other nodes' VXLAN addresses
+      ansible.builtin.command: ip -4 -o addr show dev flannel.1
+      loop: "{{ node_firewall_peers }}"
+      delegate_to: "{{ item }}"
+      register: node_firewall_vxlan
+      when: node_firewall_rke2.stdout == 'active'
+      changed_when: false
+      failed_when: false
+
+    - name: Check VXLAN to every other node
+      ansible.builtin.command: >-
+        ping -c 3 -W 2 {{ (item.stdout.split() | select('search', '/') | first).split('/') | first }}
+      loop: >-
+        {{ node_firewall_vxlan.results | default([]) | selectattr('rc', 'defined')
+           | selectattr('rc', 'eq', 0) | list }}
+      loop_control:
+        label: "{{ item.item }}"
+      changed_when: false
+
+    - name: Disarm the rollback
+      ansible.builtin.command: "{{ node_firewall_systemctl }} stop {{ node_firewall_rollback_unit }}.timer"
+      changed_when: true
+
+    - name: Read whether the table outlived the rollback timer
+      ansible.builtin.command: "{{ node_firewall_nft }} -t list table inet mainbus"
+      register: node_firewall_kept
+      changed_when: false
+      failed_when: false
+
+    - name: Check the rollback did not fire first
+      ansible.builtin.assert:
+        that: node_firewall_kept.rc == 0
+        fail_msg: >-
+          the rollback fired before the run confirmed the ruleset (more than
+          {{ node_firewall_rollback_seconds }} seconds): the table is gone
+        quiet: true
+
+    - name: Make the new ruleset the one the node loads at boot
+      ansible.builtin.copy:
+        src: "{{ node_firewall_candidate }}"
+        dest: "{{ node_firewall_file }}"
+        remote_src: true
+        mode: "0600"
+
+    - name: Record that a new ruleset is in place
+      ansible.builtin.set_fact:
+        node_firewall_applied: true
+
+  rescue:
+    - name: Remove the new table now
+      ansible.builtin.command:
+        argv: ["{{ node_firewall_nft }}", "{{ node_firewall_remove_statement }}"]
+      changed_when: true
+      failed_when: false
+      ignore_unreachable: true
+
+    - name: Stop the run
+      ansible.builtin.fail:
+        msg: >-
+          The firewall on {{ inventory_hostname }} was not confirmed:
+          {{ ansible_failed_result.msg | default('see the task above') }}.
+          The new table is removed (if this node could not be reached, the
+          rollback timer removes it {{ node_firewall_rollback_seconds }} seconds
+          after it was loaded) and the node keeps its previous file
+          {{ node_firewall_file }} for the next boot.
+          https://docs.hardstaq.com/mainbus/node-firewall.html#locked-out.

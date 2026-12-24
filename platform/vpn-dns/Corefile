@@ -1,0 +1,72 @@
+# The VPN clients' resolver (README.md; ADR-0026). Mounted from the ConfigMap
+# vpn-dns-corefile, substituted by Flux,
+# and read again when it changes (reload, in the root block).
+# Listens on 1053 (no capability to bind 53 as non-root); the Service
+# vpn-dns maps 53 to it.
+#
+# The platform hostnames: traefik-vpn's address, the same lines as the
+# cluster CoreDNS's block (platform/traefik/coredns-helmchartconfig.yaml),
+# both from mainbus_hostnames through the <key>_host Flux variables; make
+# test fails when either differs from the platform Ingress hosts. Any other
+# name under the domain (api., a customer's public application) goes to the
+# upstream resolver, as the cluster CoreDNS does: a client whose every query
+# comes here (the WireGuard apps on phones, macOS and Windows) must still
+# resolve the customer's public names.
+${mainbus_domain}:1053 {
+    errors
+    hosts {
+        ${traefik_vpn_ip} ${authentik_host}
+        ${traefik_vpn_ip} ${forgejo_host}
+        ${traefik_vpn_ip} ${monitoring_metrics_host}
+        ${traefik_vpn_ip} ${headlamp_host}
+        ${traefik_vpn_ip} ${vaultwarden_host}
+        ${traefik_vpn_ip} ${wg_portal_host}
+        ${traefik_vpn_ip} ${mainbus_ui_host}
+        ttl 30
+        fallthrough
+    }
+    prometheus :9153
+    forward . /etc/resolv.conf {
+        max_concurrent 1000
+    }
+    cache 30
+}
+# VPN-only customer applications (ADR-0026, "VPN-only customer names"):
+# every name under int.<domain>, at any depth, is traefik-vpn's; A answered,
+# every other type NOERROR and empty. Nothing forwarded, so no name under
+# it reaches a public resolver or the domain's public wildcard.
+int.${mainbus_domain}:1053 {
+    errors
+    template IN A {
+        answer "{{ .Name }} 30 IN A ${traefik_vpn_ip}"
+    }
+    template ANY ANY {
+        rcode NOERROR
+    }
+    prometheus :9153
+}
+# Everything else: the upstream resolvers of the node the pod runs on
+# (dnsPolicy Default, deployment.yaml), never the cluster CoreDNS, so VPN
+# clients never load the DNS every pod depends on. max_concurrent bounds
+# what a noisy client costs: past it, queries are REFUSED.
+.:1053 {
+    errors
+    health :8080 {
+        lameduck 5s
+    }
+    ready :8181
+    prometheus :9153
+    forward . /etc/resolv.conf {
+        max_concurrent 1000
+    }
+    cache 30
+    loop
+    # Reads the Corefile again when it changes (every 30 s, with jitter),
+    # all of it, every block: the ConfigMap's hashed name is computed before
+    # Flux substitutes, so a new domain, hostname or traefik-vpn address
+    # rewrites it under the same name and rolls no pod. The kubelet updates
+    # the mounted file within about a minute; a Corefile with an error keeps
+    # the running one and logs it. As the cluster CoreDNS, in the root block.
+    reload
+    loadbalance
+}

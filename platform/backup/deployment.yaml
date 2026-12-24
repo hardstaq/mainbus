@@ -1,0 +1,209 @@
+---
+# The backup gateway (ADR-0031, README.md), which encrypts: rclone serve s3
+# over a crypt remote on the environment's object store. Longhorn, the
+# Barman Cloud plugin and RKE2's etcd snapshots write to this S3 endpoint;
+# it encrypts names and contents before anything leaves the cluster, so the
+# object store only ever holds ciphertext. Stateless: the VFS cache is off,
+# so an acknowledged upload is in the object store, not on a local disk.
+#
+# Store and bucket come from environment.yml (backup.*) as Flux
+# variables; the keys from the Secrets that `mainbus secrets-init` generates
+# (environments/<env>/inventory/group_vars/hypervisor/generated_secrets.yml).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backup-gateway
+  namespace: mainbus-backup
+  labels:
+    app.kubernetes.io/name: backup-gateway
+    app.kubernetes.io/part-of: backup
+spec:
+  # Two (ADR-0032, https://docs.hardstaq.com/mainbus/replication.html), with a PDB (pdb.yaml) that keeps
+  # one up. A multipart upload streams its parts into one upload to the
+  # store inside the replica that started it (the streaming buffers below),
+  # so its parts must reach that replica: the Service pins each client
+  # address to one replica (sessionAffinity: ClientIP, service.yaml). A
+  # replica lost mid-upload costs a retry, as before: Longhorn's and
+  # Barman's jobs and RKE2's next snapshot retry.
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backup-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: backup-gateway
+        app.kubernetes.io/part-of: backup
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # One per node, of the same revision (pod-template-hash), cordoned and
+      # failed nodes left out (their taint, nodeTaintsPolicy Honor): a
+      # rolling update with one node cordoned still finds a slot.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: backup-gateway
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rclone
+          # rclone v1.76.0, multi-arch index pinned by digest. Must match
+          # releases/<version>.yaml (backup.rclone.image); mainbus test
+          # checks it.
+          # yamllint disable-line rule:line-length
+          image: docker.io/rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466
+          # The whole configuration from the environment, none on disk.
+          # rclone wants the crypt keys "obscured" (its reversible encoding),
+          # which only rclone itself can do: through stdin, so no key is on a
+          # command line. The streaming buffer limits bound the memory a
+          # client uploading parts out of order can take (README.md,
+          # "Footprint").
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              export RCLONE_CONFIG_STORE_TYPE=s3
+              export RCLONE_CONFIG_STORE_PROVIDER=Other
+              export RCLONE_CONFIG_STORE_ENDPOINT="$STORE_ENDPOINT"
+              export RCLONE_CONFIG_STORE_REGION="$STORE_REGION"
+              export RCLONE_CONFIG_STORE_ACCESS_KEY_ID="$STORE_ACCESS_KEY_ID"
+              export RCLONE_CONFIG_STORE_SECRET_ACCESS_KEY="$STORE_SECRET_ACCESS_KEY"
+              export RCLONE_CONFIG_STORE_DIRECTORY_MARKERS=true
+              # On AWS's S3 the store's key cannot create a bucket (mainbus
+              # up made it with another key, https://docs.hardstaq.com/mainbus/aws.html "The buckets"),
+              # and rclone would ask for one before its first write and
+              # stop at AccessDenied: it is told the bucket exists.
+              case "$STORE_ENDPOINT" in
+                https://s3.*.amazonaws.com) export RCLONE_CONFIG_STORE_NO_CHECK_BUCKET=true ;;
+              esac
+              export RCLONE_CONFIG_BACKUP_TYPE=crypt
+              export RCLONE_CONFIG_BACKUP_REMOTE="store:$STORE_BUCKET"
+              RCLONE_CONFIG_BACKUP_PASSWORD="$(printf '%s' "$CRYPT_PASSWORD" | rclone obscure -)"
+              RCLONE_CONFIG_BACKUP_PASSWORD2="$(printf '%s' "$CRYPT_SALT" | rclone obscure -)"
+              export RCLONE_CONFIG_BACKUP_PASSWORD RCLONE_CONFIG_BACKUP_PASSWORD2
+              RCLONE_AUTH_KEY="\"$GATEWAY_ACCESS_KEY_ID,$GATEWAY_SECRET_ACCESS_KEY\""
+              export RCLONE_AUTH_KEY
+              unset CRYPT_PASSWORD CRYPT_SALT STORE_SECRET_ACCESS_KEY GATEWAY_SECRET_ACCESS_KEY
+              # The clients' buckets: Longhorn and RKE2 do not create theirs.
+              # Directory markers keep them while empty. In the background,
+              # every 30 s until the store answers: the gateway serves (and
+              # the platform depending on it starts) with the store down.
+              (
+                until rclone mkdir backup:longhorn && rclone mkdir backup:db \
+                  && rclone mkdir backup:etcd/daily && rclone mkdir backup:etcd/weekly; do
+                  echo "the object store does not answer yet; creating the buckets again in 30 s"
+                  sleep 30
+                done
+              ) &
+              exec rclone serve s3 backup: --addr :8080 --vfs-cache-mode off \
+                --multipart-streaming-buffer-limit 64M --multipart-streaming-buffer-total 128M \
+                --metrics-addr :9250
+          ports:
+            - name: s3
+              containerPort: 8080
+              protocol: TCP
+            # rclone's transfer counters for Prometheus (README.md,
+            # "Metrics"; monitoring/podmonitor.yaml): a second listener of
+            # the same process, no authentication, counters only.
+            - name: metrics
+              containerPort: 9250
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /tmp
+            # Lets the Go runtime collect before the memory limit.
+            - name: GOMEMLIMIT
+              value: 200MiB
+            # The object store (environment.yml, backup).
+            - name: STORE_ENDPOINT
+              value: ${backup_store_endpoint}
+            - name: STORE_REGION
+              value: ${backup_store_region}
+            - name: STORE_BUCKET
+              value: ${backup_store_bucket}
+            - name: STORE_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: backup-store
+                  key: access-key-id
+            - name: STORE_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: backup-store
+                  key: secret-access-key
+            # The client side encryption keys. Losing them loses every
+            # backup: they live in Git only encrypted to the age key
+            # (https://docs.hardstaq.com/mainbus/secrets.html#back-up-the-key).
+            - name: CRYPT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: backup-encryption
+                  key: password
+            - name: CRYPT_SALT
+              valueFrom:
+                secretKeyRef:
+                  name: backup-encryption
+                  key: salt
+            # What the gateway's own clients sign with.
+            - name: GATEWAY_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: backup-gateway
+                  key: access-key-id
+            - name: GATEWAY_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: backup-gateway
+                  key: secret-access-key
+          readinessProbe:
+            tcpSocket:
+              port: s3
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: s3
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # Measured on the workstation (README.md): 37 MiB
+          # idle, 134 MiB at most for a 300 MB multipart upload with the
+          # buffer limits above.
+          resources:
+            requests:
+              cpu: ${sizing_backup_gateway_rclone_requests_cpu:=20m}
+              memory: ${sizing_backup_gateway_rclone_requests_memory:=64Mi}
+            limits:
+              memory: ${sizing_backup_gateway_rclone_limits_memory:=384Mi}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            # The operator's `gateway` command (configmap-tools.yaml).
+            - name: tools
+              mountPath: /usr/local/sbin/gateway
+              subPath: gateway
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: tools
+          configMap:
+            name: backup-gateway-tools
+            # 0555, in decimal: readable and runnable, not writable.
+            defaultMode: 365

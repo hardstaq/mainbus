@@ -1,0 +1,15 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# Lets a pod set net.ipv4.ip_forward in its own network namespace, and
+# nothing else: the VPN pod (platform/wg-portal) forwards its WireGuard
+# clients' packets from wg0 to eth0, which a new pod namespace refuses by
+# default (read on the lab: 0 in a pod, with 1 on the node and
+# net.core.devconf_inherit_init_net 0). Kubernetes counts it as an unsafe
+# sysctl, so the kubelet must allow it by name; the pod then asks for it in
+# its securityContext.sysctls. The node's own forwarding is untouched.
+#
+# Appended (kubelet-arg+), so a kubelet-arg elsewhere is kept. RKE2 reads it
+# when it starts; on a running server the rke2_server role restarts RKE2 when
+# the running kubelet does not allow it (tasks/main.yml).
+kubelet-arg+:
+  - allowed-unsafe-sysctls=net.ipv4.ip_forward

@@ -1,0 +1,21 @@
+---
+# What the stub holds now, as `objects` ({kind: [objects as the API shows
+# them]}), and provider.yml as `provider` ({} when there is none).
+- name: Read what the stub holds
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/objects"
+    return_content: true
+  register: objects_read
+
+- name: Look for provider.yml
+  ansible.builtin.stat:
+    path: "{{ provider_file }}"
+    checksum_algorithm: sha256
+  register: provider_stat
+
+- name: What the stub holds and what provider.yml says
+  ansible.builtin.set_fact:
+    objects: "{{ objects_read.json }}"
+    provider: >-
+      {{ (lookup('ansible.builtin.file', provider_file) | from_yaml) if provider_stat.stat.exists else {} }}
+    provider_sum: "{{ provider_stat.stat.checksum | default('') }}"

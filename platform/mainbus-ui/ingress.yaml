@@ -1,0 +1,35 @@
+---
+# https://ui.<domain>: the MainBus UI, through the VPN by default like every
+# platform tool (exposure.mainbus_ui in environment.yml, ADR-0026). The host
+# is MAINBUS_UI_EXTERNAL_URL's in deployment.yaml and the redirect URI's in
+# authentik's blueprint; mainbus test checks them. The certificate is declared in
+# certificate/ and applied before the pod, which mounts its ca.crt (the
+# trust in authentik).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mainbus-ui
+  namespace: mainbus-ui
+  labels:
+    app.kubernetes.io/name: mainbus-ui
+    app.kubernetes.io/part-of: mainbus-ui
+  annotations:
+    # exposure.mainbus_ui in environment.yml (ADR-0026): vpn, or websecure,vpn.
+    traefik.ingress.kubernetes.io/router.entrypoints: ${mainbus_ui_entrypoints}
+spec:
+  ingressClassName: traefik
+  tls:
+    - secretName: mainbus-ui-tls
+      hosts:
+        - ${mainbus_ui_host}
+  rules:
+    - host: ${mainbus_ui_host}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mainbus-ui
+                port:
+                  name: http

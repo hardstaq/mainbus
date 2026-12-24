@@ -1,0 +1,109 @@
+---
+# Each object by its name, before anything changes: one that exists without
+# this environment's label (another environment's, or made by hand) is
+# refused, never relabelled or deleted, since the modules find objects by
+# name and would take it over. GETs only, so check mode runs them too.
+- name: Look up the Network
+  hetzner.hcloud.network_info:
+    name: "{{ hcloud_reserve_names.network }}"
+  register: hcloud_reserve_network_info
+
+- name: Look up the Firewall
+  hetzner.hcloud.firewall_info:
+    name: "{{ hcloud_reserve_names.firewall }}"
+  register: hcloud_reserve_firewall_info
+
+# No placement_group_info module in hetzner.hcloud 7.3.0: the module itself in
+# check mode, without labels or type, only reads.
+- name: Look up the placement group
+  hetzner.hcloud.placement_group:
+    name: "{{ hcloud_reserve_names.placement_group }}"
+  check_mode: true
+  changed_when: false
+  register: hcloud_reserve_placement_group_info
+
+- name: Look up the SSH key by its name
+  hetzner.hcloud.ssh_key_info:
+    name: "{{ hcloud_reserve_names.ssh_key }}"
+  register: hcloud_reserve_ssh_key_info
+
+- name: Look up the SSH key by its fingerprint
+  hetzner.hcloud.ssh_key_info:
+    fingerprint: "{{ hcloud_reserve_fingerprint }}"
+  register: hcloud_reserve_ssh_key_fp_info
+  when: hcloud_reserve_fingerprint | length > 0
+
+- name: Look up the nodes' Primary IPs
+  hetzner.hcloud.primary_ip_info:
+    name: "{{ item }}"
+  loop: "{{ hcloud_reserve_nodes }}"
+  register: hcloud_reserve_primary_ip_info
+
+- name: Look up the VPN Floating IP
+  hetzner.hcloud.floating_ip_info:
+    name: "{{ hcloud_reserve_names.floating_ip }}"
+  register: hcloud_reserve_floating_ip_info
+
+- name: Look up the Load Balancer
+  hetzner.hcloud.load_balancer_info:
+    name: "{{ hcloud_reserve_names.load_balancer }}"
+  register: hcloud_reserve_load_balancer_info
+
+- name: What exists, by kind (null where nothing has the name)
+  ansible.builtin.set_fact:
+    hcloud_reserve_found:
+      network: "{{ hcloud_reserve_network_info.hcloud_network_info | first | default(none) }}"
+      firewall: "{{ hcloud_reserve_firewall_info.hcloud_firewall_info | first | default(none) }}"
+      placement_group: "{{ hcloud_reserve_placement_group_info.hcloud_placement_group | default(none) }}"
+      ssh_key: "{{ hcloud_reserve_ssh_key_info.hcloud_ssh_key_info | first | default(none) }}"
+      floating_ip: "{{ hcloud_reserve_floating_ip_info.hcloud_floating_ip_info | first | default(none) }}"
+      load_balancer: "{{ hcloud_reserve_load_balancer_info.hcloud_load_balancer_info | first | default(none) }}"
+    hcloud_reserve_found_primary_ips: >-
+      {{ dict(hcloud_reserve_primary_ip_info.results | map(attribute='item')
+              | zip(hcloud_reserve_primary_ip_info.results | map(attribute='hcloud_primary_ip_info')
+                    | map('default', [none], true) | map('first'))) }}
+    hcloud_reserve_present_primary_ips: >-
+      {{ hcloud_reserve_primary_ip_info.results | selectattr('hcloud_primary_ip_info')
+         | map(attribute='item') | list }}
+
+- name: What is refused
+  vars:
+    named: >-
+      {{ (hcloud_reserve_found.values() | list + hcloud_reserve_found_primary_ips.values() | list)
+         | reject('none') | list }}
+    foreign: >-
+      {{ named | map(attribute='name') | zip(named | map(attribute='labels.mainbus/env', default=''))
+         | rejectattr('1', 'eq', hcloud_reserve_env) | map(attribute='0') | list }}
+    by_fingerprint: >-
+      {{ (hcloud_reserve_ssh_key_fp_info.hcloud_ssh_key_info | default([]))
+         | rejectattr('name', 'eq', hcloud_reserve_names.ssh_key) | map(attribute='name') | list }}
+    # present only: absent deletes the project's key whatever it holds.
+    other_key: >-
+      {{ hcloud_reserve_state == 'present' and hcloud_reserve_found.ssh_key is not none
+         and hcloud_reserve_fingerprint | length > 0
+         and hcloud_reserve_found.ssh_key.fingerprint != hcloud_reserve_fingerprint }}
+    elsewhere: >-
+      {{ hcloud_reserve_found_primary_ips.values() | reject('none')
+         | rejectattr('location', 'eq', hcloud_reserve_location) | map(attribute='name') | list }}
+  ansible.builtin.set_fact:
+    hcloud_reserve_refusals: >-
+      {{ (["Objects named like this environment's but without its label mainbus/env="
+           ~ hcloud_reserve_env ~ ': ' ~ foreign | join(', ')
+           ~ '. They belong to another environment or were made by hand; mainbus reserve neither takes'
+           ~ ' them over nor deletes them. Rename or delete them in the Hetzner console.'] if foreign else [])
+         + (["The environment's SSH key (" ~ mainbus_ssh_key ~ '.pub) is already in the project as '
+             ~ by_fingerprint | join(', ') ~ ', and Hetzner takes a key only once: delete that copy in'
+             ~ ' the console, then run mainbus reserve again.'] if by_fingerprint else [])
+         + (["The project's SSH key " ~ hcloud_reserve_names.ssh_key ~ ' holds another public key than '
+             ~ mainbus_ssh_key ~ ".pub (made again since?), so servers made with it would not take the"
+             ~ " environment's key. Delete that key in the console, then run mainbus reserve again."]
+            if other_key | bool else [])
+         + (['Primary IPs outside hcloud.location ' ~ hcloud_reserve_location ~ ': ' ~ elsewhere | join(', ')
+             ~ '. A Primary IP is bound to its location and the servers there cannot take it.']
+            if elsewhere else []) }}
+
+- name: Refuse objects of another environment
+  ansible.builtin.assert:
+    that: hcloud_reserve_refusals | length == 0
+    fail_msg: "{{ hcloud_reserve_refusals | join(' ') }}"
+    quiet: true

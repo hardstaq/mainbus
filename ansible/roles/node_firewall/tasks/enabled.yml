@@ -1,0 +1,127 @@
+---
+# Every file here is in /etc, which Leap Micro keeps writable and carries into
+# later snapshots (node_base, the comment on the update settings). In `mainbus
+# up` this runs before RKE2's installer snapshot, in `maintain` before the
+# update snapshot, so each snapshot has these files from its base. A
+# snapshot made in between gets them at its first boot through
+# transactional-update's /etc replay, since no package writes these paths.
+
+- name: Check that the environment has an operator allowlist
+  ansible.builtin.assert:
+    that: node_firewall_operator_sources | length > 0
+    fail_msg: >-
+      firewall.operator_sources is empty in environment.yml: with the firewall
+      on, nobody could reach SSH or the API. Add the operator's addresses, or
+      set firewall.enabled to false (https://docs.hardstaq.com/mainbus/node-firewall.html).
+    quiet: true
+
+# Set by apply.yml once a new ruleset is confirmed.
+- name: Nothing applied yet in this run
+  ansible.builtin.set_fact:
+    node_firewall_applied: false
+
+- name: Create the firewall's directory
+  ansible.builtin.file:
+    path: "{{ node_firewall_dir }}"
+    state: directory
+    mode: "0755"
+
+# The VRRP rule names the private interface (defaults/main.yml): the one
+# that holds mainbus_node_ip, read from the node's facts, which the
+# firewall's plays do not gather.
+- name: Read the node's interfaces
+  ansible.builtin.setup:
+    gather_subset: [network]
+  when: node_firewall_vrrp | bool and not node_firewall_private_interface
+
+- name: Check that the node's private address is on one interface
+  ansible.builtin.assert:
+    that: node_firewall_private_interface | length > 0
+    fail_msg: >-
+      No single interface of {{ inventory_hostname }} holds its private address
+      {{ node_firewall_node_ip }} (mainbus_node_ip), so the VRRP rule has no interface
+      to name. node_base configures it (ADR-0038, "Network"): run mainbus up
+      again, or look at `ip -4 addr` on the node.
+    quiet: true
+  when: node_firewall_vrrp | bool
+
+# Checked by this node's own nft before it is written: a ruleset its kernel
+# and nft version refuse never gets near the apply.
+- name: Write the new ruleset, checked by nft
+  ansible.builtin.template:
+    src: firewall.nft.j2
+    dest: "{{ node_firewall_candidate }}"
+    mode: "0600"
+    validate: "{{ node_firewall_nft }} -c -f %s"
+
+- name: Read whether the table is loaded
+  ansible.builtin.command: "{{ node_firewall_nft }} -t list table inet mainbus"
+  register: node_firewall_live
+  changed_when: false
+  failed_when: false
+
+- name: Read the new and the persistent ruleset
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    checksum_algorithm: sha256
+  loop: ["{{ node_firewall_candidate }}", "{{ node_firewall_file }}"]
+  register: node_firewall_files
+
+# Loaded on a change, or when the table is missing (a rollback, a manual
+# delete, a node whose boot failed to load it).
+- name: Apply the new ruleset with an automatic rollback
+  ansible.builtin.include_tasks: apply.yml
+  when: >-
+    node_firewall_live.rc != 0
+    or not node_firewall_files.results[1].stat.exists
+    or node_firewall_files.results[0].stat.checksum != node_firewall_files.results[1].stat.checksum
+
+- name: Install the unit that loads the firewall at boot
+  ansible.builtin.template:
+    src: mainbus-firewall.service.j2
+    dest: "{{ node_firewall_unit }}"
+    mode: "0644"
+  register: node_firewall_unit_file
+
+- name: Create the directory of sysinit.target's wants
+  ansible.builtin.file:
+    path: "{{ node_firewall_unit_wants | dirname }}"
+    state: directory
+    mode: "0755"
+
+# What `systemctl enable` does, written as the link itself.
+- name: Enable the unit at boot
+  ansible.builtin.file:
+    src: "{{ node_firewall_unit }}"
+    dest: "{{ node_firewall_unit_wants }}"
+    state: link
+  register: node_firewall_enabled_link
+
+- name: Create RKE2's drop-in directory
+  ansible.builtin.file:
+    path: "{{ node_firewall_rke2_dropin | dirname }}"
+    state: directory
+    mode: "0755"
+
+- name: Keep RKE2 from starting without the firewall
+  ansible.builtin.template:
+    src: rke2-server-firewall.conf.j2
+    dest: "{{ node_firewall_rke2_dropin }}"
+    mode: "0644"
+  register: node_firewall_dropin
+
+- name: Reload systemd's units
+  ansible.builtin.command: "{{ node_firewall_systemctl }} daemon-reload"
+  when: >-
+    node_firewall_unit_file is changed or node_firewall_enabled_link is changed
+    or node_firewall_dropin is changed
+  changed_when: true
+
+# The boot path, proved now: systemd loads the confirmed file the way it
+# will at boot (the unit, the nft binary, SELinux). The same rules replace
+# the same rules; a failure leaves the loaded table as it is, and stops
+# the run here rather than at the next boot.
+- name: Load the firewall through its unit, as at boot
+  ansible.builtin.command: "{{ node_firewall_systemctl }} restart mainbus-firewall.service"
+  when: node_firewall_applied | default(false) | bool
+  changed_when: true

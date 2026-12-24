@@ -1,0 +1,587 @@
+# The suites of mainbus test (tests/README.md), in the order a full run
+# runs them, one at a time, stopping at the first failure. Each is named
+# after its directory under tests/ (tests/render/validate.py fails a
+# directory that is no suite) and says:
+#
+#   seconds  measured on a busy workstation: rough, for choosing, and the
+#            order of mainbus test --jobs N (the longest first)
+#   what     what it covers
+#   paths    the paths it covers (mainbus test-list, "the suite of a path")
+#   run      its commands, each run by sh -e from the checkout; the first
+#            that fails fails the suite
+#
+# The commands see, as shell variables: TEST_INVENTORY,
+# TEST_HCLOUD_INVENTORY and TEST_AWS_INVENTORY (the three samples of
+# examples/, never an environment), MAINBUS_ROOT (the checkout) and
+# MAINBUS (this checkout's CLI). Every suite also gets ANSIBLE_NO_TARGET_SYSLOG=True, an empty
+# MAINBUS_REPOS and MAINBUS_BIN in its environment (cli/src/targets/test.rs).
+# A suite needs nothing another suite makes (tests/render/out is the render
+# suite's own). The file is read by the CLI (cli/src/targets/suites.rs, a
+# subset of TOML: tables, integers, basic strings, arrays of them) and by
+# tests/render/validate.py.
+
+[render]
+seconds = 100
+what = "every template rendered offline and validated, for the libvirt, the hcloud and the aws sample, the repository-wide checks of validate.py (docs prose, pins, registers, Secrets, Flux variables), the kustomize snapshots, an environment without the VM component, the Flux layouts' sources"
+paths = "ansible/ platform/ layouts/ examples/ releases/ rust/ pyproject.toml scripts/release.py scripts/mainbus_check.py scripts/flux_subst.py scripts/credentials.sh scripts/smoke.sh scripts/authentik_customer_rights.py Dockerfile .dockerignore .github/ Makefile LICENSE LICENSES/ NOTICE *.md tests/README.md bin/mainbus cli/src/run/vpn.rs cli/src/targets/ cli/src/commands.rs scripts/tools-bin.sh scripts/mainbus_locate.py scripts/dashboard-authentik-load.py scripts/dashboard-components.py scripts/dashboard-application-logs.py"
+run = [
+  "rm -rf tests/render/out",
+  "uv run ansible-playbook $TEST_INVENTORY tests/render/render.yml -e mainbus_ssh_public_key='ssh-ed25519 AAAATEST mainbus-test' -e mainbus_rke2_token=TESTTOKEN",
+  "uv run ansible-playbook $TEST_HCLOUD_INVENTORY tests/render/render.yml -e mainbus_ssh_public_key='ssh-ed25519 AAAATEST mainbus-test' -e mainbus_rke2_token=TESTTOKEN -e render_out=\"$MAINBUS_ROOT\"/tests/render/out/hcloud-sample",
+  "uv run ansible-playbook $TEST_AWS_INVENTORY tests/render/render.yml -e mainbus_ssh_public_key='ssh-ed25519 AAAATEST mainbus-test' -e mainbus_rke2_token=TESTTOKEN -e render_out=\"$MAINBUS_ROOT\"/tests/render/out/aws-sample",
+  "uv run python tests/render/validate.py",
+  "uv run python tests/render/snapshot.py",
+  "uv run python tests/render/test_without_vms.py",
+  "uv run python tests/render/test_layouts.py",
+  "uv run python tests/render/test_sizing_samples.py",
+]
+
+[playbooks]
+seconds = 1
+what = "ansible-playbook --syntax-check of the playbooks make runs, and of the roles they include"
+paths = "ansible/playbooks/ ansible/roles/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY --syntax-check ansible/playbooks/preflight.yml ansible/playbooks/up.yml ansible/playbooks/47-mainbus-image.yml ansible/playbooks/50-maintain.yml ansible/playbooks/stop.yml ansible/playbooks/start.yml ansible/playbooks/rebuild.yml ansible/playbooks/drill.yml ansible/playbooks/05-reserve.yml ansible/playbooks/07-node-image.yml ansible/playbooks/10-hcloud-nodes.yml ansible/playbooks/down.yml ansible/playbooks/logs-bucket.yml ansible/playbooks/05-aws-reserve.yml ansible/playbooks/07-aws-node-image.yml ansible/playbooks/10-aws-nodes.yml ansible/playbooks/16-aws-buckets.yml ansible/playbooks/aws-bootstrap.yml ansible/playbooks/aws-down.yml ansible/playbooks/aws-status.yml ansible/playbooks/aws-drift.yml ansible/playbooks/aws-failover.yml ansible/playbooks/aws-smoke.yml",
+]
+
+[maintain]
+seconds = 2
+what = "the judgements of mainbus maintain, and on hcloud keepalived stopped before the drain until another server holds the VPN address"
+paths = "ansible/roles/node_maintenance/ ansible/roles/node_base/defaults/main.yml ansible/roles/node_base/files/mainbus-vrrp-notify.sh"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/maintain/judgements.yml",
+]
+
+[secrets]
+seconds = 1
+what = "mainbus secret-new, secret-edit and secret-set"
+paths = "scripts/secret.py Makefile scripts/tools-bin.sh bin/mainbus cli/"
+run = [
+  "uv run python tests/secrets/test_secrets.py",
+]
+
+[hcloud_smoke]
+seconds = 35
+what = "mainbus hcloud-token-set, hcloud-smoke and hcloud-sweep on a stub Hetzner API and a stub ssh"
+paths = "scripts/hcloud-token.py ansible/roles/hcloud_smoke/ ansible/library/ ansible/playbooks/hcloud-smoke.yml bin/mainbus examples/.sops.yaml examples/environments/ Makefile tests/hcloud_stub/ scripts/tools-bin.sh cli/ tests/bin/under_test.py"
+run = [
+  "uv run python tests/hcloud_smoke/test_hcloud_smoke.py",
+]
+
+[hcloud_reserve]
+seconds = 60
+what = "mainbus reserve on the stub Hetzner API: create, a second run, drift in check mode, absent, foreign objects refused"
+paths = "ansible/roles/hcloud_reserve/ ansible/playbooks/05-reserve.yml ansible/filter_plugins/ examples/environments/hcloud-sample/ tests/hcloud_stub/"
+run = [
+  "uv run --extra hcloud ansible-playbook $TEST_INVENTORY tests/hcloud_reserve/stub_run.yml",
+]
+
+[hcloud_image]
+seconds = 45
+what = "mainbus node-image: its judgements, then on the stub Hetzner API and a stub ssh the refusals, the build in rescue, keep, wait and replace, and the rescue script run on a file"
+paths = "ansible/roles/hcloud_image/ ansible/playbooks/07-node-image.yml ansible/playbooks/05-reserve.yml ansible/roles/hcloud_reserve/ ansible/library/ ansible/filter_plugins/ releases/ examples/environments/hcloud-sample/ tests/hcloud_stub/"
+run = [
+  "uv run ansible-playbook $TEST_HCLOUD_INVENTORY tests/hcloud_image/judgements.yml",
+  "uv run --extra hcloud ansible-playbook $TEST_INVENTORY tests/hcloud_image/stub_run.yml",
+]
+
+[hcloud_nodes]
+seconds = 25
+what = "the nodes on the stub Hetzner API: the judgement, the first boot through rescue and the seed, a second run, absent, runs stopped and resumed"
+paths = "ansible/roles/hcloud_nodes/ ansible/roles/first_boot/ ansible/roles/hcloud_reserve/ ansible/playbooks/10-hcloud-nodes.yml ansible/playbooks/05-reserve.yml ansible/filter_plugins/ examples/environments/hcloud-sample/ releases/ tests/hcloud_stub/"
+run = [
+  "uv run ansible-playbook $TEST_HCLOUD_INVENTORY tests/hcloud_nodes/judgements.yml",
+  "uv run --extra hcloud ansible-playbook $TEST_HCLOUD_INVENTORY tests/hcloud_nodes/stub_run.yml",
+]
+
+[hcloud_teardown]
+seconds = 100
+what = "mainbus down and mainbus purge on Hetzner Cloud: what they select, and runs on the stub Hetzner API (no call without the typed code, a foreign server refused, down keeps the addresses, purge removes them unassigned first, and purge --logs-bucket deletes the logs bucket first, only once the servers are gone)"
+paths = "ansible/roles/hcloud_teardown/ ansible/roles/object_store/ ansible/roles/hcloud_reserve/ ansible/roles/env_teardown/tasks/secrets.yml ansible/playbooks/down.yml examples/environments/hcloud-sample/ tests/hcloud_stub/ tests/object_store/ scripts/tools-bin.sh"
+run = [
+  "uv run ansible-playbook $TEST_HCLOUD_INVENTORY tests/hcloud_teardown/judgements.yml",
+  "uv run --extra hcloud ansible-playbook $TEST_INVENTORY tests/hcloud_teardown/stub_run.yml",
+]
+
+[hcloud_up]
+seconds = 60
+what = "the first mainbus up of an hcloud environment on the stub Hetzner API, in the documented order (mainbus up's preflight, mainbus reserve, mainbus node-image, the nodes), each step again with no write, the preflight's hcloud refusals, mainbus reserve of an environment without a platform yet, and which playbooks up.yml runs per provider"
+paths = "ansible/playbooks/up.yml ansible/playbooks/00-hypervisor.yml ansible/playbooks/preflight.yml ansible/roles/preflight/ ansible/roles/hcloud_nodes/ ansible/roles/hcloud_image/ ansible/roles/hcloud_reserve/ ansible/filter_plugins/ examples/environments/hcloud-sample/ releases/ tests/hcloud_stub/ tests/hcloud_image/stub-ssh tests/hcloud_nodes/stub_ssh.py"
+run = [
+  "uv run --extra hcloud ansible-playbook $TEST_INVENTORY tests/hcloud_up/stub_run.yml",
+]
+
+[object_store]
+seconds = 150
+what = "the two buckets on a stub Hetzner Object Storage that checks the signatures: the preflight's refusals (a key or a bucket in the wrong project, no backup bucket, no Object Lock on pre and prod), mainbus up's logs bucket and default retention, s3-request.sh, the CronJob backup-object-lock's check.sh, and mainbus purge --logs-bucket (its judgements, logs_bucket.py counting, emptying, deleting and verifying the logs bucket and never touching the backup bucket, the role and the facts playbook with no secret in any file)"
+paths = "ansible/roles/object_store/ ansible/playbooks/16-object-store.yml ansible/playbooks/logs-bucket.yml platform/backup/object-lock/ examples/environments/hcloud-sample/ ansible/inventory/ scripts/tools-bin.sh tests/object_store/"
+run = [
+  "uv run python tests/object_store/test_object_store.py",
+]
+
+[hcloud_stub]
+seconds = 10
+what = "the stub Hetzner Cloud API against the pinned hetzner.hcloud collection (firewall, server, floating_ip, volume), its rules and its faults"
+paths = "requirements.yml pyproject.toml uv.lock ansible.cfg"
+run = [
+  "uv run --extra hcloud python tests/hcloud_stub/test_stub.py",
+]
+
+[aws_stub]
+seconds = 7
+what = "the tests' local AWS (moto behind a proxy that verifies every SigV4 signature with the fake keys, maps each key to its kind, logs every call, answers STS, DryRun, CloudTrail and Service Quotas, stubs EBS direct and IMDSv2) and ansible/library/mainbus_aws.py on it: SigV4 against AWS's test vectors and botocore, every protocol, retries, check mode, no key outside MAINBUS_AWS_<KIND>_*"
+paths = "ansible/library/ tests/aws_stub/ ansible/roles/aws_bootstrap/vars/policies.yml pyproject.toml uv.lock"
+run = [
+  "uv run --group aws-test python tests/aws_stub/test_stub.py",
+]
+
+[aws_env]
+seconds = 4
+what = "the aws section's judgement (regions and countries, AZ IDs, x86_64 and the Nitro in-transit families, the VPC and the VPN's floating address, operator sources, gp3 bounds, buckets, the 18-character name), group_vars on aws, and the aws sample"
+paths = "ansible/filter_plugins/ ansible/inventory/group_vars/all.yml examples/environments/aws-sample/"
+run = [
+  "uv run python tests/aws_env/test_aws_env.py",
+]
+
+[aws_bootstrap]
+seconds = 7
+what = "mainbus aws-bootstrap: the IAM stack's template written into a copy of the aws sample with no credential, cfn-lint clean offline, the least privilege of each kind and its denies (a) to (f), every destroying action granted on all resources inside deny (c) and snapshots inside deny (e), Elastic Load Balancing's service-linked role, a second run changes nothing, another provider, a bad and the placeholder account id refused"
+paths = "ansible/roles/aws_bootstrap/ ansible/playbooks/aws-bootstrap.yml ansible/filter_plugins/mainbus_aws.py examples/environments/aws-sample/ tests/aws_stub/policy.py tests/aws_bootstrap/"
+run = [
+  "uv run --group aws-test ansible-playbook $TEST_INVENTORY tests/aws_bootstrap/run.yml",
+]
+
+[aws_cli]
+seconds = 8
+what = "the CLI's AWS keys: the verb table of kinds, one decryption per run, the two MAINBUS_AWS_<KIND>_* variables, AWS_* of the shell never inherited, the refusals before the lock (mainbus deps' collections missing among them), aws-key-set and aws-operator-recipients with the pinned sops and throwaway age keys"
+paths = "cli/ bin/mainbus scripts/aws-key.py scripts/mainbus_locate.py tests/bin/under_test.py"
+run = [
+  "uv run python tests/aws_cli/test_aws_cli.py",
+]
+
+[aws_reserve]
+seconds = 35
+what = "mainbus reserve on aws against the local AWS: the stack's template (cfn-lint), create, a second run with no write, change sets refused on a replacement and the stack policy put back even when an allowed one fails, the nodes' own Elastic IPs on the API, the API's health check on the anonymous /readyz, drift's plan, absent, foreign or failed stacks refused, provider.yml from the Outputs"
+paths = "ansible/roles/aws_reserve/ ansible/roles/cluster_access/ ansible/inventory/group_vars/all.yml ansible/playbooks/05-aws-reserve.yml ansible/library/ ansible/filter_plugins/ examples/environments/aws-sample/ tests/aws_stub/ tests/aws_reserve/"
+run = [
+  "uv run --group aws-test python tests/aws_reserve/test_aws_reserve.py",
+]
+
+[aws_image]
+seconds = 12
+what = "mainbus node-image on aws: keep, wait, build and replace judgements, then the AMI written through EBS direct from a tiny raw.xz (sha256 before any upload, only non-zero blocks), a second run with no write, a wrong sha256 completing nothing"
+paths = "ansible/roles/aws_image/ ansible/roles/aws_reserve/ ansible/playbooks/07-aws-node-image.yml ansible/library/ ansible/filter_plugins/ examples/environments/aws-sample/ releases/ tests/aws_stub/ tests/aws_reserve/"
+run = [
+  "uv run --group aws-test python tests/aws_image/test_aws_image.py",
+]
+
+[aws_teardown]
+seconds = 28
+what = "mainbus down and mainbus purge on aws: nothing without the code, a foreign instance refused, a purge reserve would refuse stopped before any change, down terminates, deletes the seed snapshots and keeps the addresses, purge removes the stack, the AMIs and their snapshots and never a bucket, a second run reads only"
+paths = "ansible/roles/aws_teardown/ ansible/roles/aws_reserve/ ansible/roles/env_teardown/tasks/secrets.yml ansible/playbooks/aws-down.yml ansible/library/ ansible/filter_plugins/ examples/environments/aws-sample/ tests/aws_stub/ tests/aws_reserve/"
+run = [
+  "uv run --group aws-test python tests/aws_teardown/test_aws_teardown.py",
+]
+
+[aws_ops]
+seconds = 35
+what = "mainbus status, drift, failover and aws-smoke on aws: what each reads, drift's list and exit, the VPN address moved and verified, every key's identity and DryRun probes, the bucket probes unproven before the buckets exist, nothing created"
+paths = "ansible/roles/aws_ops/ ansible/roles/aws_reserve/ ansible/playbooks/aws-status.yml ansible/playbooks/aws-drift.yml ansible/playbooks/aws-failover.yml ansible/playbooks/aws-smoke.yml ansible/library/ ansible/filter_plugins/ examples/environments/aws-sample/ tests/aws_stub/ tests/aws_reserve/"
+run = [
+  "uv run --group aws-test python tests/aws_ops/test_aws_ops.py",
+]
+
+[aws_nodes]
+seconds = 118
+what = "the nodes on aws: the judgement, the preflight's aws group with reads and DryRun only, the first boot (seed, RunInstances with its ClientToken, format by volume id, seed removed), a second run, a stopped node converged, runs stopped and resumed, a spent seed never launched from again"
+paths = "ansible/roles/aws_nodes/ ansible/roles/first_boot/ ansible/roles/preflight/ ansible/playbooks/ ansible/library/ ansible/filter_plugins/ ansible/inventory/ examples/environments/aws-sample/ releases/ ansible.cfg tests/aws_stub/ tests/aws_nodes/"
+run = [
+  "uv run python tests/aws_nodes/test_judgements.py",
+  "uv run --group aws-test python tests/aws_nodes/test_aws_nodes.py",
+]
+
+[aws_buckets]
+seconds = 45
+what = "the two buckets on S3 against the local AWS: created with their kinds in aws.backup_region, Object Lock on pre and prod, the policies and documents, a second run reads only, the preflight's objectstore group with the typed keys' identities"
+paths = "ansible/roles/aws_buckets/ ansible/roles/preflight/ ansible/playbooks/16-aws-buckets.yml ansible/playbooks/preflight.yml ansible/library/ ansible/filter_plugins/ ansible/inventory/ examples/environments/aws-sample/ scripts/tools-bin.sh tests/aws_stub/ tests/aws_nodes/"
+run = [
+  "uv run --group aws-test python tests/aws_buckets/test_aws_buckets.py",
+]
+
+[aws_up]
+seconds = 88
+what = "the first mainbus up of an aws environment against the local AWS, in the documented order (aws-bootstrap, aws-smoke, reserve, vpn.endpoint, node-image, the preflight's aws and objectstore groups, the nodes, the buckets), each step again with no write, drift reporting none, status, failover, then down and purge leaving nothing tagged, every call allowed by its kind's policy, no key in any output, and which playbooks up.yml runs per provider"
+paths = "ansible/playbooks/up.yml ansible/playbooks/preflight.yml ansible/playbooks/aws-bootstrap.yml ansible/playbooks/05-aws-reserve.yml ansible/playbooks/07-aws-node-image.yml ansible/playbooks/10-aws-nodes.yml ansible/playbooks/16-aws-buckets.yml ansible/playbooks/aws-down.yml ansible/playbooks/aws-status.yml ansible/playbooks/aws-drift.yml ansible/playbooks/aws-failover.yml ansible/playbooks/aws-smoke.yml ansible/roles/preflight/ ansible/roles/aws_bootstrap/ ansible/roles/aws_reserve/ ansible/roles/aws_image/ ansible/roles/aws_nodes/ ansible/roles/aws_buckets/ ansible/roles/aws_teardown/ ansible/roles/aws_ops/ ansible/roles/first_boot/ ansible/library/ ansible/filter_plugins/ ansible/inventory/ examples/environments/aws-sample/ releases/ tests/aws_stub/ tests/aws_reserve/ tests/aws_nodes/ tests/aws_up/"
+run = [
+  "uv run --group aws-test python tests/aws_up/test_aws_up.py",
+]
+
+[check]
+seconds = 90
+what = "mainbus check: the three samples with --all, an environment repository outside this checkout (an aws environment among them), a duplicate domain in a second one (the cluster ranges may repeat), and its SOPS, ignore, stage and uniqueness judgements"
+paths = "scripts/mainbus_check.py bin/mainbus scripts/mainbus_locate.py ansible/filter_plugins/mainbus_env.py ansible/filter_plugins/mainbus_sizing.py scripts/flux_subst.py tests/render/ examples/ layouts/ platform/ ansible/ releases/"
+run = [
+  "uv run python tests/check/test_check.py",
+]
+
+[cli_test]
+seconds = 2
+what = "how mainbus test picks its suites (--suite, --jobs, list), release-tag's full run, and that the Makefile, a stub, runs nothing whatever its command line"
+paths = "cli/src/targets/ cli/src/commands.rs tests/suites.toml Makefile"
+run = [
+  "uv run python tests/cli_test/test_cli_test.py",
+]
+
+[bin]
+seconds = 30
+what = "bin/mainbus and the CLI's run frame it starts (arguments, host lock, Lease, a SIGKILLed run's lock), mainbus test-full, mainbus backup and mainbus restore (lock, stage prod, the typed name and code, the preview's choice handed on, a refusal's exit 2, the dry run, the real scripts finding their lock held), scripts/rerun-cronjobs.sh, mainbus credentials and mainbus smoke on both providers, and mainbus image-check's choice of release, all on stubs"
+paths = "bin/mainbus scripts/mainbus_locate.py scripts/mainbus-backup.py scripts/mainbus-restore.py scripts/backup-restore.py scripts/flux_subst.py scripts/test-full.sh scripts/smoke.sh ansible/roles/vpn_operator_peer/files/api.sh scripts/credentials.sh scripts/rerun-cronjobs.sh platform/ .github/workflows/ci.yml Makefile ansible/inventory/group_vars/all.yml ansible/roles/env_teardown/tasks/main.yml scripts/image-check.sh scripts/tools-bin.sh cli/ tests/bin/under_test.py"
+run = [
+  "uv run python tests/bin/test_mainbus.py",
+  "uv run python tests/bin/test_full_cycle.py",
+  "uv run python tests/bin/test_rerun_cronjobs.py",
+  "uv run python tests/bin/test_env_scripts.py",
+  "uv run python tests/bin/test_image_check.py",
+  "uv run python tests/bin/test_backup_verbs.py",
+]
+
+[customer_layer]
+seconds = 3
+what = "authentik's groups claim, Vaultwarden's email scope, the offline parts of mainbus test-customer-network, the customer repository's bootstrap on a fake Forgejo (c-example seeded on stage lab only, team-access.yaml backfilled where missing and never rewritten), the namespace directory with team-access.yaml built as Flux builds it"
+paths = "platform/authentik/blueprints/ platform/customer-namespaces/ platform/forgejo/customer-objects/ platform/forgejo/support/bootstrap.sh examples/environments/libvirt-sample/inventory/environment.yml tests/customer_layer/network_live.py scripts/smoke.sh"
+run = [
+  "uv run python tests/customer_layer/test_claims.py",
+  "uv run python tests/customer_layer/test_vaultwarden_email.py",
+  "uv run python tests/customer_layer/test_network_live.py",
+  "uv run python tests/customer_layer/test_bootstrap_stage.py",
+  "uv run python tests/customer_layer/test_team_access.py",
+]
+
+[public_ingress]
+seconds = 3
+what = "the offline parts of mainbus test-public-ingress: its refusals, the record it prints, its DNS client on a stub resolver, the route judgement, its HTTPS check on a stub server, the objects it applies, a run that stops before applying when the record is missing"
+paths = "tests/public_ingress/public_ingress_live.py tests/customer_layer/network_live.py scripts/mainbus_locate.py examples/environments/ platform/customer-namespaces/policy/ingress.yaml ansible/inventory/group_vars/all.yml"
+run = [
+  "uv run python tests/public_ingress/test_public_ingress.py",
+]
+
+[alerts]
+seconds = 9
+what = "the alert catalog, promtool rule tests, both alert receivers (webhook and Discord) as Flux builds them, Cloudflare's ranges check offline, authentik's invariant alert, every runbook URL at the anchor mdBook makes for the alert on the docs site's alerts page"
+paths = "platform/monitoring-alerts/ platform/monitoring-metrics/ scripts/cloudflare_ips.py tests/render/flux_build.py platform/authentik/blueprints/authentik-alerts.yaml platform/authentik/blueprints/claims.yaml releases/v0.2.0.yaml ansible/inventory/group_vars/hypervisor/generated_secrets.yml examples/environments/ examples/clusters/ layouts/base/ scripts/tools-bin.sh scripts/mainbus_docs.py"
+run = [
+  "uv run python tests/alerts/test_alerts.py",
+  "uv run python tests/alerts/test_cloudflare_ips.py",
+  "uv run python tests/alerts/test_authentik_events.py",
+]
+
+[collector]
+seconds = 13
+what = "credentials in logs: the collector's redaction rules (loki.process redact) run on the pinned Alloy against fake lines, every line kept and only the value replaced, the journal included, a refused expression, a mutation caught; the certificate expiry probes (RKE2's ports, every Ingress host by its TLS name) run on the pinned Alloy against TLS servers of the test"
+paths = "platform/monitoring-collector/ platform/monitoring-alerts/rules.yaml tests/collector/ releases/v0.2.0.yaml scripts/tools-bin.sh"
+run = [
+  "uv run python tests/collector/test_redaction.py",
+  "uv run python tests/collector/test_certificates.py",
+]
+
+[ca_key_readers]
+seconds = 1
+what = "who can read the CA's key: fixtures, then every RBAC object of platform/, and the live run reads the named environment's cluster"
+paths = "scripts/ca-key-readers.py scripts/mainbus_locate.py platform/"
+run = [
+  "uv run python tests/ca_key_readers/test_key_readers.py",
+]
+
+[licences]
+seconds = 1
+what = "the dependency licence check of mainbus lint on fixtures: SPDX expressions, cargo metadata, Python metadata and uv.lock"
+paths = "scripts/licence_check.py"
+run = [
+  "uv run python tests/licences/test_licence_check.py",
+]
+
+[workstation]
+seconds = 1
+what = "the libvirt network hook for every MainBus network, the bridges prepare-workstation.sh allows"
+paths = "scripts/libvirt-network-hook.sh scripts/prepare-workstation.sh examples/environments/"
+run = [
+  "uv run python tests/workstation/test_workstation.py",
+]
+
+[image_builder]
+seconds = 1
+what = "the pinned BuildKit builder, with a fake docker"
+paths = "scripts/image-builder.sh"
+run = [
+  "uv run python tests/image_builder/test_image_builder.py",
+]
+
+[authentik_support]
+seconds = 17
+what = "the tenant settings Job's script against a fake authentik"
+paths = "platform/authentik/support/"
+run = [
+  "uv run python tests/authentik_support/test_tenant_settings.py",
+]
+
+[backup]
+seconds = 90
+what = "the restore manifests of scripts/backup-restore.py, and mainbus backup and mainbus restore's scripts on a fake kubectl, gateway and Flux (each step's precondition, the order of changes, which Cluster a rerun deletes or keeps, the Longhorn listing's completeness, the preview's choice, reruns, timeouts, dry run, the lock)"
+paths = "scripts/backup-restore.py scripts/flux_subst.py platform/db/ scripts/mainbus-backup.py scripts/mainbus-restore.py"
+run = [
+  "uv run python tests/backup/test_restore.py",
+  "uv run python tests/backup/test_backup_verb.py",
+  "uv run python tests/backup/test_restore_verb.py",
+]
+
+[sizing]
+seconds = 2
+what = "sizing per environment (ADR-0044) offline: Flux's substitution (scripts/flux_subst.py), the registry of sizing variables, the sizing section's judgement and ConfigMap keys, and every CPU limit patch applied with the pinned kubectl as Flux applies it, down the nested Kustomizations, on the fixture code tree tests/sizing/fixture"
+paths = "ansible/filter_plugins/mainbus_sizing.py scripts/flux_subst.py tests/render/flux_build.py"
+run = [
+  "uv run python tests/sizing/test_sizing.py",
+]
+
+[customer_sizing]
+seconds = 1
+what = "the starting node size from a customer interview: the smallest type, unknown apps, a big monolith pod, N-1, the requests, the sign-in rush, the headroom, the defaults and the template, ranges, invalid input, the command line and the interview"
+paths = "scripts/customer-sizing.py examples/sizing-interview.yaml platform/longhorn/helmrelease.yaml"
+run = [
+  "uv run python tests/customer_sizing/test_customer_sizing.py",
+]
+
+[release_drill]
+seconds = 22
+what = "the release drills' judgements, the PITR drill and the health check on stubs"
+paths = "ansible/roles/release_drill/ ansible/playbooks/drill.yml cli/src/run/verbs.rs ansible/roles/env_power/ ansible/roles/node_maintenance/vars/ scripts/backup-restore.py scripts/flux_subst.py platform/db/cluster.yaml"
+run = [
+  "TZ=Pacific/Kiritimati uv run ansible-playbook $TEST_INVENTORY tests/release_drill/judgements.yml",
+  "uv run ansible-playbook $TEST_INVENTORY tests/release_drill/pitr_run.yml",
+  "uv run ansible-playbook $TEST_INVENTORY tests/release_drill/health_run.yml",
+]
+
+[node_base]
+seconds = 15
+what = "no self-update, the reboot and disk judgements; on hcloud the disks by label, the private interface, keepalived and the token's order, and the VPN address reconcile on the stub Hetzner API; on aws the disks by label, keepalived on the instance's interface, the floating private address, and the reconcile with the instance profile's key on the local AWS"
+paths = "ansible/roles/node_base/ ansible/roles/node_reboot/ ansible/roles/preflight/defaults/ ansible/roles/preflight/vars/ ansible/inventory/group_vars/ examples/environments/hcloud-sample/ tests/hcloud_stub/ examples/environments/aws-sample/ ansible/roles/node_base/files/mainbus-vpn-address-aws.sh tests/aws_stub/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/node_base/judgements.yml",
+  "uv run ansible-playbook $TEST_HCLOUD_INVENTORY tests/node_base/hcloud.yml",
+  "uv run python tests/node_base/test_vpn_address.py",
+  "uv run ansible-playbook $TEST_AWS_INVENTORY tests/node_base/aws.yml",
+  "uv run --group aws-test python tests/node_base/test_vpn_address_aws.py",
+]
+
+[rke2_server]
+seconds = 4
+what = "the first-server guard: when a first server without etcd is refused, on the libvirt and the hcloud sample (the private addresses); the kubelet section against a node's size and the pods against its new Allocatable"
+paths = "ansible/roles/rke2_server/ ansible/playbooks/rebuild.yml ansible/filter_plugins/mainbus_kubelet.py examples/environments/ ansible/inventory/group_vars/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/rke2_server/judgements.yml",
+  "uv run ansible-playbook $TEST_HCLOUD_INVENTORY tests/rke2_server/judgements.yml",
+]
+
+[env_teardown]
+seconds = 3
+what = "what mainbus down and mainbus purge select, and that they check the pool and the network first"
+paths = "ansible/roles/env_teardown/ ansible/inventory/group_vars/all.yml"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/env_teardown/judgements.yml",
+]
+
+[backup_store_vm]
+seconds = 3
+what = "the second-store guard of the backup store VM, by its installation"
+paths = "ansible/roles/backup_store_vm/ ansible/inventory/group_vars/all.yml"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/backup_store_vm/judgements.yml",
+]
+
+[libvirt_pool]
+seconds = 2
+what = "a pool is the environment's by its directory"
+paths = "ansible/roles/libvirt_pool/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/libvirt_pool/judgements.yml",
+]
+
+[libvirt_vm]
+seconds = 2
+what = "an existing node domain is started only with this environment's metadata"
+paths = "ansible/roles/libvirt_vm/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/libvirt_vm/judgements.yml",
+]
+
+[base_image]
+seconds = 3
+what = "the base volume decisions, volume-sha256.sh"
+paths = "ansible/roles/base_image/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/base_image/judgements.yml",
+]
+
+[flux_access]
+seconds = 1
+what = "the ref judgement of each Git source Flux reads: branches, tags and the peeled commit of an annotated tag, and what each reports"
+paths = "ansible/roles/flux_access/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/flux_access/judgements.yml",
+]
+
+[stage]
+seconds = 3
+what = "the stage Flux gets, the environment judgements (the sizing section's too, ADR-0044), which code each stage runs and what a second Git source adds, the provider switch (the libvirt, the hcloud and the aws sample), and that the hcloud sample's mainbus reserve builds what the provider layer expects (aws's: the suite aws_reserve)"
+paths = "ansible/inventory/group_vars/ ansible/filter_plugins/ ansible/roles/rke2_server/templates/kube-vip.yaml.j2 ansible/roles/flux/templates/flux-instance.yaml.j2 scripts/flux_subst.py tests/sizing/fixture/ examples/environments/*/inventory/ examples/clusters/ ansible/roles/hcloud_reserve/ ansible/roles/cluster_access/vars/ platform/traefik/hcloud/ ansible/roles/node_firewall/defaults/ ansible/roles/vpn_operator_peer/defaults/ ansible/roles/aws_reserve/ platform/traefik/aws/ platform/wg-portal/aws/ layouts/aws/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/stage/judgements.yml",
+  "uv run ansible-playbook $TEST_HCLOUD_INVENTORY tests/stage/hcloud_sample.yml",
+]
+
+[hypervisor_check]
+seconds = 2
+what = "the hypervisor check without virsh"
+paths = "ansible/roles/hypervisor_check/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/hypervisor_check/judgements.yml",
+]
+
+[env_power]
+seconds = 10
+what = "mainbus stop and mainbus start: judgements, hibernate, the volume users, the power off wait, wake and the Flux variables start adds on stub kubectl and virsh, the backup store start boots first and stop shuts down last"
+paths = "ansible/roles/env_power/ ansible/roles/node_maintenance/vars/ ansible/roles/env_teardown/ ansible/roles/flux/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/env_power/judgements.yml",
+  "uv run ansible-playbook $TEST_INVENTORY tests/env_power/hibernate_run.yml",
+  "uv run ansible-playbook $TEST_INVENTORY tests/env_power/stop_run.yml",
+  "uv run ansible-playbook $TEST_INVENTORY tests/env_power/wake_run.yml",
+  "uv run ansible-playbook $TEST_INVENTORY tests/env_power/flux_missing_run.yml",
+]
+
+[libvirt_network]
+seconds = 20
+what = "the lab network's define, keep and replace on a stub virsh, its ownership metadata and the refusal of another environment's"
+paths = "ansible/roles/libvirt_network/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/libvirt_network/stub_run.yml",
+]
+
+[vpn_operator_peer]
+seconds = 10
+what = "the operator's WireGuard peer on a stub wg-portal"
+paths = "ansible/roles/vpn_operator_peer/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/vpn_operator_peer/stub_run.yml",
+]
+
+[mainbus_image]
+seconds = 24
+what = "the image push to Forgejo on a stub registry, Flux's mainbus_image"
+paths = "ansible/roles/mainbus_image/ ansible/roles/flux/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/mainbus_image/stub_run.yml",
+]
+
+[flux]
+seconds = 5
+what = "the VM component turned off on a running installation (the flux role's vms-off.yml) on a stub kubectl: nothing where it never ran, stops while Flux still applies it (also before the ConfigMap) or while VMs, VM snapshots, DataVolumes or the like exist, the KubeVirt and CDI resources before the rest, stuck or refusing operators and leftover webhooks named"
+paths = "ansible/roles/flux/ layouts/components/vms/ platform/vms/instance/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/flux/vms_off_run.yml",
+]
+
+[cluster_access]
+seconds = 17
+what = "the API server's authentication configuration on stubs"
+paths = "ansible/roles/cluster_access/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/cluster_access/stub_run.yml",
+]
+
+[node_firewall]
+seconds = 29
+what = "the guarded nftables apply and rollback on stubs"
+paths = "ansible/roles/node_firewall/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/node_firewall/stub_run.yml",
+]
+
+[rust]
+seconds = 1
+what = "cargo test of rust/ (built already; a first build takes minutes) and of the CLI, with its drift test: every command the docs show exists, the Makefile is a stub"
+paths = "rust/ cli/ Makefile bin/mainbus README.md CONTRIBUTING.md examples/README.md layouts/README.md tests/README.md platform/"
+run = [
+  "\"$MAINBUS\" rust-test",
+]
+
+[docs_pages]
+seconds = 30
+what = "the documentation site's pages against this checkout, with MAINBUS_DOCS_DIR naming a checkout of the documentation repository (skipped without it): its own checks with CODE_DIR, every docs URL the code prints, the alerts, hostnames, kubelogin, the examples and the restore procedure, and the CLI's drift test over its pages"
+paths = "tests/docs_pages/ cli/tests/drift.rs cli/src/commands.rs scripts/mainbus_docs.py platform/ ansible/ rust/ scripts/ releases/ tests/customer_layer/policy_live.py"
+run = [
+  "bash tests/docs_pages/run.sh \"$MAINBUS_ROOT\"",
+]
+
+[node_rebuild]
+seconds = 120
+what = "mainbus rebuild: judgements, the run on stub kubectl and virsh, and on Hetzner Cloud in place on the stub API"
+paths = "ansible/roles/node_rebuild/ ansible/roles/node_evacuate/ ansible/roles/hcloud_nodes/ ansible/playbooks/rebuild.yml ansible/playbooks/preflight.yml ansible/roles/preflight/ ansible/filter_plugins/mainbus_hcloud_nodes.py ansible/filter_plugins/mainbus_say.py scripts/mainbus_docs.py examples/environments/hcloud-sample/ tests/hcloud_stub/ tests/hcloud_nodes/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/node_rebuild/judgements.yml",
+  "uv run ansible-playbook $TEST_INVENTORY tests/node_rebuild/stub_run.yml",
+  "uv run --extra hcloud ansible-playbook $TEST_HCLOUD_INVENTORY tests/node_rebuild/hcloud_run.yml",
+]
+
+[node_evacuate]
+seconds = 12
+what = "the move of single replicas before a drain, on a stub kubectl"
+paths = "ansible/roles/node_evacuate/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/node_evacuate/judgements.yml",
+  "uv run ansible-playbook $TEST_INVENTORY tests/node_evacuate/stub_run.yml",
+]
+
+[env_secrets]
+seconds = 30
+what = "the check of the irreplaceable files"
+paths = "ansible/roles/env_secrets/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/env_secrets/stub_run.yml",
+]
+
+[preflight]
+seconds = 138
+what = "the preflight against a throwaway repository"
+paths = "ansible/roles/preflight/ ansible/roles/generated_secrets/ ansible/roles/hypervisor_check/ ansible/roles/env_secrets/ ansible/roles/flux_access/ ansible/roles/mainbus_ca/ releases/"
+run = [
+  "uv run ansible-playbook $TEST_INVENTORY tests/preflight/stub_run.yml",
+]
+
+[mainbus_ca]
+seconds = 18
+what = "the root CA kept outside the cluster and its name constraints, the intermediate on a stub kubectl, mainbus trust-ca, trust-ca-remove and trust-ca-list on stub certutil, sudo and trust"
+paths = "scripts/mainbus-ca.sh scripts/trust-ca.sh scripts/mainbus_locate.py bin/mainbus ansible/roles/mainbus_ca/ platform/mainbus-ca/ scripts/tools-bin.sh"
+run = [
+  "uv run python tests/mainbus_ca/test_mainbus_ca.py",
+  "uv run python tests/mainbus_ca/test_trust_ca.py",
+  "uv run ansible-playbook $TEST_INVENTORY tests/mainbus_ca/stub_run.yml",
+]
+
+[fresh_clone]
+seconds = 235
+what = "a new workstation: fresh clones of the code (never an untracked file) and an environment repository, a clean HOME and environment, offline; mainbus deps, tools, repo add, check, secrets-init, tier 1 restored, the token ceremony, reserve, node-image and mainbus up on the stubs to the first SSH to a node, ssh -G against a hostile ssh_config, and on libvirt preflight.yml run directly (not bin/mainbus), each missing manual input refused with its fix"
+paths = "bin/mainbus cli/ Makefile .python-version pyproject.toml uv.lock requirements.yml scripts/ ansible/ examples/ releases/ layouts/ platform/ tests/hcloud_stub/ tests/hcloud_image/stub-ssh tests/hcloud_nodes/stub_ssh.py tests/render/"
+run = [
+  "uv run python tests/fresh_clone/test_fresh_clone.py",
+]
+
+[customer_data]
+seconds = 5
+what = "customer data backups (ADR-0045): the customer backup gateway, its Flux Kustomization, generated Secret and the plugin's db-backup permission; the VolumeSnapshotClass longhorn-offsite, Longhorn's snapshot cleanup and the CDI clone strategy; the customer database and snapshot policies, roles, quota mutation and boundary exception, and the manual's examples E1 to E7 equal to those mainbus test-customer-policy applies on kind and to the MainBus UI's copies; the customer gateway's no_check_bucket on AWS's S3; the customer backups' metrics, alerts and dashboard"
+paths = "platform/ layouts/ releases/ ansible/filter_plugins/mainbus_sizing.py ansible/inventory/group_vars/hypervisor/generated_secrets.yml examples/environments/libvirt-sample/inventory/environment.yml platform/monitoring-coverage.yaml scripts/dashboard-customer-backups.py tests/customer_layer/policy_live.py tests/customer_layer/network_live.py tests/customer_layer/test_network_live.py tests/customer_layer/fixtures/volumesnapshot-crds.yaml tests/alerts/rules_test.yaml rust/src/backups/objects.rs scripts/mainbus_docs.py"
+run = [
+  "uv run python tests/customer_data/test_gateway.py",
+  "uv run python tests/customer_data/test_snapshots.py",
+  "uv run python tests/customer_data/test_policies.py",
+  "uv run python tests/customer_data/test_visibility.py",
+]

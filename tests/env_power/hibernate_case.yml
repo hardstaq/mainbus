@@ -1,0 +1,35 @@
+---
+# One case of hibernate_run.yml: run the role's hibernate.yml with the stub
+# in MODE {{ mode }}, then check which kubectl calls it made.
+- name: Forget earlier calls ({{ mode }})
+  ansible.builtin.file:
+    path: "{{ calls }}"
+    state: absent
+
+- name: Set the stub's mode ({{ mode }})
+  ansible.builtin.copy:
+    dest: "{{ stub_dir }}/mode"
+    content: "{{ mode }}"
+    mode: "0600"
+
+- name: Hibernate ({{ mode }})
+  ansible.builtin.include_role:
+    name: env_power
+    tasks_from: hibernate
+  vars:
+    env_power_kubectl: "{{ stub }}"
+
+- name: Read the calls ({{ mode }})
+  ansible.builtin.slurp:
+    src: "{{ calls }}"
+  register: calls_file
+
+- name: Annotate only when the Cluster exists and the API answers ({{ mode }})
+  ansible.builtin.assert:
+    that:
+      - >-
+        (calls_file.content | b64decode
+         is search('annotate clusters.postgresql.cnpg.io platform cnpg.io/hibernation=on'))
+        == (mode == 'up')
+    fail_msg: "{{ mode }}: {{ calls_file.content | b64decode }}"
+    quiet: true

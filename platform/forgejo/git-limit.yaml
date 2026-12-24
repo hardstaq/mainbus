@@ -1,0 +1,106 @@
+---
+# A bound on Git over HTTPS in flight (README.md, "Git in flight"), so an
+# overload becomes HTTP 429 from Traefik instead of hundreds of git child
+# processes and an OOM kill. Without it Forgejo was OOMKilled at 3.5
+# times a 300-person load (measured on the local lab): 605 git processes, a working set of 1242 of 1248 MiB,
+# 4.27 cores on a 190m request.
+#
+# A second Ingress for the same host, for the Git smart HTTP requests
+# only: the ref advertisement (info/refs), clone and fetch
+# (git-upload-pack) and push (git-receive-pack), the requests that start
+# git processes. Everything else (pages, the API, LFS, the registry, the
+# long-lived /user/events stream every open browser holds) stays on the
+# chart's Ingress, without a limit. Traefik orders routers by rule length,
+# so this one wins for these paths over the chart's PathPrefix("/").
+#
+# The middlewares, in this order:
+# 1. forgejo-git-bucket sets one header to one value on every request,
+#    overwriting whatever a client sent;
+# 2. forgejo-git-limit counts requests in flight by that header, so every
+#    Git request counts in one bucket whatever its source address or
+#    Host spelling.
+#
+# If a middleware is missing or wrong, Traefik drops this router and the
+# requests fall through to the chart's Ingress: Git keeps working, without
+# the limit.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: forgejo-git-bucket
+  namespace: mainbus-forgejo
+  labels:
+    app.kubernetes.io/name: forgejo
+    app.kubernetes.io/part-of: forgejo
+spec:
+  headers:
+    customRequestHeaders:
+      X-Mainbus-Git-Bucket: forgejo
+---
+# One bucket for all of Forgejo's Git, not one per client address: over
+# the VPN every client arrives as wg-portal's pod address (it masquerades),
+# so a per-address limit would be the whole company's by accident; on a
+# public entrypoint with real addresses it would let every address have
+# its own share, and the total, what runs out of memory, would have no
+# bound at all. Not requestHost either: Traefik counts the Host header as
+# sent (oxy's request.host, case and port included), so spelling the host
+# differently would open more buckets.
+#
+# 16 per Traefik pod (README.md, "Git in flight", has the arithmetic):
+# about 4 Git operations were in flight at the 300-person Monday storm
+# and about 17 at twice the 300-person load, which Forgejo survived; about
+# 40 at the knee where it was OOMKilled (rates and latencies measured in
+# load tests, measured on the local lab). Over the
+# VPN the bound is the whole installation's: traefik-vpn sends to the
+# Traefik pod on wg-portal's node (internalTrafficPolicy Local).
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: forgejo-git-limit
+  namespace: mainbus-forgejo
+  labels:
+    app.kubernetes.io/name: forgejo
+    app.kubernetes.io/part-of: forgejo
+spec:
+  inFlightReq:
+    amount: 16
+    sourceCriterion:
+      requestHeaderName: X-Mainbus-Git-Bucket
+---
+# The Git requests of https://git.<domain>, on the same entrypoints and
+# certificate as the chart's Ingress (helmrelease.yaml, values.ingress).
+# PathRegexp (Traefik v3.7, router.pathmatcher, for ImplementationSpecific
+# paths): unanchored, so it matches /<owner>/<repo>.git/info/refs and the
+# same without .git; a repository file whose path ends the same way is
+# counted too, which costs nothing.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: forgejo-git
+  namespace: mainbus-forgejo
+  labels:
+    app.kubernetes.io/name: forgejo
+    app.kubernetes.io/part-of: forgejo
+  annotations:
+    # exposure.forgejo in environment.yml (ADR-0026): vpn, or websecure,vpn.
+    traefik.ingress.kubernetes.io/router.entrypoints: ${forgejo_entrypoints}
+    traefik.ingress.kubernetes.io/router.pathmatcher: PathRegexp
+    # <namespace>-<name>@kubernetescrd, applied in this order.
+    # yamllint disable-line rule:line-length
+    traefik.ingress.kubernetes.io/router.middlewares: mainbus-forgejo-forgejo-git-bucket@kubernetescrd,mainbus-forgejo-forgejo-git-limit@kubernetescrd
+spec:
+  ingressClassName: traefik
+  tls:
+    - secretName: forgejo-tls
+      hosts:
+        - ${forgejo_host}
+  rules:
+    - host: ${forgejo_host}
+      http:
+        paths:
+          - path: /(info/refs|git-upload-pack|git-receive-pack)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: forgejo-http
+                port:
+                  name: http

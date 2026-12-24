@@ -1,0 +1,45 @@
+---
+# The VPN resolver's pods (README.md). In: DNS only from wg-portal's pod,
+# which every VPN client's query comes from (masqueraded to the pod's
+# address, platform/wg-portal/deployment.yaml); the policy sees the pods'
+# port 1053 after kube-proxy, not the Service's 53. The metrics port from
+# any source, because Alloy scrapes from the nodes' host network, whose
+# addresses are per environment; it serves only counters. A node's own
+# traffic to its pods (the kubelet's probes) is always admitted. Out: DNS
+# to the node's upstream resolvers, whatever their address (dnsPolicy
+# Default); nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-vpn-dns-isolation
+  namespace: mainbus-vpn-dns
+  labels:
+    app.kubernetes.io/name: vpn-dns
+    app.kubernetes.io/part-of: vpn
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vpn-dns
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-vpn
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: wg-portal
+      ports:
+        - protocol: UDP
+          port: 1053
+        - protocol: TCP
+          port: 1053
+    - ports:
+        - protocol: TCP
+          port: 9153
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

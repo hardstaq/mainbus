@@ -1,0 +1,394 @@
+---
+# The cases of stub_run.yml, in order, on one stub.
+
+# mainbus reserve first, as on a real project: provider.yml with the stub's
+# addresses and the environment's SSH key, in the test environment.
+- name: Make reserve's run
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: mainbus reserve
+    run_playbook: 05-reserve.yml
+
+- name: Make reserve wrote provider.yml
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - (env_dir ~ '/inventory/provider.yml') is file
+      - (env_dir ~ '/.secrets/id_ed25519.pub') is file
+    fail_msg: "{{ run.failed }}"
+    quiet: true
+
+- name: The addresses mainbus reserve gave the nodes
+  ansible.builtin.set_fact:
+    public_ips: >-
+      {{ nodes | map('extract', (lookup('ansible.builtin.file', env_dir ~ '/inventory/provider.yml')
+                                 | from_yaml).all.children.mainbus_nodes.hosts)
+         | map(attribute='ansible_host') | list }}
+    public_key: "{{ lookup('ansible.builtin.file', env_dir ~ '/.secrets/id_ed25519.pub') }}"
+
+# Before mainbus node-image: no snapshot, so no create, and no write at all.
+- name: A run before mainbus node-image
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run without the snapshot
+
+- name: The run without the snapshot is refused before any write
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - >-
+        run.failed | select('search', 'No snapshot labelled mainbus/os=.*mainbus node-image -e hcloud-sample')
+        | list | length == 1
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# What mainbus node-image leaves: a snapshot labelled with the
+# release's OS, its architecture and its disk size.
+- name: The snapshot of mainbus node-image
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/seed"
+    method: POST
+    body_format: json
+    body:
+      kind: images
+      name: null
+      labels: {mainbus/env: "{{ env }}", mainbus/os: "{{ os_id }}", mainbus/arch: x86, mainbus/disk-size: "20"}
+      fields: {architecture: x86, disk_size: 20, description: "{{ os_id }}"}
+  register: snapshot
+
+# A stale entry for the first node's address, as a node made before would
+# leave: the first run replaces it.
+- name: A stale known_hosts entry for the first node's address
+  vars:
+    # GitHub's published host key, a public key of the right shape.
+    stale_key: AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl  # gitleaks:allow
+  ansible.builtin.copy:
+    content: >
+      {{ public_ips[0] }} ssh-ed25519 {{ stale_key }}
+    dest: "{{ known_hosts }}"
+    mode: "0600"
+
+# The first run.
+- name: The first run
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the first run
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The first run creates, boots and checks one node after another, in this order
+  vars:
+    one_node:
+      - POST /volumes
+      - POST /volumes
+      - POST /volumes
+      - POST /servers
+      - POST /servers/N/actions/enable_rescue
+      - POST /servers/N/actions/attach_to_network
+      - POST /servers/N/actions/poweron
+      - POST /servers/N/actions/poweroff
+      - POST /servers/N/actions/poweron
+      - POST /volumes/N/actions/detach
+      - DELETE /volumes/N
+      - PUT /servers/N
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes | map('regex_replace', '[0-9]+', 'N') | list == one_node * 3
+      - run.log | selectattr('status', 'ge', 400) | list == []
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: Each server is created off, rescue on, from the snapshot, at its Primary IP, without networks
+  vars:
+    creates: "{{ run.log | selectattr('method', 'eq', 'POST') | selectattr('path', 'eq', '/v1/servers') | list }}"
+    pips: "{{ objects.primary_ips | items2dict(key_name='name', value_name='id') }}"
+  ansible.builtin.assert:
+    that:
+      - creates | map(attribute='body.name') | list == nodes
+      - creates | map(attribute='body.start_after_create') | unique == [false]
+      - creates | selectattr('body.networks', 'defined') | rejectattr('body.networks', 'eq', []) | list == []
+      - creates | map(attribute='body.image') | map('string') | unique == [snapshot.json.id | string]
+      # By id, as hcloud-python sends them: cpx42 is 6 and nbg1 2 in the stub.
+      - creates | map(attribute='body.server_type') | unique == [6]
+      - creates | map(attribute='body.location') | unique == [2]
+      - creates | map(attribute='body.public_net.ipv4') | list == nodes | map('extract', pips) | list
+      - creates | map(attribute='body.public_net.enable_ipv6') | unique == [false]
+      - creates | map(attribute='body.volumes') | map('length') | unique == [3]
+      - creates | map(attribute='body.labels') | map(attribute='mainbus/first-boot') | unique == ['pending']
+      - creates | map(attribute='body.firewalls') | map('length') | unique == [1]
+      - creates | map(attribute='body.placement_group') | select | list | length == 3
+    fail_msg: "{{ creates | map(attribute='body') | list | to_json }}"
+    quiet: true
+
+- name: Rescue with the environment's key, each node attached at its fixed address
+  vars:
+    rescues: "{{ run.log | selectattr('path', 'search', '/actions/enable_rescue$') | list }}"
+    attaches: "{{ run.log | selectattr('path', 'search', 'servers/[0-9]+/actions/attach_to_network$') | list }}"
+  ansible.builtin.assert:
+    that:
+      - rescues | map(attribute='body.type') | unique == ['linux64']
+      - rescues | map(attribute='body.ssh_keys') | unique == [[objects.ssh_keys[0].id]]
+      - attaches | map(attribute='body.ip') | list == ['10.0.1.11', '10.0.1.12', '10.0.1.13']
+      - attaches | map(attribute='body.network') | unique == [objects.networks[0].id]
+    fail_msg: "{{ rescues | to_json }} {{ attaches | to_json }}"
+    quiet: true
+
+- name: Each server booted the rescue system first, then its own system once
+  vars:
+    once: [rescue, disk]
+  ansible.builtin.assert:
+    that:
+      - boots | selectattr('server', 'eq', servers['mainbus-node-1']) | map(attribute='into') | list == once
+      - boots | selectattr('server', 'eq', servers['mainbus-node-2']) | map(attribute='into') | list == once
+      - boots | selectattr('server', 'eq', servers['mainbus-node-3']) | map(attribute='into') | list == once
+    fail_msg: "{{ boots }} {{ servers }}"
+    quiet: true
+
+- name: The servers and Volumes the first run leaves
+  ansible.builtin.assert:
+    that:
+      - objects.servers | map(attribute='name') | sort == nodes
+      - objects.servers | map(attribute='status') | unique == ['running']
+      - objects.servers | map(attribute='rescue_enabled') | unique == [false]
+      - objects.servers | map(attribute='labels.mainbus/node') | list == nodes
+      - objects.servers | map(attribute='labels.mainbus/env') | unique == [env]
+      - objects.servers | map(attribute='labels.mainbus/role') | unique == ['server']
+      - objects.servers | map(attribute='labels') | map('length') | unique == [3]
+      - >-
+        objects.servers | map(attribute='private_net') | map('map', attribute='ip') | map('list') | list
+        == [['10.0.1.11'], ['10.0.1.12'], ['10.0.1.13']]
+      - objects.servers | map(attribute='public_net.ipv4.ip') | list == public_ips
+      - objects.servers | map(attribute='public_net.ipv6') | unique == [none]
+      - objects.servers | map(attribute='placement_group.name') | unique == ['mainbus-' ~ env]
+      - >-
+        objects.firewalls[0].applied_to | map(attribute='server.id') | sort
+        == objects.servers | map(attribute='id') | sort
+      - objects.volumes | map(attribute='name') | sort == nodes | product(['data', 'images']) | map('join', '-') | sort
+      - objects.volumes | selectattr('name', 'search', '-data$') | map(attribute='size') | unique == [100]
+      - objects.volumes | selectattr('name', 'search', '-images$') | map(attribute='size') | unique == [40]
+      - >-
+        objects.volumes | map(attribute='server')
+        | map('extract', objects.servers | items2dict(key_name='id', value_name='name'))
+        | list == objects.volumes | map(attribute='labels.mainbus/node') | list
+      - objects.volumes | map(attribute='labels.mainbus/env') | unique == [env]
+    fail_msg: "{{ objects.servers | to_json }} {{ objects.volumes | to_json }}"
+    quiet: true
+
+- name: Rescue connections used a known_hosts file of their own, the node's the environment's, fresh
+  vars:
+    # GitHub's published host key, a public key of the right shape.
+    stale_key: AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl  # gitleaks:allow
+    seeds: "{{ ssh | selectattr('command', 'eq', 'bash -s') | list }}"
+    marks: "{{ ssh | selectattr('command', 'eq', 'cat /etc/mainbus-firstboot') | list }}"
+  ansible.builtin.assert:
+    that:
+      - seeds | map(attribute='host') | list == public_ips
+      - seeds | map(attribute='known_hosts') | select('eq', known_hosts) | list == []
+      - seeds | map(attribute='known_hosts') | select('file') | list == []
+      - marks | map(attribute='known_hosts') | unique == [known_hosts]
+      - known_lines | map('split') | map('first') | list == public_ips
+      - known_lines | select('search', stale_key) | list == []
+    fail_msg: "{{ ssh | to_json }} {{ known_lines }}"
+    quiet: true
+
+- name: The seed scripts the rescue systems got
+  ansible.builtin.slurp:
+    src: "{{ nodes_dir }}/ssh/seed-{{ servers[item] }}.sh"
+  loop: "{{ nodes }}"
+  register: seed_scripts
+
+- name: Each seed script is valid bash
+  ansible.builtin.command:
+    argv: [bash, -n, "{{ nodes_dir }}/ssh/seed-{{ servers[item] }}.sh"]
+  loop: "{{ nodes }}"
+  changed_when: false
+
+- name: Each seed writes its node's first boot and formats its Volumes by label, and holds no secret
+  vars:
+    script: "{{ item.content | b64decode }}"
+    node: "{{ item.item }}"
+    first_boot: "{{ script | regex_search('echo ([A-Za-z0-9+/=]+) \\| base64 -d', '\\1') | first | b64decode }}"
+    devices: >-
+      {{ objects.volumes | selectattr('labels.mainbus/node', 'eq', node) | map(attribute='linux_device') | list }}
+  ansible.builtin.assert:
+    that:
+      - "'mkfs.ext4 -q -F -L combustion \"$seed\"' in script"
+      - "'$mnt/combustion/script' in script"
+      - "'mkfs.ext4 -q -F -L longhorn \"$data\"' in script"
+      - "'mkfs.xfs -q -f -n ftype=1 -L rke2-images \"$images\"' in script"
+      - devices | length == 2 and devices | reject('in', script) | list == []
+      - "('seed=/dev/disk/by-id/scsi-0HC_Volume_') in script"
+      - "first_boot is search(\"^echo '\" ~ node ~ \"' > /etc/hostname$\", multiline=True)"
+      - public_key in first_boot
+      - "first_boot.splitlines()[1] == '# combustion: network'"
+      - write_token not in script and read_token not in script
+      - "'PRIVATE KEY' not in script"
+      - lookup('ansible.builtin.file', env_dir ~ '/.secrets/id_ed25519') not in script
+    fail_msg: "{{ node }}: {{ script }}"
+    quiet: true
+  loop: "{{ seed_scripts.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# A second run on running servers changes nothing: no enable_rescue, no boot.
+- name: The second run
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the second run
+
+- name: The second run writes nothing and boots nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes == []
+      - run.changed | int == 0
+      - boots | length == 6
+    fail_msg: "rc {{ run.rc }}, changed {{ run.changed }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# A node whose first boot is done and that is off (powered off by hand, or
+# by a stop): the next run powers it on into its own system, and never
+# enables rescue, so it is not booted into the rescue system or seeded.
+- name: Node 3 powered off
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/servers/{{ servers['mainbus-node-3'] }}/actions/poweroff"
+    method: POST
+    headers:
+      Authorization: Bearer {{ write_token }}
+    status_code: 201
+  no_log: true
+
+- name: A run with node 3 off
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run with node 3 off
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The run powers node 3 on into its own system, with no rescue and no seed
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes == ['POST /servers/' ~ servers['mainbus-node-3'] ~ '/actions/poweron']
+      - boots | length == 7
+      - boots[-1].server == servers['mainbus-node-3'] and boots[-1].into == 'disk'
+      - server_objects['mainbus-node-3'].status == 'running'
+      - not server_objects['mainbus-node-3'].rescue_enabled
+      - ssh | selectattr('command', 'eq', 'bash -s') | list | length == 3
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}, boots {{ boots }}: {{ run.failed }}"
+    quiet: true
+
+# state absent: the servers and Volumes, never the Primary IPs.
+- name: A run with state absent
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: state absent
+    run_state: absent
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: Absent deletes the servers and their Volumes and keeps the Primary IPs
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - >-
+        run.writes | map('regex_replace', '[0-9]+', 'N') | list
+        == ['DELETE /servers/N', 'DELETE /volumes/N', 'DELETE /volumes/N'] * 3
+      - run.log | selectattr('status', 'ge', 400) | list == []
+      - objects.servers == [] and objects.volumes == []
+      - objects.primary_ips | map(attribute='name') | sort == nodes
+      - objects.primary_ips | map(attribute='assignee_id') | unique == [none]
+      - known_lines == []
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# A run stopped right after the first create (an error enabling rescue):
+# node 1 is left off, pending, never booted.
+- name: Enabling rescue fails once
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/fail"
+    method: POST
+    body_format: json
+    body: {key: "POST /servers/*", status: 422, code: invalid_input}
+
+- name: A run stopped at the create
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run stopped at the create
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The stopped run left node 1 off, pending, never booted
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.failed | select('search', '^mainbus-node-1:\\s.*invalid_input') | list | length == 1
+      - objects.servers | map(attribute='name') | list == ['mainbus-node-1']
+      - objects.servers[0].status == 'off' and not objects.servers[0].rescue_enabled
+      - objects.servers[0].labels['mainbus/first-boot'] == 'pending'
+      - boots | selectattr('server', 'eq', objects.servers[0].id) | list == []
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }} {{ objects.servers | to_json }}"
+    quiet: true
+
+# The next run resumes node 1 and stops again at its own SSH (not up).
+- name: A run whose node 1 does not answer after its first boot
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run stopped at node 1's own SSH
+    run_down: ["{{ public_ips[0] }}"]
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The resumed node 1 went through rescue once, was seeded, booted, and is still pending
+  vars:
+    node1: "{{ objects.servers[0].id }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.failed | select('search', 'mainbus-node-1 .* did not answer SSH') | list | length == 1
+      - >-
+        run.writes | map('regex_replace', '[0-9]+', 'N') | list
+        == ['POST /servers/N/actions/attach_to_network', 'POST /servers/N/actions/enable_rescue',
+            'POST /servers/N/actions/poweron', 'POST /servers/N/actions/poweroff', 'POST /servers/N/actions/poweron']
+      - boots | selectattr('server', 'eq', node1 | int) | map(attribute='into') | list == ['rescue', 'disk']
+      - objects.servers[0].labels['mainbus/first-boot'] == 'pending'
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: Node 1's server before the run that resumes it
+  ansible.builtin.set_fact:
+    node1: "{{ objects.servers[0].id }}"
+
+# The run after: node 1 is found running its own system (Combustion's
+# marker), so neither rescue nor a seed nor a boot; its seed is deleted and
+# its label removed; nodes 2 and 3 are created as in the first run.
+- name: A run that resumes node 1 and creates the others
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the resuming run
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: Node 1 is finished without rescue or a boot, the others are created
+  vars:
+    node1_writes: "{{ run.writes | select('search', '/servers/' ~ node1 ~ '(/|$)') | list }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - node1_writes == ['PUT /servers/' ~ node1]
+      - run.writes | select('search', 'enable_rescue') | list | length == 2
+      - boots | selectattr('server', 'eq', node1 | int) | map(attribute='into') | list == ['rescue', 'disk']
+      - objects.servers | map(attribute='name') | sort == nodes
+      - objects.servers | map(attribute='labels') | selectattr('mainbus/first-boot', 'defined') | list == []
+      - objects.volumes | map(attribute='name') | sort == nodes | product(['data', 'images']) | map('join', '-') | sort
+      - known_lines | map('split') | map('first') | sort == public_ips | sort
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true

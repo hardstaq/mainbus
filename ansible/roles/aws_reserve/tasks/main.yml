@@ -1,0 +1,96 @@
+---
+# mainbus reserve on aws (ADR-0046, "Stable objects"; https://docs.hardstaq.com/mainbus/aws.html#mainbus-reserve).
+# Every call goes through mainbus_aws with the kind of the mode
+# (cluster_write; plan: cluster_read), the environment's region and the
+# endpoint override (tests only): the key is read by the module from the two
+# MAINBUS_AWS_<KIND>_* variables bin/mainbus sets, never from a task.
+- name: Stop unless the mode is apply, plan or absent
+  ansible.builtin.assert:
+    that: aws_reserve_mode in ['apply', 'plan', 'absent']
+    fail_msg: "aws_reserve_mode is apply, plan or absent. Found: {{ aws_reserve_mode }}"
+    quiet: true
+
+- name: Stop when the environment cannot be reserved
+  ansible.builtin.assert:
+    that: aws_reserve_problems | length == 0
+    fail_msg: "{{ aws_reserve_problems | join(' ') }} Nothing was called."
+    quiet: true
+
+- name: Stop when the template is too large to send
+  ansible.builtin.assert:
+    that: aws_reserve_body | length < aws_reserve_body_max
+    fail_msg: >-
+      The stack's template is {{ aws_reserve_body | length }} bytes, CloudFormation takes {{ aws_reserve_body_max }}
+      inline: fewer nodes or operator sources. Nothing was called.
+    quiet: true
+  when: aws_reserve_mode != 'absent'
+
+- name: Stop in check mode
+  ansible.builtin.assert:
+    that: not ansible_check_mode
+    fail_msg: >-
+      mainbus reserve on aws has no check mode: mainbus drift runs its plan (aws_reserve_mode=plan), a change set
+      it never executes.
+    quiet: true
+
+- name: The key is the environment's
+  ansible.builtin.include_tasks: identity.yml
+  vars:
+    aws_reserve_identity_kind: "{{ aws_reserve_kind }}"
+
+- name: The stack, every call on the environment's region
+  module_defaults:
+    mainbus_aws:
+      region: "{{ mainbus_aws_region }}"
+      endpoint_override: "{{ mainbus_aws_endpoint_override }}"
+  block:
+    - name: Look up the stack
+      mainbus_aws:
+        kind: "{{ aws_reserve_kind }}"
+        service: cloudformation
+        action: DescribeStacks
+        params:
+          StackName: "{{ aws_reserve_stack }}"
+        allow_errors: [ValidationError]
+      register: aws_reserve_described
+
+    - name: Read its template
+      mainbus_aws:
+        kind: "{{ aws_reserve_kind }}"
+        service: cloudformation
+        action: GetTemplate
+        params:
+          StackName: "{{ aws_reserve_stack }}"
+          TemplateStage: Original
+      register: aws_reserve_current
+      when:
+        - aws_reserve_mode != 'absent'
+        - aws_reserve_described.error is none
+        - >-
+          aws_reserve_described.result.Stacks | default([]) | rejectattr('StackStatus', 'eq', 'DELETE_COMPLETE')
+          | list | length > 0
+
+    - name: What the run does with it
+      ansible.builtin.set_fact:
+        aws_reserve_judged: >-
+          {{ aws_reserve_described | aws_reserve_judge(aws_reserve_env, aws_reserve_mode, aws_reserve_body,
+                                                       aws_reserve_current.result.TemplateBody | default(''),
+                                                       aws_reserve_stack_tags) }}
+
+    - name: Stop on a stack MainBus does not take, or in a state that needs a person
+      ansible.builtin.assert:
+        that: aws_reserve_judged.action != 'refuse'
+        fail_msg: "{{ aws_reserve_judged.refusal }}"
+        quiet: true
+
+    - name: Create the stack, or execute a change set of it, then write provider.yml
+      ansible.builtin.include_tasks: apply.yml
+      when: aws_reserve_mode == 'apply'
+
+    - name: What a run would change, never executed
+      ansible.builtin.include_tasks: plan.yml
+      when: aws_reserve_mode == 'plan'
+
+    - name: Delete the stack, then provider.yml
+      ansible.builtin.include_tasks: absent.yml
+      when: aws_reserve_mode == 'absent'

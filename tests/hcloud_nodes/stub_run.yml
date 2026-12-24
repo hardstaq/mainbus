@@ -1,0 +1,95 @@
+---
+# The nodes on Hetzner Cloud (roles/hcloud_nodes, playbooks/10-hcloud-nodes.yml)
+# against the stub Hetzner API (tests/hcloud_stub, as a process: serve.py)
+# and a stub ssh (stub_ssh.py), with a copy of examples/environments/hcloud-sample's
+# environment.yml in a temporary environment directory whose provider.yml
+# and SSH key mainbus reserve's own playbook writes first, as on a real
+# project. In order (cases.yml): a run before mainbus node-image is refused
+# with no write; the first run creates each server off with rescue enabled,
+# attaches it at its fixed address, boots it into rescue, seeds it, boots
+# it once more and checks it, one node at a time; a second run writes
+# nothing; a node off after its first boot is only powered on again, with
+# no rescue; state absent deletes the servers and Volumes and keeps the
+# Primary IPs; runs stopped at the create and at the node's own SSH are
+# resumed by the next run, which never boots or seeds a node twice. Run by
+# mainbus test; the tokens are throwaways, and no run prints them or the
+# rescue system's root password.
+- name: The nodes' run on the stub API
+  hosts: localhost
+  gather_facts: false
+  vars:
+    repo: "{{ playbook_dir | dirname | dirname }}"
+    nodes_dir: "{{ nodes_tmp.path }}"
+    env: hcloud-sample
+    env_dir: "{{ nodes_dir }}/environments/{{ env }}"
+    known_hosts: "{{ env_dir }}/.secrets/known_hosts"
+    nodes: [mainbus-node-1, mainbus-node-2, mainbus-node-3]
+    # The label mainbus node-image writes (group_vars, mainbus_hcloud_os_labels).
+    os_id: "{{ mainbus_hcloud_os_labels['mainbus/os'] }}"
+  tasks:
+    - name: Create the test directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-hcloud-nodes-test-
+      register: nodes_tmp
+
+    - name: The environment's inventory directory and the stub ssh's
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - "{{ env_dir }}/inventory"
+        - "{{ nodes_dir }}/ssh"
+
+    # Outside the code: the release file is read from the code root
+    # (mainbus_code_dir), not from beside the environment's directory.
+    - name: The sample's environment.yml
+      ansible.builtin.copy:
+        src: "{{ repo }}/examples/environments/{{ env }}/inventory/environment.yml"
+        dest: "{{ env_dir }}/inventory/environment.yml"
+        mode: "0644"
+
+    - name: Two throwaway tokens, the project's Write and Read
+      ansible.builtin.set_fact:
+        write_token: "{{ lookup('ansible.builtin.password', '/dev/null', chars=token_chars, length=64) }}"
+        read_token: "{{ lookup('ansible.builtin.password', '/dev/null', chars=token_chars, length=64) }}"
+      vars:
+        token_chars: [ascii_letters, digits]
+
+    - name: Start the stub API
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ repo }}/tests/hcloud_stub/serve.py", "{{ nodes_dir }}/stub.json"]
+      environment:
+        STUB_TOKEN: "{{ write_token }}"
+        STUB_READ_TOKEN: "{{ read_token }}"
+        STUB_LIFETIME: "900"
+      async: 900
+      poll: 0
+      changed_when: false
+
+    - name: Wait for the stub API
+      ansible.builtin.wait_for:
+        path: "{{ nodes_dir }}/stub.json"
+        timeout: 30
+
+    - name: Where the stub API answers
+      ansible.builtin.set_fact:
+        stub: "{{ lookup('ansible.builtin.file', nodes_dir ~ '/stub.json') | from_json }}"
+
+    - name: The cases
+      block:
+        - name: The cases
+          ansible.builtin.include_tasks: cases.yml
+      always:
+        - name: Stop the stub API
+          ansible.builtin.uri:
+            url: "{{ stub.control }}/quit"
+            method: POST
+            body_format: json
+            body: {}
+
+        - name: Remove the test directory
+          ansible.builtin.file:
+            path: "{{ nodes_dir }}"
+            state: absent

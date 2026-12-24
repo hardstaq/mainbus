@@ -1,0 +1,21 @@
+---
+# The VPN clients' resolver (README.md, ADR-0026). The ServiceMonitor is in
+# monitoring/, applied by vpn-dns-monitoring, so this never waits for the
+# monitoring stack.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - deployment.yaml
+  - pdb.yaml
+  - service.yaml
+  - networkpolicy.yaml
+# The Corefile as a ConfigMap with a hash in its name: a change to the file
+# rolls the pods. A change of a Flux variable in it does not (the hash is
+# computed before Flux substitutes): CoreDNS's reload picks that up
+# (Corefile, root block).
+configMapGenerator:
+  - name: vpn-dns-corefile
+    namespace: mainbus-vpn-dns
+    files:
+      - Corefile

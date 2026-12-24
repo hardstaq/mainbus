@@ -1,0 +1,193 @@
+---
+# The node under maintenance, as Kubernetes names it: RKE2 registers the
+# hostname, which Combustion sets.
+node_maintenance_node: "{{ ansible_facts.nodename }}"
+
+# Cluster-wide commands run on another server, which stays up while this one
+# reboots, and go through the API endpoint (mainbus_rke2_kubectl_vip: the VIP,
+# or the Load Balancer on hcloud).
+node_maintenance_peer: "{{ groups['rke2_servers'] | reject('equalto', inventory_hostname) | first }}"
+
+# RKE2 versions as the RPM spells them: v1.36.5+rke2r1 is 1.36.5~rke2r1, the
+# same rewrite the installer applies to INSTALL_RKE2_VERSION.
+node_maintenance_rpm_version_re: '^(\d+)\.(\d+)\.(\d+)~rke2r(\d+)$'
+node_maintenance_rke2_target: >-
+  {{ release.kubernetes.rke2.version | regex_replace('^v', '') | regex_replace('[+-]', '~') }}
+node_maintenance_rke2_installed: "{{ node_maintenance_rke2_rpm.stdout | trim }}"
+node_maintenance_rke2_target_parts: >-
+  {{ node_maintenance_rke2_target
+     | regex_search(node_maintenance_rpm_version_re, '\1', '\2', '\3', '\4') | default([], true)
+     | map('int') | list }}
+node_maintenance_rke2_installed_parts: >-
+  {{ node_maintenance_rke2_installed
+     | regex_search(node_maintenance_rpm_version_re, '\1', '\2', '\3', '\4') | default([], true)
+     | map('int') | list }}
+node_maintenance_rke2_upgrade: "{{ node_maintenance_rke2_target_parts != node_maintenance_rke2_installed_parts }}"
+# Kubernetes' version skew policy, which RKE2 says applies to its upgrades:
+# no downgrade, no skipped minor.
+node_maintenance_rke2_problems: >-
+  {{ ['release version ' ~ release.kubernetes.rke2.version ~ ' is not vX.Y.Z+rke2rN']
+       if node_maintenance_rke2_target_parts | length != 4 else
+     ['installed rke2-server version "' ~ node_maintenance_rke2_installed ~ '" is not X.Y.Z~rke2rN']
+       if node_maintenance_rke2_installed_parts | length != 4 else
+     [node_maintenance_rke2_installed ~ ' installed, the release has the older '
+      ~ node_maintenance_rke2_target ~ ': no downgrades']
+       if node_maintenance_rke2_target_parts < node_maintenance_rke2_installed_parts else
+     [node_maintenance_rke2_installed ~ ' to ' ~ node_maintenance_rke2_target ~ ' skips a minor version']
+       if node_maintenance_rke2_target_parts[0] != node_maintenance_rke2_installed_parts[0]
+          or node_maintenance_rke2_target_parts[1] > node_maintenance_rke2_installed_parts[1] + 1 else
+     [] }}
+
+# Snapshot state from files/snapshot-state.sh. Pending: the next boot is
+# not the running system.
+node_maintenance_snapshot: "{{ node_maintenance_snapshot_cmd.stdout | from_json }}"
+node_maintenance_snapshot_pending: >-
+  {{ node_maintenance_snapshot.current != node_maintenance_snapshot.default
+     or node_maintenance_snapshot.reboot_needed | length > 0 }}
+
+# Health judgements. Each is a list of problems; empty means healthy.
+node_maintenance_nodes: "{{ (node_maintenance_nodes_cmd.stdout | from_json)['items'] }}"
+node_maintenance_node_problems_text: >-
+  {%- for n in node_maintenance_nodes -%}
+  {%- if n.status.conditions | default([]) | selectattr('type', 'equalto', 'Ready')
+        | selectattr('status', 'equalto', 'True') | list | length == 0 -%}
+  node {{ n.metadata.name }} is not Ready;
+  {%- endif -%}
+  {%- if n.spec.unschedulable | default(false) and n.metadata.name != node_maintenance_node -%}
+  node {{ n.metadata.name }} is cordoned (left by an earlier run?);
+  {%- endif -%}
+  {%- endfor -%}
+  {%- if node_maintenance_node not in node_maintenance_nodes | map(attribute='metadata.name') -%}
+  node {{ node_maintenance_node }} is not in the cluster;
+  {%- endif -%}
+
+node_maintenance_etcd: "{{ node_maintenance_etcd_cmd.stdout | from_json }}"
+node_maintenance_etcd_problems_text: >-
+  {%- set members = node_maintenance_etcd.members.members | default([]) -%}
+  {%- set health = node_maintenance_etcd.health | default([], true) -%}
+  {%- if members | length != groups['rke2_servers'] | length -%}
+  etcd has {{ members | length }} members, expected {{ groups['rke2_servers'] | length }};
+  {%- endif -%}
+  {%- for m in members if m.isLearner | default(false) -%}
+  etcd member {{ m.name | default(m.ID) }} is still a learner;
+  {%- endfor -%}
+  {%- for h in health if not h.health -%}
+  etcd endpoint {{ h.endpoint }} unhealthy: {{ h.error | default('') }};
+  {%- endfor -%}
+  {%- if health | selectattr('health') | list | length != members | length -%}
+  {{ health | selectattr('health') | list | length }} healthy etcd endpoints for {{ members | length }} members;
+  {%- endif -%}
+
+# Longhorn's Volume robustness (longhorn.io/v1beta2, status.robustness):
+# healthy, degraded or faulted; unknown while detached. Nothing is checked
+# while the CRD does not exist, before Flux has deployed Longhorn.
+node_maintenance_longhorn: "{{ node_maintenance_longhorn_crd.stdout | default('', true) | length > 0 }}"
+node_maintenance_volume_problems_text: >-
+  {%- set volumes = (node_maintenance_volumes_cmd.stdout | default('{"items": []}', true) | from_json)['items'] -%}
+  {%- for v in volumes if v.status.robustness | default('') in ['degraded', 'faulted'] -%}
+  Longhorn volume {{ v.metadata.namespace }}/{{ v.metadata.name }} is {{ v.status.robustness }};
+  {%- endfor -%}
+
+# The judgements above as lists ("a;b;" to ["a", "b"]).
+node_maintenance_node_problems: >-
+  {{ node_maintenance_node_problems_text | default('', true) | split(';') | map('trim') | select | list }}
+node_maintenance_etcd_problems: >-
+  {{ node_maintenance_etcd_problems_text | default('', true) | split(';') | map('trim') | select | list }}
+node_maintenance_volume_problems: >-
+  {{ node_maintenance_volume_problems_text | default('', true) | split(';') | map('trim') | select | list }}
+
+# Snapshot etcd before the first server of a run moves RKE2: RKE2 can only be
+# rolled back to a minor version with an etcd snapshot taken on it.
+node_maintenance_etcd_snapshot_name: >-
+  mainbus-pre-{{ release.kubernetes.rke2.version | regex_replace('[^0-9A-Za-z.-]', '-') }}
+node_maintenance_first_upgrade: >-
+  {{ node_maintenance_nodes | map(attribute='status.nodeInfo.kubeletVersion')
+     | select('equalto', release.kubernetes.rke2.version) | list | length == 0 }}
+
+# >>> hcloud and aws: the VPN address leaves the node before its drain
+# (ADR-0038, ADR-0046) >>>
+# keepalived elects the server whose reconcile has the provider deliver the
+# VPN address to it (node_base): Hetzner's Floating IP, or AWS's Elastic IP
+# associated with the floating private address. maintain stops it on the
+# node before the drain, so another server takes the address with its own
+# credential (hcloud's token, aws's instance profile) while this one still
+# runs; maintain itself needs none. group_vars mainbus_vpn_address_keepalived.
+node_maintenance_keepalived: "{{ mainbus_vpn_address_keepalived | bool }}"
+# Who delivers the address, and what it is, in this run's messages.
+node_maintenance_vpn_provider: "{{ 'AWS' if mainbus_provider == 'aws' else 'Hetzner' }}"
+node_maintenance_vpn_name: "{{ 'the VPN Elastic IP' if mainbus_provider == 'aws' else 'the VPN Floating IP' }}"
+node_maintenance_peers: "{{ groups['rke2_servers'] | reject('equalto', inventory_hostname) | list }}"
+# What files/vpn-address-state.sh reads on each peer: the state keepalived's
+# notify writes (node_base's mainbus-vrrp-notify, in its MAINBUS_RUN_DIR)
+# and the reconcile's textfile (node_base_vpn_address_textfile). node_base's
+# values; tests/maintain checks that they are.
+node_maintenance_vrrp_state_file: /run/mainbus/vrrp-state
+node_maintenance_vpn_address_textfile: /run/mainbus-vpn-address.prom
+# Each peer's textfile as it was before the stop, by peer; then one peer's
+# report while the run waits (loop variable node_maintenance_vpn_server).
+# A peer has settled once its reconcile wrote the file again, by the peer's
+# own clock, after that first read, and, when it is MASTER now, found
+# Hetzner routing the address to it (until then it may still be assigning).
+node_maintenance_vpn_before: >-
+  {{ dict(node_maintenance_vpn_before_cmd.results | map(attribute='node_maintenance_vpn_server')
+          | zip(node_maintenance_vpn_before_cmd.results | map(attribute='stdout') | map('from_json')
+                | map(attribute='written'))) }}
+node_maintenance_vpn_peer: "{{ node_maintenance_vpn_cmd.stdout | from_json }}"
+node_maintenance_vpn_peer_settled: >-
+  {{ node_maintenance_vpn_peer.written | int > node_maintenance_vpn_before[node_maintenance_vpn_server] | int
+     and (node_maintenance_vpn_peer.state != 'MASTER' or node_maintenance_vpn_peer.held | int == 1) }}
+# After the wait: the peers whose fresh report says Hetzner routes the
+# address to them (one, when it worked), and every peer's report for the
+# message when none does.
+node_maintenance_vpn_holders_text: >-
+  {%- for r in node_maintenance_vpn_cmd.results | default([]) if r.rc | default(1) == 0 -%}
+  {%- set p = r.stdout | from_json -%}
+  {%- if p.held | int == 1 and p.written | int > node_maintenance_vpn_before[r.node_maintenance_vpn_server] | int -%}
+  {{ r.node_maintenance_vpn_server }};
+  {%- endif -%}
+  {%- endfor -%}
+node_maintenance_vpn_holders: >-
+  {{ node_maintenance_vpn_holders_text | default('', true) | split(';') | select | list }}
+node_maintenance_vpn_reports: >-
+  {{ node_maintenance_vpn_cmd.results | default([]) | map(attribute='node_maintenance_vpn_server')
+     | zip(node_maintenance_vpn_cmd.results | default([]) | map(attribute='stdout', default='no answer'))
+     | map('join', ': ') | list }}
+# <<< hcloud and aws <<<
+
+# >>> One Longhorn replica: the node's replicas move before its drain
+# (ADR-0046, "Storage") >>>
+# With storage.replicas 1 (any provider) each volume's only copy is on one
+# node, and a reboot of that node would take the volume down with it, or
+# leave its one copy on a node that may not come back. So maintain asks
+# Longhorn to evict the node (nodes.longhorn.io spec.evictionRequested true,
+# spec.allowScheduling false): Longhorn builds a copy on another node,
+# attaching a detached volume for it, and removes the node's own once that
+# copy is healthy. The node is still up and serving its replicas meanwhile,
+# which lets the copy complete (node_rebuild evicts from a node already
+# drained). Once the node is back its scheduling is allowed again
+# and the request cleared; nothing moves back by itself.
+node_maintenance_longhorn_evict: "{{ node_maintenance_storage_replicas | int == 1 }}"
+node_maintenance_lh: "{{ mainbus_rke2_kubectl_vip }} -n longhorn-system"
+# nodes.longhorn.io/<node> as read (tasks/main.yml), {} when there is none.
+node_maintenance_lhnode_json: "{{ node_maintenance_lhnode_cmd.stdout | default('', true) }}"
+node_maintenance_lhnode_spec: >-
+  {{ ((node_maintenance_lhnode_json | from_json) if node_maintenance_lhnode_json else {}).spec | default({}) }}
+# The request already there (a run that stopped after it): nothing patched,
+# so a second run changes nothing. Cleared: as Longhorn makes a node.
+node_maintenance_lhnode_evicting: >-
+  {{ node_maintenance_lhnode_spec.evictionRequested | default(false) | bool
+     and not (node_maintenance_lhnode_spec.allowScheduling | default(true) | bool) }}
+node_maintenance_lhnode_cleared: >-
+  {{ not (node_maintenance_lhnode_spec.evictionRequested | default(false) | bool)
+     and node_maintenance_lhnode_spec.allowScheduling | default(true) | bool }}
+# The replicas still on the node that hold data (kubectl get
+# replicas.longhorn.io -o json), as "volume (replica)": every one but those
+# Longhorn marked failed (spec.failedAt set), which no volume reads from.
+node_maintenance_longhorn_replicas_here_text: >-
+  {%- for r in (node_maintenance_replicas_cmd.stdout | default('{"items": []}', true) | from_json)['items']
+        if r.spec.nodeID | default('') == node_maintenance_node and not r.spec.failedAt | default('') -%}
+  {{ r.spec.volumeName | default('?') }} ({{ r.metadata.name }});
+  {%- endfor -%}
+node_maintenance_longhorn_replicas_here: >-
+  {{ node_maintenance_longhorn_replicas_here_text | default('', true) | split(';') | map('trim') | select | list }}
+# <<< One Longhorn replica <<<

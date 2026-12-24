@@ -1,0 +1,9 @@
+---
+# Shared inputs the role reads but does not define here:
+#   mainbus_image_cache, mainbus_libvirt_uri, mainbus_pool, mainbus_base_volume and mainbus_vm_prefix come from the
+#   inventory group_vars (ansible/inventory/group_vars/all.yml);
+#   release.nodes.os.image, release.nodes.os.url and release.nodes.os.sha256 come from the release file.
+# The judgements (base_image_action and the rest) live in vars/main.yml, not here.
+
+# Seconds the download of the node OS image may take before get_url gives up.
+base_image_download_timeout: 600

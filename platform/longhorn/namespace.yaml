@@ -1,0 +1,11 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: longhorn-system
+  annotations:
+    # Holds Longhorn's Volume, Replica and Engine objects, the record of every
+    # persistent volume in the cluster: deleting the namespace deletes them
+    # all (platform/namespaces: namespaces that hold data are never pruned).
+    # Removing it is a deliberate kubectl delete.
+    kustomize.toolkit.fluxcd.io/prune: disabled

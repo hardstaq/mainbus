@@ -1,0 +1,6 @@
+---
+# The pool tasks/owner.yml checks, and the key of environment.yml that
+# names it: the environment's own pool, or the backup store's
+# (backup_store_vm passes it).
+libvirt_pool_check: "{{ mainbus_pool }}"
+libvirt_pool_check_key: libvirt.pool

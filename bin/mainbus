@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# mainbus: MainBus's command line (cli/, ADR-0043), started from this
+# checkout. This file only starts it: it builds the CLI with the pinned
+# Rust when the binary is missing or older than cli/, and runs it with the
+# arguments as given. Everything else is the CLI's: the run frame (the host
+# lock, the Lease, the typed codes, the one decryption per run,
+# cli/src/run/) and every other command (cli/src/targets/).
+#
+#   bin/mainbus --help                   every command and its flags
+#   bin/mainbus <command> [-e <env>] [--flag value]   one of them, as
+#                                        bin/mainbus up -e prod,
+#                                        bin/mainbus test --suite render
+#   bin/mainbus <verb> <env> [args]      the run frame's own form, which
+#                                        scripts/test-full.sh's phases and
+#                                        the suites call: up, down [--purge
+#                                        [--delete-age-key] [--logs-bucket
+#                                        [--logs-bucket-pre]]] [--force], stop,
+#                                        start, status, maintain [--reason
+#                                        text], rebuild <node> [--force]
+#                                        [--reason text] [-e var=value],
+#                                        drill pitr|etcd-restore|all|health
+#                                        [--force] [--keep] [-e VAR=VALUE],
+#                                        test-full [--target local] [--keep]
+#                                        [--ref branch] [--force], backup
+#                                        [--dry-run], restore [--from name]
+#                                        [--force] [--prod] [--dry-run], env,
+#                                        vpn-import, vpn-up, vpn-down,
+#                                        hcloud-smoke, hcloud-sweep, reserve,
+#                                        node-image, failover [node], drift
+#                                        (and on AWS aws-smoke)
+#   bin/mainbus locate|envs|repo|use|check ...   the resolver and the
+#                                        check (scripts/mainbus_locate.py,
+#                                        scripts/mainbus_check.py), in Python
+#
+# A fresh clone has no CLI and no pinned Rust to build one: bin/mainbus deps
+# (or tools) first installs the newest release's pinned tools (uv sync and
+# the tools playbook, as bin/mainbus tools --release newest), then builds;
+# any other command says to run it.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The documentation's address, for the messages below: a page is
+# $DOCS_URL/<page>.html (the same constant as scripts/mainbus_docs.py and
+# cli/src/lib.rs).
+DOCS_URL=https://docs.hardstaq.com/mainbus
+
+# Every Python step (the resolver, the checks, the playbooks) runs through
+# uv in the code's own environment. Nothing here installs uv, and without
+# it bash would only say "uv: not found" ($DOCS_URL/new-workstation.html).
+if ! command -v uv >/dev/null; then
+  echo "bin/mainbus needs uv on PATH, and there is none: install it as $DOCS_URL/new-workstation.html says (it goes to ~/.local/bin)." >&2
+  exit 1
+fi
+
+# The resolver and the registry (scripts/mainbus_locate.py) and the check
+# (scripts/mainbus_check.py), with the code checkout's Python environment,
+# from where they are run: a path given to `repo add` or `check --repo` is
+# relative to it. They need no CLI, so a fresh clone runs them before its
+# first build.
+case "${1:-}" in
+  locate|envs|repo|use)
+    exec uv run --quiet --project="$ROOT" python -I "$ROOT/scripts/mainbus_locate.py" "$@"
+    ;;
+  check)
+    exec uv run --quiet --project="$ROOT" python -I "$ROOT/scripts/mainbus_check.py" "${@:2}"
+    ;;
+esac
+
+# The CLI: MAINBUS_CLI_BIN names a binary to run instead (the suites'
+# build, tests/bin/under_test.py). Otherwise the release build in
+# cli/target, built here with the pinned Rust when it is missing or older
+# than any file of cli/, so a pull that changes the CLI costs one build on
+# the next run, never a stale binary.
+bin=${MAINBUS_CLI_BIN:-}
+if [[ -z $bin ]]; then
+  bin=$ROOT/cli/target/release/mainbus
+  if [[ ! -x $bin || -n $(find "$ROOT/cli/src" "$ROOT/cli/Cargo.toml" "$ROOT/cli/Cargo.lock" -newer "$bin" -print -quit) ]]; then
+    tools=$("$ROOT/scripts/tools-bin.sh")
+    if [[ ! -x $tools/cargo && ${1:-} != deps && ${1:-} != tools ]]; then
+      echo "bin/mainbus: no pinned Rust in $tools to build the CLI (cli/) with: bin/mainbus deps first ($DOCS_URL/new-workstation.html), which installs it." >&2
+      exit 1
+    fi
+    if [[ ! -x $tools/cargo ]]; then
+      # deps and tools: the pinned tools of the newest release, Rust among
+      # them, the way `bin/mainbus tools --release newest` installs them.
+      echo "bin/mainbus: no pinned Rust in $tools to build the CLI (cli/) with: installing the newest release's pinned tools first." >&2
+      (cd "$ROOT" && uv sync --inexact --quiet \
+        && uv run ansible-galaxy collection install -r requirements.yml -p .collections \
+        && uv run ansible-playbook -i ansible/inventory -i examples/environments/libvirt-sample/inventory \
+          ansible/playbooks/secrets-init.yml --tags tools -e "mainbus_release=${tools##*/}") >&2 || exit 1
+    fi
+    if ! command -v cc >/dev/null; then
+      echo "bin/mainbus builds the CLI (cli/) with the pinned Rust, which links with cc, and there is none: install gcc ($DOCS_URL/new-workstation.html)." >&2
+      exit 1
+    fi
+    echo "bin/mainbus: building the CLI (cli/, cargo build --release --locked)." >&2
+    (cd "$ROOT/cli" && CARGO_HOME=$HOME/.cache/mainbus/cargo RUSTC=$tools/rustc RUSTDOC=$tools/rustdoc \
+      RUSTFMT=$tools/rustfmt PATH=$tools:$PATH CARGO_TERM_COLOR=never \
+      "$tools/cargo" build --release --locked --quiet) >&2 || exit 1
+  fi
+fi
+MAINBUS_ROOT=$ROOT exec "$bin" "$@"

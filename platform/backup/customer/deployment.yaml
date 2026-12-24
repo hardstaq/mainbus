@@ -1,0 +1,191 @@
+---
+# The customer backup gateway (ADR-0045, ../README.md, "The customer
+# gateway"): the platform gateway's rclone serve s3 over the same crypt
+# remote and store (../deployment.yaml), with three differences:
+# - it signs with its own key, the Secret customer-backup-gateway, never
+#   the platform gateway's (that key reaches db/, longhorn/ and etcd/, and
+#   etcd snapshots hold every Secret of the cluster);
+# - it refuses to start while that key is empty: rclone serves anyone,
+#   unauthenticated, when it has no key;
+# - it serves backup:customer only, so its clients' buckets are directories
+#   under customer/ of the crypt remote and nothing of the platform's is
+#   in reach.
+# The store sees only ciphertext, as for every platform backup. No metrics
+# listener: nothing scrapes it. Never labelled
+# app.kubernetes.io/name: backup-gateway, which the platform gateway's
+# Service, PDB and PodMonitor select.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: customer-backup-gateway
+  namespace: mainbus-backup
+  labels:
+    app.kubernetes.io/name: customer-backup-gateway
+    app.kubernetes.io/part-of: backup
+spec:
+  # Two (ADR-0032, https://docs.hardstaq.com/mainbus/replication.html), with a PDB (pdb.yaml) that keeps
+  # one up; the Service pins each client address to one replica, since a
+  # multipart upload streams inside the replica that started it.
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: customer-backup-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: customer-backup-gateway
+        app.kubernetes.io/part-of: backup
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # One per node, of the same revision, cordoned and failed nodes left
+      # out, as the platform gateway.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: customer-backup-gateway
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rclone
+          # rclone v1.76.0, multi-arch index pinned by digest, the platform
+          # gateway's image. Must match releases/<version>.yaml
+          # (backup.rclone.image); tests/customer_data/test_gateway.py
+          # checks it.
+          # yamllint disable-line rule:line-length
+          image: docker.io/rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466
+          # The platform gateway's start, but for the key, the refusal of
+          # an empty one, and the served root (customer only).
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              if [ -z "$GATEWAY_ACCESS_KEY_ID" ] || [ -z "$GATEWAY_SECRET_ACCESS_KEY" ]; then
+                echo "the Secret customer-backup-gateway has an empty value; refusing to serve without a key"
+                exit 1
+              fi
+              export RCLONE_CONFIG_STORE_TYPE=s3
+              export RCLONE_CONFIG_STORE_PROVIDER=Other
+              export RCLONE_CONFIG_STORE_ENDPOINT="$STORE_ENDPOINT"
+              export RCLONE_CONFIG_STORE_REGION="$STORE_REGION"
+              export RCLONE_CONFIG_STORE_ACCESS_KEY_ID="$STORE_ACCESS_KEY_ID"
+              export RCLONE_CONFIG_STORE_SECRET_ACCESS_KEY="$STORE_SECRET_ACCESS_KEY"
+              export RCLONE_CONFIG_STORE_DIRECTORY_MARKERS=true
+              # On AWS's S3 the store's key cannot create a bucket, as for
+              # the platform gateway (../deployment.yaml, https://docs.hardstaq.com/mainbus/aws.html "The
+              # buckets"): rclone is told the bucket exists.
+              case "$STORE_ENDPOINT" in
+                https://s3.*.amazonaws.com) export RCLONE_CONFIG_STORE_NO_CHECK_BUCKET=true ;;
+              esac
+              export RCLONE_CONFIG_BACKUP_TYPE=crypt
+              export RCLONE_CONFIG_BACKUP_REMOTE="store:$STORE_BUCKET"
+              RCLONE_CONFIG_BACKUP_PASSWORD="$(printf '%s' "$CRYPT_PASSWORD" | rclone obscure -)"
+              RCLONE_CONFIG_BACKUP_PASSWORD2="$(printf '%s' "$CRYPT_SALT" | rclone obscure -)"
+              export RCLONE_CONFIG_BACKUP_PASSWORD RCLONE_CONFIG_BACKUP_PASSWORD2
+              RCLONE_AUTH_KEY="\"$GATEWAY_ACCESS_KEY_ID,$GATEWAY_SECRET_ACCESS_KEY\""
+              export RCLONE_AUTH_KEY
+              unset CRYPT_PASSWORD CRYPT_SALT STORE_SECRET_ACCESS_KEY GATEWAY_SECRET_ACCESS_KEY
+              # The served root, kept while empty by its directory marker.
+              # In the background, every 30 s until the store answers.
+              (
+                until rclone mkdir backup:customer; do
+                  echo "the object store does not answer yet; creating customer again in 30 s"
+                  sleep 30
+                done
+              ) &
+              exec rclone serve s3 backup:customer --addr :8080 --vfs-cache-mode off \
+                --multipart-streaming-buffer-limit 64M --multipart-streaming-buffer-total 128M
+          ports:
+            - name: s3
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /tmp
+            # Lets the Go runtime collect before the memory limit.
+            - name: GOMEMLIMIT
+              value: 200MiB
+            # The object store (environment.yml, backup), the platform's.
+            - name: STORE_ENDPOINT
+              value: ${backup_store_endpoint}
+            - name: STORE_REGION
+              value: ${backup_store_region}
+            - name: STORE_BUCKET
+              value: ${backup_store_bucket}
+            - name: STORE_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: backup-store
+                  key: access-key-id
+            - name: STORE_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: backup-store
+                  key: secret-access-key
+            # The platform's client side encryption keys: customer archives
+            # are encrypted like every backup, and lost with them.
+            - name: CRYPT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: backup-encryption
+                  key: password
+            - name: CRYPT_SALT
+              valueFrom:
+                secretKeyRef:
+                  name: backup-encryption
+                  key: salt
+            # What customer databases sign with (the customer's Secret
+            # db-backup holds the same two values), never the platform
+            # gateway's key.
+            - name: GATEWAY_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: customer-backup-gateway
+                  key: access-key-id
+            - name: GATEWAY_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: customer-backup-gateway
+                  key: secret-access-key
+          readinessProbe:
+            tcpSocket:
+              port: s3
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: s3
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # The platform gateway's measurement (../README.md, "Footprint";
+          # same binary and flags, one listener fewer): 37 MiB idle, 134 MiB
+          # at most for a 300 MB multipart upload with the buffer limits
+          # above.
+          resources:
+            requests:
+              cpu: ${sizing_backup_customer_gateway_rclone_requests_cpu:=20m}
+              memory: ${sizing_backup_customer_gateway_rclone_requests_memory:=64Mi}
+            limits:
+              memory: ${sizing_backup_customer_gateway_rclone_limits_memory:=384Mi}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

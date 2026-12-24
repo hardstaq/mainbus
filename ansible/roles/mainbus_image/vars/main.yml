@@ -1,0 +1,22 @@
+---
+# files/registry.sh, run by `bash -c` on the workstation.
+mainbus_image_script: "{{ lookup('ansible.builtin.file', 'registry.sh') }}"
+mainbus_image_script_env:
+  KUBECTL: "{{ mainbus_image_kubectl }}"
+  KUBECONFIG: "{{ mainbus_kubeconfig }}"
+  NAMESPACE: "{{ mainbus_image_namespace }}"
+  SERVICE: "{{ mainbus_image_service }}"
+  SERVICE_PORT: "{{ mainbus_image_service_port | string }}"
+  REGISTRY_USER: "{{ mainbus_image_account.username }}"
+
+# The build's manifest digest: mainbus image-oci writes a one-platform layout
+# whose index names exactly one manifest.
+mainbus_image_built: >-
+  {{ ((mainbus_image_index.content | b64decode | from_json).manifests | map(attribute='digest') | first)
+     if ((mainbus_image_index.content | b64decode | from_json).manifests | length == 1) else 'not one manifest' }}
+# Every blob the manifest names: its config and its layers.
+mainbus_image_blobs: >-
+  {{ [(mainbus_image_manifest.content | b64decode | from_json).config.digest]
+     + ((mainbus_image_manifest.content | b64decode | from_json).layers | map(attribute='digest') | list) }}
+# The manifest's file name in the layout (blobs/sha256/<hex>).
+mainbus_image_digest_hex: "{{ mainbus_image_push.digest | regex_replace('^sha256:', '') }}"

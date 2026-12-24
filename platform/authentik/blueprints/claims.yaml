@@ -1,0 +1,72 @@
+---
+# The profile scope every MainBus OIDC application uses (ADR-0024,
+# "Downstream tools do not trust group names blindly"): authentik's default
+# profile mapping, with the groups claim filtered.
+#
+# Grafana Admin, Forgejo site admin and cluster-admin all come from the
+# group mainbus-admins in the groups claim, and a customer admin can still
+# reach a group membership in authentik (ADR-0024, "The concession"). So the
+# claim carries a privileged mainbus-* group only for the operator usernames:
+# akadmin and the environment's operator.usernames
+# (environments/<env>/inventory/environment.yml), which Flux substitutes as
+# the variable operator_usernames. An escalation inside authentik is not admin
+# downstream.
+#
+# The list says whom downstream tools trust, nothing more: no user is created
+# from it, and a listed name that does not exist gives nothing. The operator's
+# account is created by hand at installation, before the first customer admin
+# (https://docs.hardstaq.com/mainbus/environments.html#using-an-environment-from-the-workstation), so its name is never
+# free for someone else to take. akadmin exists from the first start.
+#
+# mainbus-vpn-users is the one mainbus-* group meant for the customer's people
+# (the VPN portal, platform/wg-portal, where they see their own configuration
+# and an administrator gives them peers; VPN access for the leavers job,
+# platform/vpn-leavers; the password manager), so it passes for everyone.
+#
+# Every provider (grafana, forgejo, headlamp, kubernetes, wg-portal,
+# vaultwarden, mainbus-ui) uses this mapping instead of authentik's
+# scope-profile; make test checks it, and
+# tests/customer_layer/test_claims.py runs the expression against fake users.
+version: 1
+metadata:
+  name: MainBus - Claims
+  labels:
+    blueprints.goauthentik.io/description: >-
+      The profile scope of MainBus's OIDC applications, with mainbus-* groups
+      only for the operator. Managed in Git (platform/authentik/blueprints);
+      changes made in the UI are reverted.
+entries:
+  - model: authentik_providers_oauth2.scopemapping
+    state: present
+    identifiers:
+      name: "MainBus: OpenID 'profile'"
+    attrs:
+      scope_name: profile
+      description: General Profile Information
+      # authentik 2026.8.4's default (blueprints/system/providers-oauth2.yaml,
+      # scope-profile), the groups line excepted. Direct groups only, as the
+      # default: request.user.groups.
+      expression: |
+        # The operator (ADR-0024): the only users whose privileged mainbus-*
+        # groups reach Grafana, Forgejo, Kubernetes, Headlamp and wg-portal:
+        # akadmin and the environment's operator.usernames (environment.yml),
+        # comma separated, substituted by Flux. "if u" keeps an empty list
+        # from trusting the empty user name.
+        operators = {u for u in "${operator_usernames}".split(",") if u} | {"akadmin"}
+        # mainbus-* groups meant for the customer's people.
+        customer_facing = {"mainbus-vpn-users"}
+        groups = [group.name for group in request.user.groups.all()]
+        if request.user.username not in operators:
+            groups = [g for g in groups if not g.startswith("mainbus-") or g in customer_facing]
+        avatar = request.user.avatar
+        return delete_none_values({
+            "name": request.user.name,
+            "given_name": ak_obj_attr(request.user, "given_name", "name"),
+            "family_name": ak_obj_attr(request.user, "family_name"),
+            "preferred_username": request.user.username,
+            "nickname": request.user.username,
+            "groups": groups,
+            # Only URL avatars, as authentik's default: generated avatars are
+            # inline data URIs that would bloat every token.
+            "picture": avatar if avatar and not avatar.startswith("data:") else None,
+        })

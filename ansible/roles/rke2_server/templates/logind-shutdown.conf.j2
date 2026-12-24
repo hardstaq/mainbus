@@ -1,0 +1,10 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# How long systemd-logind lets a delay lock hold a shutdown back: the sum
+# of the kubelet's graceful node shutdown groups (kubelet-shutdown.conf.j2).
+# logind's default is 5 s, and with less than the sum the kubelet would
+# write its own 99-kubelet.conf here and signal logind itself, from inside
+# RKE2's SELinux domain; written by MainBus instead, and logind reloaded
+# (SIGHUP) when it changes (the rke2_server role, tasks/main.yml).
+[Login]
+InhibitDelayMaxSec={{ rke2_server_shutdown_grace_total }}

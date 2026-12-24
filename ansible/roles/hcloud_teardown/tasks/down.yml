@@ -1,0 +1,76 @@
+---
+# mainbus down: the servers, then their Volumes. Each by its id, as the listing
+# found it with this environment's label; its protection lifted only here,
+# after the typed code, and only when it has one. Deleting a server detaches
+# its Volumes and unassigns its Primary IP (kept: auto_delete false, mainbus
+# reserve) and the VPN Floating IP if it held it; Hetzner does that, so
+# nothing here touches an address.
+
+# rescue_mode is repeated while rescue is on: without it the module would
+# disable rescue first, a call for nothing on a server about to go.
+- name: Lift the servers' protection
+  hetzner.hcloud.server:
+    id: "{{ item.id }}"
+    state: created
+    rescue_mode: "{{ 'linux64' if item.rescue_enabled | default(false) else omit }}"
+    delete_protection: false
+    rebuild_protection: false
+  loop: "{{ hcloud_teardown_protected_servers }}"
+  loop_control:
+    label: "{{ item.name }}"
+  vars:
+    hcloud_teardown_protected_servers: >-
+      {{ hcloud_teardown_target_servers | selectattr('delete_protection') | list
+         + hcloud_teardown_target_servers | rejectattr('delete_protection') | selectattr('rebuild_protection') | list }}
+
+- name: Delete the servers
+  hetzner.hcloud.server:
+    id: "{{ item.id }}"
+    state: absent
+  loop: "{{ hcloud_teardown_target_servers }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Lift the Volumes' protection
+  hetzner.hcloud.volume:
+    id: "{{ item.id }}"
+    delete_protection: false
+  loop: "{{ hcloud_teardown_target_volumes | selectattr('delete_protection') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# The module detaches a Volume still attached first (its server was ours:
+# any other server stopped the run). It finds it by id, but wants the name
+# for state absent as well.
+- name: Delete the Volumes
+  hetzner.hcloud.volume:
+    id: "{{ item.id }}"
+    name: "{{ item.name }}"
+    state: absent
+  loop: "{{ hcloud_teardown_target_volumes }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# Listed again: a server or Volume still there (a delete Hetzner did not
+# finish) fails the run, which can simply be run again.
+- name: List the environment's servers again
+  hetzner.hcloud.server_info:
+    label_selector: "{{ hcloud_teardown_selector }}"
+  register: hcloud_teardown_server_info
+
+- name: List the environment's Volumes again
+  hetzner.hcloud.volume_info:
+    label_selector: "{{ hcloud_teardown_selector }}"
+  register: hcloud_teardown_volume_info
+
+- name: Stop when a server or Volume of the environment is left
+  ansible.builtin.assert:
+    that: left | length == 0
+    fail_msg: >-
+      Still in the project after the deletes: {{ left | join(', ') }}. Run the command again; if they
+      stay, look at their actions in the console.
+    quiet: true
+  vars:
+    left: >-
+      {{ hcloud_teardown_target_servers | map(attribute='name') | map('regex_replace', '^', 'server ') | list
+         + hcloud_teardown_target_volumes | map(attribute='name') | map('regex_replace', '^', 'Volume ') | list }}

@@ -1,0 +1,26 @@
+---
+# The platform database: the shared platform PostgreSQL (ADR-0010). Applied after the
+# operator (platform/cnpg) has installed the CRDs. See README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The namespace is in platform/namespaces, shared with db-secrets.
+resources:
+  - cluster.yaml
+  # Per-component databases, one file each (README.md).
+  - db-forgejo.yaml
+  # >>> Vaultwarden >>>
+  - db-vaultwarden.yaml
+  # <<< Vaultwarden <<<
+  # authentik (ADR-0008).
+  - db-authentik.yaml
+  # authentik's connection pool (README.md, "Connection budget").
+  - pooler-authentik.yaml
+  # VPN (wg-portal, ADR-0026).
+  - db-wgportal.yaml
+  # Grafana (ADR-0012, two replicas by ADR-0032).
+  - db-grafana.yaml
+  # The PodMonitor is in monitoring/, applied by its own Flux Kustomization
+  # (README.md, "Monitoring").
+# Backups to the backup store (README.md, "Backups"; ADR-0031).
+components:
+  - backup

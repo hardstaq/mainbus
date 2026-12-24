@@ -1,0 +1,32 @@
+---
+# After the preflight (preflight.yml), which checked the workstation, that
+# the environment is not stopped, and the secrets these roles would create.
+# The workstation's pinned tools and the environment's secrets on every
+# provider; libvirt's network, pool and base image only where the nodes are
+# VMs on this workstation (on Hetzner Cloud mainbus reserve and mainbus node-image
+# made their counterparts, ADR-0038).
+- name: Prepare the hypervisor side of the environment
+  hosts: hypervisor
+  gather_facts: false
+  roles:
+    - workstation_tools
+    - env_secrets
+    - generated_secrets
+  # libvirt's roles are included, not listed under roles: a listed role with
+  # `when` still renders every task's name on hcloud, and their names read
+  # libvirt keys hcloud has not ("object of type
+  # 'dict' has no attribute 'libvirt'"). An include that is skipped renders
+  # nothing.
+  tasks:
+    - name: Prepare libvirt's network, pool and base image
+      when: mainbus_provider == 'libvirt'
+      block:
+        - name: The network
+          ansible.builtin.include_role:
+            name: libvirt_network
+        - name: The storage pool
+          ansible.builtin.include_role:
+            name: libvirt_pool
+        - name: The base image
+          ansible.builtin.include_role:
+            name: base_image

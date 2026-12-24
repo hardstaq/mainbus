@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# The ssh of tests/hcloud_image/stub_run.yml (hcloud_image_ssh): logs its
+# arguments to $STUB_SSH_LOG, one line per call; "true" (the wait for the
+# rescue system) succeeds; "bash -s" (the rescue script) saves its stdin
+# to $STUB_SSH_SCRIPTS/<n>.sh and fails with $STUB_SSH_FAIL_SCRIPT when that
+# is set; "true" fails as an unreachable host (255) when
+# $STUB_SSH_FAIL_WAIT is set. With $STUB_SSH_DROP_SCRIPT=n, the first n
+# "bash -s" calls fail as a connection that never got through (255,
+# nothing on stdout, the script not saved), as the rescue system's sshd
+# restarting does. Never connects anywhere.
+set -euo pipefail
+printf '%s\n' "$*" >>"$STUB_SSH_LOG"
+case "${*: -2}" in
+  "bash -s")
+    drops=$(grep -c ' bash -s$' "$STUB_SSH_LOG" || true)
+    if (( drops <= ${STUB_SSH_DROP_SCRIPT:-0} )); then
+      echo "Connection timed out during banner exchange" >&2
+      exit 255
+    fi
+    n=$(find "$STUB_SSH_SCRIPTS" -name '*.sh' | wc -l)
+    cat >"$STUB_SSH_SCRIPTS/$((n + 1)).sh"
+    if [[ -n ${STUB_SSH_FAIL_SCRIPT:-} ]]; then
+      echo "mainbus node-image: sha256 of the download is 0000, the release pins it otherwise" >&2
+      exit 1
+    fi
+    echo "mainbus node-image: written and checked"
+    ;;
+  *)
+    [[ "${*: -1}" == true ]] || { echo "stub ssh: unexpected command: $*" >&2; exit 2; }
+    if [[ -n ${STUB_SSH_FAIL_WAIT:-} ]]; then
+      echo "ssh: connect to host ${*: -2:1} port 22: Connection timed out" >&2
+      exit 255
+    fi
+    ;;
+esac

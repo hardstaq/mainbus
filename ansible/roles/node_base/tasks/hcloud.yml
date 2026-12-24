@@ -1,0 +1,248 @@
+---
+# Hetzner Cloud only (ADR-0038, "Network" and "Addresses"), from tasks/main.yml
+# after the packages: the private interface, the VPN Floating IP on lo, and
+# on the servers keepalived with the reconcile that makes Hetzner route the
+# Floating IP to keepalived's MASTER. Runs in mainbus up and mainbus rebuild, the
+# only runs that hand the playbook the failover token; mainbus maintain runs
+# no node_base and needs none.
+
+- name: Create MainBus's directories under /etc
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ node_base_mainbus_dir }}"
+    - "{{ node_base_keepalived_dir }}"
+
+# >>> The private interface >>>
+- name: Find the private interface
+  ansible.builtin.assert:
+    that: node_base_private_nic_problems | length == 0
+    fail_msg: "{{ inventory_hostname }}: {{ node_base_private_nic_problems | join('; ') }}"
+    quiet: true
+
+- name: Configure the private interface
+  ansible.builtin.template:
+    src: mainbus-private.nmconnection.j2
+    dest: "{{ node_base_nm_keyfile }}"
+    owner: root
+    group: root
+    mode: "0600"
+  register: node_base_nm_keyfile_written
+
+# SELinux: a file Ansible moves into place may keep its temporary file's
+# type, and NetworkManager reads only its own.
+- name: Give the keyfile its SELinux type
+  ansible.builtin.command:
+    argv: [restorecon, -v, "{{ node_base_nm_keyfile }}"]
+  register: node_base_nm_restorecon
+  changed_when: node_base_nm_restorecon.stdout | length > 0
+
+- name: Read the private interface's address
+  ansible.builtin.command:
+    argv: [ip, -4, -o, address, show, dev, "{{ node_base_private_nic.device }}"]
+  register: node_base_private_address_before
+  changed_when: false
+
+# After a change to the keyfile, or while the address is not there (a run
+# stopped before this step). The keyfile loaded first, so NetworkManager
+# has the new profile. SSH is on the public interface, which this leaves
+# alone.
+- name: Load the keyfile
+  ansible.builtin.command:
+    argv: [nmcli, connection, reload]
+  when: node_base_private_reconfigure | bool
+  changed_when: true
+
+- name: Read which profile the private interface runs
+  ansible.builtin.command:
+    argv: [nmcli, -g, GENERAL.CONNECTION, device, show, "{{ node_base_private_nic.device }}"]
+  register: node_base_private_profile
+  when: node_base_private_reconfigure | bool
+  changed_when: false
+  failed_when: false
+
+# A changed keyfile on a running node is applied in place: every server of a
+# mainbus up runs this at once, and taking the interface down on all of them
+# together would cut etcd and VRRP off for as long as it takes. A change
+# NetworkManager cannot reapply (it says so) falls through to `up`.
+- name: Apply the changed keyfile in place
+  ansible.builtin.command:
+    argv: [nmcli, device, reapply, "{{ node_base_private_nic.device }}"]
+  register: node_base_private_reapply
+  when:
+    - node_base_private_reconfigure | bool
+    - node_base_private_address_held | bool
+    - (node_base_private_profile.stdout | default('')) == 'mainbus-private'
+  changed_when: node_base_private_reapply.rc == 0
+  failed_when: false
+
+# A new node, a profile that is not active, or a refused reapply.
+- name: Bring the private interface up with the keyfile
+  ansible.builtin.command:
+    argv: [nmcli, connection, up, mainbus-private]
+  when:
+    - node_base_private_reconfigure | bool
+    - node_base_private_reapply is skipped or node_base_private_reapply.rc != 0
+  changed_when: true
+
+- name: Read the private interface's address again
+  ansible.builtin.command:
+    argv: [ip, -4, -o, address, show, dev, "{{ node_base_private_nic.device }}"]
+  register: node_base_private_address
+  changed_when: false
+
+- name: Check the private address
+  ansible.builtin.assert:
+    that: node_base_private_address.stdout is search('inet ' ~ (mainbus_node_ip | regex_escape) ~ '/32 ')
+    fail_msg: >-
+      {{ node_base_private_nic.device }} does not hold {{ mainbus_node_ip }}/32 after the keyfile:
+      {{ node_base_private_address.stdout }} (nmcli connection show mainbus-private; journalctl -u NetworkManager)
+    quiet: true
+# <<< The private interface <<<
+
+- name: Put the VPN Floating IP on lo at every boot
+  ansible.builtin.template:
+    src: mainbus-addresses.service.j2
+    dest: "{{ node_base_unit_dir }}/mainbus-addresses.service"
+    owner: root
+    group: root
+    mode: "0644"
+  register: node_base_addresses_unit
+
+- name: Start the addresses unit
+  ansible.builtin.systemd_service:
+    name: mainbus-addresses.service
+    enabled: true
+    state: "{{ 'restarted' if node_base_addresses_unit is changed else 'started' }}"
+    daemon_reload: "{{ node_base_addresses_unit is changed }}"
+
+# >>> The servers: keepalived and the reconcile >>>
+- name: Keepalived and the reconcile on the servers
+  when: inventory_hostname in groups['rke2_servers']
+  block:
+    # The token first, before keepalived and the timer are enabled: a
+    # MASTER without it would only fail its runs. From bin/mainbus (mainbus up,
+    # mainbus rebuild), never a Kubernetes object.
+    - name: Check that the run was given the failover token
+      ansible.builtin.assert:
+        that: node_base_failover_token_given | bool
+        fail_msg: >-
+          No failover token (MAINBUS_HCLOUD_FAILOVER_TOKEN, 64 letters and digits): the servers need it to move
+          the VPN Floating IP. bin/mainbus hands it to mainbus up and mainbus rebuild from
+          environments/{{ mainbus_environment }}/secrets/hcloud.sops.yaml (cluster_failover; mainbus
+          hcloud-token-set -e {{ mainbus_environment }} --project cluster --kind failover stores it).
+        quiet: true
+
+    - name: Write the failover token
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.env', 'MAINBUS_HCLOUD_FAILOVER_TOKEN') }}"
+        dest: "{{ node_base_failover_token_file }}"
+        owner: root
+        group: root
+        mode: "0400"
+      no_log: true
+      diff: false
+
+    - name: Install keepalived's scripts
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ node_base_keepalived_dir }}/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - {src: mainbus-etcd-health.sh, dest: etcd-health}
+        - {src: mainbus-vrrp-notify.sh, dest: notify}
+
+    # SELinux: keepalived runs confined (keepalived_t) and its scripts in
+    # keepalived_unconfined_script_t only from files of this type, which
+    # openSUSE's policy gives /usr/libexec/keepalived alone (read-only on
+    # Leap Micro). Checked and set on every run, as cluster_access does.
+    - name: Read the SELinux type of keepalived's scripts
+      ansible.builtin.command:
+        argv: [stat, -c, '%C', "{{ node_base_keepalived_dir }}/etcd-health", "{{ node_base_keepalived_dir }}/notify"]
+      register: node_base_keepalived_selinux
+      changed_when: false
+
+    - name: Let keepalived run its scripts
+      ansible.builtin.command:
+        argv: [chcon, -t, keepalived_unconfined_script_exec_t, "{{ node_base_keepalived_dir }}/etcd-health",
+               "{{ node_base_keepalived_dir }}/notify"]
+      when: >-
+        node_base_keepalived_selinux.stdout_lines
+        | reject('search', ':keepalived_unconfined_script_exec_t:') | list | length > 0
+      changed_when: true
+
+    - name: Install the reconcile
+      ansible.builtin.copy:
+        src: mainbus-vpn-address.sh
+        dest: "{{ node_base_mainbus_dir }}/vpn-address"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Configure the reconcile
+      ansible.builtin.template:
+        src: mainbus-vpn-address.conf.j2
+        dest: "{{ node_base_vpn_address_conf }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the reconcile's unit and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "{{ node_base_unit_dir }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - mainbus-vpn-address.service
+        - mainbus-vpn-address.timer
+      register: node_base_vpn_address_units
+
+    - name: Configure keepalived
+      ansible.builtin.template:
+        src: keepalived.conf.j2
+        dest: /etc/keepalived/keepalived.conf
+        owner: root
+        group: root
+        mode: "0644"
+      register: node_base_keepalived_conf
+
+    - name: Give keepalived's configuration its SELinux type
+      ansible.builtin.command:
+        argv: [restorecon, -v, /etc/keepalived/keepalived.conf]
+      register: node_base_keepalived_restorecon
+      changed_when: node_base_keepalived_restorecon.stdout | length > 0
+
+    # Started before RKE2 on a new server: its etcd check fails, so it
+    # stays BACKUP or FAULT until its member is healthy.
+    # The reconcile's unit loaded first: keepalived's notify starts it.
+    - name: Enable and start keepalived
+      ansible.builtin.systemd_service:
+        name: keepalived.service
+        enabled: true
+        state: started
+        daemon_reload: "{{ node_base_vpn_address_units is changed }}"
+      register: node_base_keepalived_started
+
+    # A reload, not a restart: a restart would hand MASTER to another
+    # server and back for nothing.
+    - name: Reload keepalived's changed configuration
+      ansible.builtin.systemd_service:
+        name: keepalived.service
+        state: reloaded
+      when: node_base_keepalived_conf is changed and node_base_keepalived_started is not changed
+
+    - name: Enable and start the reconcile's timer
+      ansible.builtin.systemd_service:
+        name: mainbus-vpn-address.timer
+        enabled: true
+        state: started
+        daemon_reload: "{{ node_base_vpn_address_units is changed }}"
+# <<< The servers <<<

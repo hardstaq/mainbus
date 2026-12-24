@@ -1,0 +1,13 @@
+---
+# Judgement of tasks/main.yml, separate so tests/node_base/judgements.yml can
+# feed it fixtures. Each register holds two lines: machine ID, boot ID.
+node_reboot_ids_before: "{{ node_reboot_before.stdout_lines | default([]) }}"
+node_reboot_ids_after: "{{ node_reboot_after.stdout_lines | default([]) }}"
+node_reboot_problems: >-
+  {{ ['could not read the machine and boot ID before and after the reboot']
+       if node_reboot_ids_before | length != 2 or node_reboot_ids_after | length != 2 else
+     (['machine ID changed from ' ~ node_reboot_ids_before[0] ~ ' to ' ~ node_reboot_ids_after[0]
+       ~ ': another machine answers at this address (recreated by a second run?)']
+        if node_reboot_ids_before[0] != node_reboot_ids_after[0] else [])
+     + (['boot ID unchanged: the node did not reboot']
+        if node_reboot_ids_before[1] == node_reboot_ids_after[1] else []) }}

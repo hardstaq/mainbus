@@ -1,0 +1,17 @@
+---
+- name: Install RKE2, one server at a time
+  hosts: rke2_servers
+  gather_facts: true
+  serial: 1
+  # Fail fast: a server that fails to install, join or come back from a
+  # restart (rke2_server tasks/restart.yml) stops the run before the next.
+  any_errors_fatal: true
+  max_fail_percentage: 0
+  roles:
+    - rke2_server
+
+- name: Fetch the kubeconfig and check the cluster through the API endpoint
+  hosts: hypervisor
+  gather_facts: false
+  roles:
+    - kubeconfig

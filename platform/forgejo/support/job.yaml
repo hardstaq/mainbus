@@ -1,0 +1,152 @@
+---
+# Creates and converges the support organisation mainbus-support, its
+# repository support, labels, issue forms, README and first wiki page
+# (ADR-0025) through Forgejo's API: bootstrap.sh, idempotent. README.md,
+# "Support organisation".
+#
+# When it runs: once, and again whenever its content changes. The files reach
+# it through ConfigMaps whose names carry a hash of their content
+# (kustomization.yaml), so a change to any file changes this Job's pod
+# template. A Job's template is immutable; with force, Flux deletes the Job
+# and creates it again instead of failing on the immutable field, and the new
+# Job runs. Unchanged content leaves the finished Job in place, and nothing
+# runs. No ttlSecondsAfterFinished: Flux would re-create a collected Job at
+# every reconcile. To run it by hand (after an edit in Forgejo that Git
+# should revert): delete the Job; Flux re-creates it at the next reconcile.
+#
+# The files name the fallback mail as @SUPPORT_EMAIL@, which bootstrap.sh
+# replaces with SUPPORT_EMAIL (below; environment.yml support.email): the
+# files stay the same in every installation and carry no Flux variable, and
+# a new address changes this template, so the Job runs again.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: forgejo-support-bootstrap
+  annotations:
+    kustomize.toolkit.fluxcd.io/force: enabled
+spec:
+  # The script waits up to 10 minutes for Forgejo itself; retries cover a
+  # Forgejo restart in the middle of a run. Ends before the Flux
+  # Kustomization's timeout (clusters/<env>/forgejo-support.yaml).
+  backoffLimit: 2
+  activeDeadlineSeconds: 840
+  template:
+    spec:
+      restartPolicy: Never
+      # It talks to Forgejo only, never to the Kubernetes API.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The rootless image's user. fsGroup lets that user read the admin
+      # Secret's files (mode 0440 below).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bootstrap
+          # Forgejo's own image, the chart's (releases/<version>.yaml,
+          # git.forgejo.image): bash and curl, no extra image to pin.
+          # mainbus test checks it.
+          # yamllint disable-line rule:line-length
+          image: code.forgejo.org/forgejo/forgejo:15.0.12-rootless@sha256:b670d7724274e1d5c7801b76017b7267e6e5432aa4fe8bed49f781d09476b9dd
+          command: [bash, /etc/support/script/bootstrap.sh]
+          env:
+            # The chart's HTTP Service in this namespace, without TLS:
+            # nothing leaves the namespace.
+            - name: FORGEJO_URL
+              value: http://forgejo-http:3000
+            - name: ORG
+              value: mainbus-support
+            - name: ORG_FULL_NAME
+              value: MainBus support
+            - name: ORG_DESCRIPTION
+              value: Support for this installation, run by Hardstaq. Open a ticket in the repository support.
+            # Invisible from outside, visible to every signed-in user.
+            - name: ORG_VISIBILITY
+              value: limited
+            - name: REPO
+              value: support
+            - name: REPO_DESCRIPTION
+              value: Tickets for the operator. Every user can read them, so never put secrets in a ticket.
+            # The quota group without limit (../README.md, "Limits"); the
+            # customer objects Job puts the operator's own owners in it too.
+            - name: QUOTA_GROUP
+              value: mainbus-unlimited
+            - name: ADMIN_DIR
+              value: /run/secrets/forgejo-admin
+            - name: SETTINGS_DIR
+              value: /etc/support/settings
+            - name: REPO_DIR
+              value: /etc/support/repo
+            # The fallback mail (ADR-0025), written into the files for
+            # @SUPPORT_EMAIL@.
+            - name: SUPPORT_EMAIL
+              value: ${support_email}
+          volumeMounts:
+            - name: script
+              mountPath: /etc/support/script
+              readOnly: true
+            - name: settings
+              mountPath: /etc/support/settings
+              readOnly: true
+            - name: repo
+              mountPath: /etc/support/repo
+              readOnly: true
+            - name: admin
+              mountPath: /run/secrets/forgejo-admin
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: ${sizing_forgejo_support_bootstrap_requests_cpu:=10m}
+              memory: ${sizing_forgejo_support_bootstrap_requests_memory:=32Mi}
+            limits:
+              memory: ${sizing_forgejo_support_bootstrap_limits_memory:=64Mi}
+      volumes:
+        - name: script
+          configMap:
+            name: forgejo-support-script
+        - name: settings
+          configMap:
+            name: forgejo-support-settings
+        # The repository's files at their paths in the repository: the script
+        # pushes this tree as it is.
+        - name: repo
+          configMap:
+            name: forgejo-support-repo
+            items:
+              - key: README.md
+                path: README.md
+              - key: config.yaml
+                path: .forgejo/issue_template/config.yaml
+              - key: incident.yaml
+                path: .forgejo/issue_template/incident.yaml
+              - key: request.yaml
+                path: .forgejo/issue_template/request.yaml
+              - key: question.yaml
+                path: .forgejo/issue_template/question.yaml
+        # The chart's admin Secret (gitea.admin.existingSecret): the local
+        # break-glass administrator mainbus-admin, whose password the chart
+        # keeps equal to this Secret at every Forgejo start.
+        - name: admin
+          secret:
+            secretName: forgejo-admin
+            defaultMode: 288  # 0440
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi

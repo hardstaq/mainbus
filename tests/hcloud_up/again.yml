@@ -1,0 +1,16 @@
+---
+# One step of the first mainbus up run again (cases.yml): it passes, and
+# writes nothing to Hetzner.
+- name: Run the step again, {{ step }}
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: "{{ step }} again"
+    run_playbook: "{{ step }}"
+
+- name: The step again passes and writes nothing, {{ step }}
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes == []
+    fail_msg: "{{ step }}: rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true

@@ -1,0 +1,65 @@
+---
+# The tenant settings Job (platform/authentik/support) reads and sets authentik's
+# system settings with its own service account, which may do that and
+# nothing else. The token's key comes from the worker's environment
+# (MAINBUS_TENANT_SETTINGS_TOKEN, Secret authentik-tenant-settings); the Job
+# mounts the same Secret, in the same namespace.
+#
+# A service account, not a person: ADR-0024's rule is that no human authentik
+# user is created by automation, and MainBus's own jobs may have service
+# accounts declared here, with the least permission.
+# The Job calls only GET and PATCH /api/v3/admin/settings/, which authentik
+# 2026.8.4 and 2026.11.0 guard with the global permissions
+# view_system_settings (GET) and edit_system_settings (PATCH):
+# SettingsView.get_permissions in authentik/tenants/api/settings.py (2026.8)
+# and authentik/admin/api/settings.py (2026.11, where the settings moved when
+# multi-tenancy was removed); the codenames are SystemPermission's,
+# authentik/rbac/models.py, unchanged. No object permission and no admin
+# interface access is involved (HasPermission, authentik/rbac/permissions.py).
+#
+# What edit_system_settings allows is every field of that endpoint, not only
+# the three the Job sets (footer links, impersonation, base URL): the footer links, impersonation, the base URL, what
+# users may change about themselves, token defaults, event retention, flags
+# (SettingsSerializer). It cannot create or change users, groups, roles,
+# tokens, flows or brands. The token is in a platform Secret.
+version: 1
+metadata:
+  name: MainBus - Tenant settings token
+  labels:
+    blueprints.goauthentik.io/description: >-
+      Service account and API token of the tenant settings Job (system
+      settings only). Managed in Git (platform/authentik/blueprints);
+      changes made in the UI are reverted.
+entries:
+  - model: authentik_rbac.role
+    id: role
+    identifiers:
+      name: mainbus-tenant-settings
+    attrs:
+      permissions:
+        - authentik_rbac.view_system_settings
+        - authentik_rbac.edit_system_settings
+  # As in vpn-leavers.yaml: type service_account (no password, no user
+  # interface), authentik's own service account path, groups pinned empty
+  # and the role held directly, set again on every apply.
+  - model: authentik_core.user
+    id: user
+    identifiers:
+      username: mainbus-tenant-settings
+    attrs:
+      name: MainBus tenant settings job
+      type: service_account
+      path: goauthentik.io/service-accounts
+      groups: []
+      roles:
+        - !KeyOf role
+  - model: authentik_core.token
+    state: present
+    identifiers:
+      identifier: mainbus-tenant-settings
+    attrs:
+      user: !KeyOf user
+      intent: api
+      key: !Env MAINBUS_TENANT_SETTINGS_TOKEN
+      expiring: false
+      description: Tenant settings Job (platform/authentik/support), system settings only

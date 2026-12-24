@@ -1,0 +1,74 @@
+---
+# The etcd drill, before the snapshot
+# (https://docs.hardstaq.com/mainbus/drills.html#etcd-rke2-cluster-reset-restore): the cluster
+# healthy, every kubelet on the systemd cgroup driver, no PITR copy left (its objects would come back older), the state
+# an etcd restore would put back read (files/fingerprint.sh), and the
+# marker created. On the workstation.
+
+- name: Check the cluster before the etcd drill
+  ansible.builtin.include_tasks: health.yml
+  vars:
+    release_drill_health_why: before the etcd drill
+    release_drill_health_timeout: 600
+
+- name: Check every kubelet's cgroup driver before the etcd drill
+  ansible.builtin.include_tasks: etcd_kubelets.yml
+  vars:
+    release_drill_etcd_kubelets_why: before the etcd drill
+
+- name: Look for a recovered copy of the PITR drill
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} get clusters.postgresql.cnpg.io --all-namespaces
+      -l {{ release_drill_label }} -o name
+  register: release_drill_etcd_leftovers
+  changed_when: false
+
+- name: Check that no drill object is left
+  ansible.builtin.assert:
+    that: release_drill_etcd_leftovers.stdout | trim | length == 0
+    fail_msg: >-
+      A drill's Cluster is still there ({{ release_drill_etcd_leftovers.stdout | trim }}): an etcd
+      restore would bring it back as it was at the snapshot. mainbus drill --drill pitr removes it first.
+    quiet: true
+
+- name: Remove a marker an earlier etcd drill left
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} delete namespace -l {{ release_drill_label }}=etcd-restore
+      --ignore-not-found --wait --timeout=300s
+  register: release_drill_etcd_old_marker
+  changed_when: "'deleted' in release_drill_etcd_old_marker.stdout"
+
+- name: Create the marker, ConfigMap {{ release_drill_etcd_marker }}
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} apply --server-side
+      --field-manager={{ release_drill_field_manager }} -f -
+    stdin: "{{ release_drill_manifest | to_json }}"
+  vars:
+    release_drill_manifest:
+      apiVersion: v1
+      kind: List
+      items:
+        - apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ release_drill_etcd_namespace }}"
+            labels: {mainbus.hardstaq.com/drill: etcd-restore}
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: "{{ release_drill_etcd_marker }}"
+            namespace: "{{ release_drill_etcd_namespace }}"
+            labels: {mainbus.hardstaq.com/drill: etcd-restore}
+          data:
+            value: "{{ release_drill_etcd_marker_value }}"
+  changed_when: true
+
+- name: Read what a restore would put back, before the snapshot
+  ansible.builtin.script:
+    cmd: >-
+      fingerprint.sh {{ release_drill_cnpg_namespace }} {{ release_drill_cnpg_name }} {{ release_drill_kubectl }}
+  register: release_drill_etcd_before_cmd
+  changed_when: false

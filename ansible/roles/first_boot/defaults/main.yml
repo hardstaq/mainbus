@@ -1,0 +1,5 @@
+---
+# The node whose first-boot script is rendered: its hostname. The caller
+# names it (libvirt_vm for a VM, hcloud_nodes for a Hetzner server); the
+# script is rendered on the controller, not on the node.
+first_boot_node: ""

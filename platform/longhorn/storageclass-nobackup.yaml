@@ -1,0 +1,44 @@
+---
+# Longhorn without backups (ADR-0031, README.md): for what can
+# be rebuilt or has its own backup (monitoring, Mail Relay's queue, the platform database,
+# which Barman archives, CDI's scratch space) and for customers who opt out.
+# The parameters of the chart's default class longhorn as Longhorn 1.12.1's
+# chart renders it with helmrelease.yaml's values (helm template; 1.12.2's
+# renders the same), without its
+# recurringJobSelector and numberOfReplicas: a volume of this class joins
+# no recurring job group, so neither backup job ever backs it up.
+#
+# No numberOfReplicas: Flux substitutes after kustomize has dropped the
+# quotes, so "${storage_replicas}" would arrive as a number and the class
+# would be refused. A class without it gets Longhorn's default-replica-count,
+# which helmrelease.yaml sets to the same ${storage_replicas}
+# (../vms/instance/storageclass.yaml says the same).
+#
+# A StorageClass's parameters cannot change once created; a change here
+# needs the class deleted (volumes keep theirs). Here, not in backup/, so
+# that every Kustomization with state, all after longhorn, finds it.
+#
+# The annotation is metadata, so it changes on a live class: CDI's
+# host-assisted copy for DataVolume clones into this class, as for longhorn
+# (../helmrelease.yaml, persistence.annotations, has the reason): with the
+# VolumeSnapshotClass longhorn-offsite CDI would otherwise clone through a
+# backup to the store and a restore.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: longhorn-nobackup
+  annotations:
+    cdi.kubevirt.io/clone-strategy: copy
+provisioner: driver.longhorn.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  staleReplicaTimeout: "30"
+  fromBackup: ""
+  fsType: ext4
+  dataLocality: disabled
+  unmapMarkSnapChainRemoved: ignored
+  disableRevisionCounter: "true"
+  dataEngine: v1
+  backupTargetName: default

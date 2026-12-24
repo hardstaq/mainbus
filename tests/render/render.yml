@@ -1,0 +1,815 @@
+---
+# Renders every template with an environment's values, without libvirt
+# or VMs, so CI catches broken XML, YAML or shell before anything is run.
+# Run with `mainbus test` on the libvirt sample (examples/, tests/README.md
+# "The samples"), as the first of its nodes; tests/render/validate.py checks
+# the output. mainbus test also renders examples/environments/hcloud-sample
+# (Hetzner Cloud, ADR-0038) into out/hcloud-sample and
+# examples/environments/aws-sample (AWS, ADR-0046) into out/aws-sample:
+# there the libvirt templates are skipped.
+- name: Render every template offline
+  hosts: localhost
+  gather_facts: false
+  # Templates rendered by lookup do not load their role's variables.
+  vars_files:
+    - ../../ansible/roles/cluster_access/defaults/main.yml
+    - ../../ansible/roles/cluster_access/vars/main.yml
+    - ../../ansible/roles/node_firewall/defaults/main.yml
+    - ../../ansible/roles/backup_store_vm/defaults/main.yml
+    - ../../ansible/roles/rke2_server/defaults/main.yml
+    - ../../ansible/roles/rke2_server/vars/main.yml
+    - ../../ansible/roles/node_base/defaults/main.yml
+    - ../../ansible/roles/node_base/vars/main.yml
+  vars:
+    render_out: "{{ playbook_dir }}/out"
+    render_roles: "{{ playbook_dir }}/../../ansible/roles"
+    render_node: "{{ groups['mainbus_nodes'] | first }}"
+    render_wrapper: "{{ render_roles }}/libvirt_vm/templates/combustion-fwcfg.sh.j2"
+    # The node's private interface as its facts would name it on Hetzner
+    # (CPX), for the node firewall's VRRP rule; unused on libvirt. On aws
+    # the instance's one network interface, as a Nitro instance's ENA names
+    # it (ens5), which holds mainbus_node_ip (ADR-0046, "VPN address").
+    render_private_interface: "{{ 'ens5' if mainbus_provider == 'aws' else 'enp7s0' }}"
+  tasks:
+    - name: Create the output directory
+      ansible.builtin.file:
+        path: "{{ render_out }}"
+        state: directory
+        mode: "0755"
+
+    - name: Render network.xml
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/libvirt_network/templates/network.xml.j2') }}"
+        dest: "{{ render_out }}/network.xml"
+        mode: "0644"
+      when: mainbus_provider == 'libvirt'
+
+    - name: Render pool.xml
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/libvirt_pool/templates/pool.xml.j2') }}"
+        dest: "{{ render_out }}/pool.xml"
+        mode: "0644"
+      when: mainbus_provider == 'libvirt'
+
+    # Once, for the script itself, the wrapper and the domain XML: through
+    # the role first_boot, as libvirt_vm and hcloud_nodes render it.
+    - name: Render the Combustion script once
+      ansible.builtin.include_role:
+        name: first_boot
+      vars:
+        first_boot_node: "{{ render_node }}"
+      when: mainbus_provider == 'libvirt'
+
+    - name: Take the Combustion script
+      ansible.builtin.set_fact:
+        render_combustion: "{{ first_boot_script }}"
+      when: mainbus_provider == 'libvirt'
+
+    - name: Render the Combustion script
+      ansible.builtin.copy:
+        content: "{{ render_combustion }}"
+        dest: "{{ render_out }}/combustion.sh"
+        mode: "0644"
+      when: mainbus_provider == 'libvirt'
+
+    - name: Render the fw_cfg wrapper around the Combustion script
+      vars:
+        libvirt_vm_node: "{{ render_node }}"
+        libvirt_vm_combustion_payload: "{{ render_combustion }}"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_wrapper) }}"
+        dest: "{{ render_out }}/combustion-fwcfg.sh"
+        mode: "0644"
+      when: mainbus_provider == 'libvirt'
+
+    - name: Render domain.xml with the wrapper embedded
+      vars:
+        libvirt_vm_node: "{{ render_node }}"
+        libvirt_vm_combustion_payload: "{{ render_combustion }}"
+        libvirt_vm_combustion: >-
+          {{ lookup('ansible.builtin.template', render_wrapper) }}
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/libvirt_vm/templates/domain.xml.j2') }}"
+        dest: "{{ render_out }}/domain.xml"
+        mode: "0644"
+      when: mainbus_provider == 'libvirt'
+
+    # On hcloud the same first-boot script reaches each server on its seed
+    # Volume, which hcloud_nodes writes in the rescue system with
+    # seed.sh.j2 (ADR-0038, "Servers, image and first boot"). The Volumes'
+    # devices as Hetzner names them (scsi-0HC_Volume_<id>). The script as a
+    # task variable, rendered per server: first_boot's fact, set above on
+    # libvirt only, would take precedence.
+    - name: Render each server's seed script
+      vars:
+        hcloud_nodes_node: "{{ item }}"
+        first_boot_node: "{{ item }}"
+        first_boot_script: >-
+          {{ lookup('ansible.builtin.template', render_roles ~ '/first_boot/templates/combustion.sh.j2') }}
+        render_volume: "/dev/disk/by-id/scsi-0HC_Volume_{{ 100 + groups['mainbus_nodes'].index(item) }}"
+        hcloud_nodes_devices:
+          data: "{{ render_volume }}1"
+          images: "{{ render_volume }}2"
+          seed: "{{ render_volume }}3"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/hcloud_nodes/templates/seed.sh.j2') }}"
+        dest: "{{ render_out }}/{{ item }}-seed.sh"
+        mode: "0644"
+      loop: "{{ groups['mainbus_nodes'] }}"
+      when: mainbus_provider == 'hcloud'
+
+    # On aws the same first-boot script reaches each instance on its seed
+    # volume, an ext4 labelled combustion with the script as
+    # combustion/script, which aws_nodes builds and uploads (ADR-0046,
+    # "Servers, image and first boot"); after the first boot it formats the
+    # data and images volumes over SSH with format.sh, by their NVMe by-id
+    # paths (volume ids made up here, one per node and volume).
+    - name: Render each instance's seed script and its format script
+      vars:
+        aws_nodes_node: "{{ item.0 }}"
+        first_boot_node: "{{ item.0 }}"
+        first_boot_script: >-
+          {{ lookup('ansible.builtin.template', render_roles ~ '/first_boot/templates/combustion.sh.j2') }}
+        render_index: "{{ groups['mainbus_nodes'].index(item.0) }}"
+        render_by_id: /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol0a1b2c3d4e5f6
+        aws_nodes_data_path: "{{ render_by_id }}{{ '%04d' | format(render_index | int * 2 + 1) }}"
+        aws_nodes_images_path: "{{ render_by_id }}{{ '%04d' | format(render_index | int * 2 + 2) }}"
+      ansible.builtin.copy:
+        content: >-
+          {{ first_boot_script if item.1 == 'combustion.sh'
+             else lookup('ansible.builtin.template', render_roles ~ '/aws_nodes/templates/format.sh.j2') }}
+        dest: "{{ render_out }}/{{ item.0 }}-{{ item.1 }}"
+        mode: "0644"
+      loop: "{{ groups['mainbus_nodes'] | product(['combustion.sh', 'format.sh']) | list }}"
+      loop_control:
+        label: "{{ item.0 }}-{{ item.1 }}"
+      when: mainbus_provider == 'aws'
+
+    # The backup store VM (ADR-0031): its first-boot script and
+    # its domain, which teardown must never select as a node.
+    - name: Render the backup store VM's Combustion script once
+      ansible.builtin.set_fact:
+        render_backup_store_combustion: >-
+          {{ lookup('ansible.builtin.template', render_roles ~ '/backup_store_vm/templates/combustion.sh.j2') }}
+      when: mainbus_provider == 'libvirt'
+
+    - name: Render the backup store VM's Combustion script and domain
+      vars:
+        backup_store_vm_combustion_payload: "{{ render_backup_store_combustion }}"
+        backup_store_vm_combustion: >-
+          {{ lookup('ansible.builtin.template', render_roles ~ '/backup_store_vm/templates/combustion-fwcfg.sh.j2') }}
+      ansible.builtin.copy:
+        content: "{{ item.content }}"
+        dest: "{{ render_out }}/{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - {dest: backup-store-combustion.sh, content: "{{ render_backup_store_combustion }}"}
+        - {dest: backup-store-combustion-fwcfg.sh, content: "{{ backup_store_vm_combustion }}"}
+        - dest: backup-store-domain.xml
+          content: "{{ lookup('ansible.builtin.template', render_roles ~ '/backup_store_vm/templates/domain.xml.j2') }}"
+      loop_control:
+        label: "{{ item.dest }}"
+      when: mainbus_provider == 'libvirt'
+
+    # As each server: its two addresses, and whether it is the first (the
+    # join address is the role's own, vars/main.yml).
+    - name: Render the RKE2 config of the first and a joining server
+      vars:
+        ansible_host: "{{ hostvars[item].ansible_host }}"
+        mainbus_node_ip: "{{ hostvars[item].mainbus_node_ip }}"
+        rke2_server_is_first: "{{ item == groups['rke2_servers'] | first }}"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/rke2_server/templates/config.yaml.j2') }}"
+        dest: "{{ render_out }}/rke2-config-{{ item }}.yaml"
+        mode: "0644"
+      loop: "{{ groups['rke2_servers'][:2] }}"
+
+    - name: Render the RKE2 drop-in for non-root block devices
+      vars:
+        render_template: "{{ render_roles }}/rke2_server/templates/nonroot-devices.yaml.j2"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_template) }}"
+        dest: "{{ render_out }}/rke2-nonroot-devices.yaml"
+        mode: "0644"
+
+    - name: Render the RKE2 drop-in for the VPN pod's forwarding sysctl
+      vars:
+        render_template: "{{ render_roles }}/rke2_server/templates/ip-forward.yaml.j2"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_template) }}"
+        dest: "{{ render_out }}/rke2-ip-forward.yaml"
+        mode: "0644"
+
+    - name: Render the RKE2 drop-in for the kubelet's image garbage collection
+      vars:
+        render_template: "{{ render_roles }}/rke2_server/templates/image-gc.yaml.j2"
+        render_rke2_vars: >-
+          {{ lookup('ansible.builtin.file', render_roles ~ '/rke2_server/vars/main.yml') | from_yaml }}
+        rke2_server_image_gc_high: "{{ render_rke2_vars.rke2_server_image_gc_high }}"
+        rke2_server_image_gc_low: "{{ render_rke2_vars.rke2_server_image_gc_low }}"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_template) }}"
+        dest: "{{ render_out }}/rke2-image-gc.yaml"
+        mode: "0644"
+
+    # With the environment's kubelet section (mainbus_kubelet), and its
+    # judgement of the sample against the libvirt section's node size.
+    - name: Render the RKE2 drop-in for the kubelet's reservations and memory eviction
+      vars:
+        render_template: "{{ render_roles }}/rke2_server/templates/kubelet-reserves.yaml.j2"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_template) }}"
+        dest: "{{ render_out }}/rke2-kubelet-reserves.yaml"
+        mode: "0644"
+
+    - name: Write what the sample's kubelet section takes off a node, and its problems
+      ansible.builtin.copy:
+        content: >-
+          {{ {'reserved': rke2_server_kubelet_reserved_total, 'problems': mainbus_kubelet_problems} | to_json }}
+        dest: "{{ render_out }}/rke2-kubelet-reserves-judged.json"
+        mode: "0644"
+
+    - name: Render the kubelet's graceful shutdown drop-in and logind's limit
+      vars:
+        render_rke2_defaults: >-
+          {{ lookup('ansible.builtin.file', render_roles ~ '/rke2_server/defaults/main.yml') | from_yaml }}
+        rke2_server_shutdown_grace_by_priority: "{{ render_rke2_defaults.rke2_server_shutdown_grace_by_priority }}"
+        rke2_server_shutdown_grace_total: >-
+          {{ rke2_server_shutdown_grace_by_priority | map(attribute='seconds') | map('int') | sum }}
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/rke2_server/templates/' ~ item.src) }}"
+        dest: "{{ render_out }}/{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - {src: kubelet-shutdown.conf.j2, dest: rke2-kubelet-shutdown.conf}
+        - {src: logind-shutdown.conf.j2, dest: rke2-logind-shutdown.conf}
+
+    - name: Render the kubelet's ID range per user namespace
+      vars:
+        render_rke2_vars: >-
+          {{ lookup('ansible.builtin.file', render_roles ~ '/rke2_server/vars/main.yml') | from_yaml }}
+        rke2_server_userns_ids_per_pod: "{{ render_rke2_vars.rke2_server_userns_ids_per_pod }}"
+        render_template: "{{ render_roles }}/rke2_server/templates/kubelet-userns.conf.j2"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_template) }}"
+        dest: "{{ render_out }}/rke2-kubelet-userns.conf"
+        mode: "0644"
+
+    # node_base's recovery files (tasks/recovery.yml), with node_recovery as
+    # the environment says and with it on and off.
+    - name: Render the node's hung task settings and watchdog drop-in
+      vars:
+        node_base_recovery: "{{ item.1 if item.1 != 'env' else (mainbus_node_recovery | bool) }}"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/node_base/templates/' ~ item.0.src) }}"
+        dest: "{{ render_out }}/node-recovery-{{ item.1 }}-{{ item.0.dest }}"
+        mode: "0644"
+      loop: >-
+        {{ [{'src': 'mainbus-node-recovery.sysctl.conf.j2', 'dest': 'sysctl.conf'},
+            {'src': 'mainbus-watchdog.conf.j2', 'dest': 'watchdog.conf'}] | product(['env', true, false]) | list }}
+      loop_control:
+        label: "{{ item.0.dest }} {{ item.1 }}"
+
+    # rke2-canal's values with pod traffic encryption on, and as an
+    # environment that turned it off again keeps them (none is written for
+    # one that never had it).
+    - name: Render the pod network's settings, encrypted and not
+      vars:
+        mainbus_pod_traffic_encryption: "{{ item == 'wireguard' }}"
+        render_template: "{{ render_roles }}/rke2_server/templates/canal-config.yaml.j2"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_template) }}"
+        dest: "{{ render_out }}/rke2-canal-{{ item }}.yaml"
+        mode: "0644"
+      loop: [wireguard, vxlan]
+
+    - name: Render the pods' resolv.conf
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/rke2_server/templates/resolv.conf.j2') }}"
+        dest: "{{ render_out }}/rke2-resolv.conf"
+        mode: "0644"
+      when: mainbus_pod_nameservers | default([]) | length > 0
+
+    # The registry account as rke2_server reads it from its generated secret.
+    - name: Render the registry configuration
+      vars:
+        rke2_server_registry_account: {username: mainbus-images, password: RENDERPASSWORD}
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/rke2_server/templates/registries.yaml.j2') }}"
+        dest: "{{ render_out }}/rke2-registries.yaml"
+        mode: "0644"
+
+    - name: Generate throwaway deploy keys for the Flux secrets
+      ansible.builtin.command:
+        cmd: ssh-keygen -q -t ed25519 -N '' -C render-test -f {{ render_out }}/{{ item }}
+        creates: "{{ render_out }}/{{ item }}"
+      loop: [flux-deploy-key, flux-code-key]
+
+    - name: Render the environment's ConfigMap, the Flux sync secrets and FluxInstance
+      vars:
+        mainbus_flux_deploy_key: "{{ render_out }}/flux-deploy-key"
+        mainbus_flux_code_key: "{{ render_out }}/flux-code-key"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/flux/templates/' ~ item ~ '.j2') }}"
+        dest: "{{ render_out }}/{{ item }}"
+        mode: "0600"
+      loop:
+        - mainbus-environment.yaml
+        - flux-sync-secret.yaml
+        - flux-instance.yaml
+
+    # Shaped like age-keygen output; not a usable key, and CI has no age.
+    - name: Write a fake age key for the SOPS key secret
+      ansible.builtin.copy:
+        content: |
+          # created: 2026-01-01T00:00:00Z
+          # public key: age1renderrenderrenderrenderrenderrenderrenderrenderrenderrend
+          AGE-SECRET-KEY-1{{ ('RENDERTEST' * 6)[:58] }}
+        dest: "{{ render_out }}/age.key"
+        mode: "0600"
+
+    - name: Render the SOPS key secret
+      vars:
+        mainbus_age_key: "{{ render_out }}/age.key"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/flux/templates/sops-age-secret.yaml.j2') }}"
+        dest: "{{ render_out }}/sops-age-secret.yaml"
+        mode: "0600"
+
+    - name: Render the nodes' /etc/hosts block for the platform names
+      ansible.builtin.copy:
+        content: "{{ mainbus_node_hosts_block }}\n"
+        dest: "{{ render_out }}/node-hosts-block.txt"
+        mode: "0644"
+
+    # >>> Cluster access through authentik (ADR-0017) >>>
+    # A throwaway self-signed CA in place of mainbus-ca, which only exists in
+    # a running cluster.
+    - name: Generate a throwaway CA for the authentication configuration
+      ansible.builtin.command:
+        cmd: >-
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes
+          -days 1 -subj /CN=render-test -keyout {{ render_out }}/test-ca.key -out {{ render_out }}/test-ca.crt
+        creates: "{{ render_out }}/test-ca.crt"
+
+    - name: Render the API server's authentication configuration and the RKE2 drop-in
+      vars:
+        cluster_access_ca: "{{ lookup('ansible.builtin.file', render_out ~ '/test-ca.crt') }}"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/cluster_access/templates/' ~ item ~ '.j2') }}"
+        dest: "{{ render_out }}/{{ item }}"
+        mode: "0644"
+      loop:
+        - authentication-config.yaml
+        - rke2-cluster-access.yaml
+
+    # What rke2_server writes before RKE2's first start (first_start.yml).
+    - name: Render the authentication configuration of the first start
+      vars:
+        render_template: "{{ render_roles }}/cluster_access/templates/authentication-config-empty.yaml.j2"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_template) }}"
+        dest: "{{ render_out }}/authentication-config-empty.yaml"
+        mode: "0644"
+    # <<< Cluster access <<<
+
+    # >>> Node firewall (ADR-0028) >>>
+    # The same ruleset on every node; validate.py loads it into a private
+    # network namespace and checks who reaches what.
+    - name: Render the node firewall, its unit and the RKE2 drop-in that needs it
+      vars:
+        node_firewall_private_interface: "{{ render_private_interface }}"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/node_firewall/templates/' ~ item ~ '.j2') }}"
+        dest: "{{ render_out }}/{{ item }}"
+        mode: "0644"
+      loop:
+        - firewall.nft
+        - mainbus-firewall.service
+        - rke2-server-firewall.conf
+
+    # Where the run checks the API from the controller (defaults/main.yml):
+    # on hcloud the Load Balancer alone. localhost has no ansible_host, so
+    # its name stands for the node's own address.
+    - name: Render where the node firewall checks the API
+      ansible.builtin.copy:
+        content: "{{ node_firewall_api_targets | to_json }}\n"
+        dest: "{{ render_out }}/firewall-api-targets.json"
+        mode: "0644"
+
+    - name: Render the node firewall with pod traffic encryption on
+      vars:
+        mainbus_pod_traffic_encryption: true
+        node_firewall_private_interface: "{{ render_private_interface }}"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/node_firewall/templates/firewall.nft.j2') }}"
+        dest: "{{ render_out }}/firewall-wireguard.nft"
+        mode: "0644"
+
+    # On hcloud and aws also with operator_sources restricted to one
+    # operator, as once the operator has a fixed address: then the Load
+    # Balancer, which is no operator, no longer reaches SSH on the nodes.
+    - name: Render the node firewall with restricted operator sources
+      vars:
+        node_firewall_operator_sources: [198.51.100.7/32]
+        node_firewall_private_interface: "{{ render_private_interface }}"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/node_firewall/templates/firewall.nft.j2') }}"
+        dest: "{{ render_out }}/firewall-restricted.nft"
+        mode: "0644"
+      when: mainbus_provider in ['hcloud', 'aws']
+    # <<< Node firewall <<<
+
+    # >>> The VPN address and the private interface on hcloud (node_base,
+    # ADR-0038 "Addresses") >>>
+    # For each server; the private NIC as a Hetzner CPX server shows it.
+    - name: Render node_base's hcloud files for each server
+      vars:
+        node_base_node: "{{ item.0 }}"
+        mainbus_node_ip: "{{ hostvars[item.0].mainbus_node_ip }}"
+        node_base_private_nic:
+          device: "{{ render_private_interface }}"
+          macaddress: "86:00:00:00:00:0{{ groups['rke2_servers'].index(item.0) + 1 }}"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/node_base/templates/' ~ item.1 ~ '.j2') }}"
+        dest: "{{ render_out }}/{{ item.0 }}-{{ item.1 }}"
+        mode: "0644"
+      loop: "{{ groups['rke2_servers'] | product(['keepalived.conf', 'mainbus-private.nmconnection',
+             'mainbus-vpn-address.conf', 'mainbus-addresses.service', 'mainbus-vpn-address.service',
+             'mainbus-vpn-address.timer']) | list }}"
+      loop_control:
+        label: "{{ item.0 }}-{{ item.1 }}"
+      when: mainbus_provider == 'hcloud'
+
+    # On aws (node_base tasks/aws.yml; ADR-0046, "VPN address"): keepalived
+    # on the instance's one network interface, the floating private address
+    # on lo, and the reconcile's configuration, with no token (the nodes
+    # sign with their instance profile's role).
+    - name: Render node_base's aws files for each node
+      vars:
+        node_base_node: "{{ item.0 }}"
+        mainbus_node_ip: "{{ hostvars[item.0].mainbus_node_ip }}"
+        node_base_keepalived_interface: "{{ render_private_interface }}"
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/node_base/templates/' ~ item.1 ~ '.j2') }}"
+        dest: "{{ render_out }}/{{ item.0 }}-{{ item.1 }}"
+        mode: "0644"
+      loop: "{{ groups['rke2_servers'] | product(['keepalived.conf', 'mainbus-vpn-address-aws.conf',
+             'mainbus-addresses.service', 'mainbus-vpn-address.service', 'mainbus-vpn-address.timer']) | list }}"
+      loop_control:
+        label: "{{ item.0 }}-{{ item.1 }}"
+      when: mainbus_provider == 'aws'
+    # <<< The VPN address <<<
+
+    - name: Render the kube-vip static pod
+      vars:
+        rke2_server_interface: eth0
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_roles ~ '/rke2_server/templates/kube-vip.yaml.j2') }}"
+        dest: "{{ render_out }}/kube-vip.yaml"
+        mode: "0644"
+      when: mainbus_provider == 'libvirt'
+
+# rke2_server's judgement on `crictl info` (vars/main.yml), on fixtures shaped
+# like containerd 2.x's output: the CRI configuration under config, this key
+# spelled as its JSON tag, device_ownership_from_security_context (unlike its
+# camelCase neighbours; read from the struct tags of containerd v2.3.5).
+# tests/render/validate.py checks the verdicts.
+- name: Judge the running containerd's non-root devices option offline
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/rke2_server/vars/main.yml
+  vars:
+    render_out: "{{ playbook_dir }}/out"
+    crictl_fixtures:
+      "on": {config: {device_ownership_from_security_context: true, enableSelinux: true}}
+      "off": {config: {device_ownership_from_security_context: false, enableSelinux: true}}
+      # A containerd that renamed the key must not read as "off" (a restart
+      # on every run) or as "on".
+      renamed: {config: {deviceOwnershipFromSecurityContext: true, enableSelinux: true}}
+  tasks:
+    - name: Judge each fixture, an error as error
+      ansible.builtin.include_tasks: judge_nonroot_devices.yml
+      loop: "{{ crictl_fixtures | dict2items }}"
+
+    - name: Write the verdicts
+      ansible.builtin.copy:
+        content: "{{ crictl_verdicts | to_json }}"
+        dest: "{{ render_out }}/rke2-nonroot-devices-verdicts.json"
+        mode: "0644"
+
+# rke2_server's judgement on the running kubelet's configz (vars/main.yml),
+# on fixtures shaped like the API server's answer: kubeletconfig, with
+# allowedUnsafeSysctls absent when empty (read on the lab).
+- name: Judge the running kubelet's allowed sysctls offline
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/rke2_server/vars/main.yml
+  vars:
+    render_out: "{{ playbook_dir }}/out"
+    configz_fixtures:
+      "on": {kubeletconfig: {allowedUnsafeSysctls: [net.ipv4.ip_forward], clusterDNS: [10.43.0.10]}}
+      other: {kubeletconfig: {allowedUnsafeSysctls: [kernel.msg*], clusterDNS: [10.43.0.10]}}
+      none: {kubeletconfig: {clusterDNS: [10.43.0.10]}}
+    image_gc_fixtures:
+      defaults: {kubeletconfig: {imageGCHighThresholdPercent: 85, imageGCLowThresholdPercent: 80}}
+      "on": {kubeletconfig: {imageGCHighThresholdPercent: 75, imageGCLowThresholdPercent: 65}}
+      high_only: {kubeletconfig: {imageGCHighThresholdPercent: 75, imageGCLowThresholdPercent: 80}}
+    reserves_on: >-
+      {{ rke2_server_kubelet_reserves_wanted
+         | combine({'evictionHard': rke2_server_eviction_hard
+                                    | combine({'nodefs.inodesFree': '0%', 'imagefs.inodesFree': '0%'}),
+                    'evictionMaxPodGracePeriod': rke2_server_eviction_max_pod_grace | int,
+                    'evictionPressureTransitionPeriod': '5m0s'}) }}
+    reserves_fixtures:
+      defaults: {kubeletconfig: {evictionHard: {imagefs.available: 5%, nodefs.available: 5%}}}
+      "on": {kubeletconfig: "{{ reserves_on }}"}
+      other_system:
+        kubeletconfig: "{{ reserves_on | combine({'systemReserved': {'cpu': '100m', 'memory': '256Mi'}}) }}"
+      other_hard: >-
+        {{ {'kubeletconfig': reserves_on
+            | combine({'evictionHard': reserves_on.evictionHard | combine({'memory.available': '100Mi'})})} }}
+      no_soft: {kubeletconfig: "{{ reserves_on | dict2items | rejectattr('key', 'eq', 'evictionSoft') | items2dict }}"}
+      max_grace_zero: {kubeletconfig: "{{ reserves_on | combine({'evictionMaxPodGracePeriod': 0}) }}"}
+    # The kubelet's default (absent, or 65536 as configz shows a default),
+    # the drop-in's (read in kind 1.36.4), another value.
+    userns_fixtures:
+      absent: {kubeletconfig: {clusterDNS: [10.43.0.10]}}
+      defaults: {kubeletconfig: {userNamespaces: {idsPerPod: 65536}}}
+      "on": {kubeletconfig: {userNamespaces: {idsPerPod: 131072}}}
+      more: {kubeletconfig: {userNamespaces: {idsPerPod: 262144}}}
+  tasks:
+    - name: Judge each fixture
+      ansible.builtin.set_fact:
+        configz_verdicts: >-
+          {{ configz_verdicts | default({}) | combine({item.key: rke2_server_ip_forward_running | bool}) }}
+      vars:
+        rke2_server_kubelet_configz: {rc: 0, stdout: "{{ item.value | to_json }}"}
+      loop: "{{ configz_fixtures | dict2items }}"
+
+    - name: Write the verdicts
+      ansible.builtin.copy:
+        content: "{{ configz_verdicts | to_json }}"
+        dest: "{{ render_out }}/rke2-ip-forward-verdicts.json"
+        mode: "0644"
+
+    # The image garbage collection thresholds: the kubelet's defaults (what
+    # configz shows without the drop-in), the drop-in's, and only one of them.
+    - name: Judge each image GC fixture
+      ansible.builtin.set_fact:
+        image_gc_verdicts: >-
+          {{ image_gc_verdicts | default({}) | combine({item.key: rke2_server_image_gc_running | bool}) }}
+      vars:
+        rke2_server_kubelet_configz: {rc: 0, stdout: "{{ item.value | to_json }}"}
+      loop: "{{ image_gc_fixtures | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Write the image GC verdicts
+      ansible.builtin.copy:
+        content: "{{ image_gc_verdicts | to_json }}"
+        dest: "{{ render_out }}/rke2-image-gc-verdicts.json"
+        mode: "0644"
+
+    # The reservations and memory eviction, with the sample's kubelet
+    # section: RKE2's defaults (what configz shows without the drop-in: the
+    # two disk signals only, no reservation), the drop-in's (with the
+    # signals the kubelet sets to 0 beside them, which are not compared), and
+    # one value off each.
+    - name: Judge each reservations fixture
+      ansible.builtin.set_fact:
+        reserves_verdicts: >-
+          {{ reserves_verdicts | default({}) | combine({item.key: rke2_server_kubelet_reserves_running | bool}) }}
+      vars:
+        rke2_server_kubelet_configz: {rc: 0, stdout: "{{ item.value | to_json }}"}
+      loop: "{{ reserves_fixtures | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Write the reservations verdicts
+      ansible.builtin.copy:
+        content: "{{ reserves_verdicts | to_json }}"
+        dest: "{{ render_out }}/rke2-kubelet-reserves-verdicts.json"
+        mode: "0644"
+
+    - name: Judge each user namespace fixture
+      ansible.builtin.set_fact:
+        userns_verdicts: >-
+          {{ userns_verdicts | default({}) | combine({item.key: rke2_server_userns_running | bool}) }}
+      vars:
+        rke2_server_kubelet_configz: {rc: 0, stdout: "{{ item.value | to_json }}"}
+      loop: "{{ userns_fixtures | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Write the user namespace verdicts
+      ansible.builtin.copy:
+        content: "{{ userns_verdicts | to_json }}"
+        dest: "{{ render_out }}/rke2-userns-verdicts.json"
+        mode: "0644"
+
+# rke2_server's judgements of graceful node shutdown (vars/main.yml): the
+# running kubelet's table in configz (absent when empty, as for
+# allowedUnsafeSysctls), logind's limit as busctl prints it, and the locks
+# as `systemd-inhibit --list --no-legend` prints them (systemd 256, its
+# columns WHO UID USER PID COMM WHAT WHY MODE).
+- name: Judge graceful node shutdown offline
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/rke2_server/defaults/main.yml
+    - ../../ansible/roles/rke2_server/vars/main.yml
+  vars:
+    render_out: "{{ playbook_dir }}/out"
+    shutdown_fixtures:
+      # RKE2's default: shutdownGracePeriod 0s, no table.
+      defaults: {kubeletconfig: {shutdownGracePeriod: 0s, shutdownGracePeriodCriticalPods: 0s}}
+      # The table, in another order: the kubelet sorts it.
+      "on":
+        kubeletconfig:
+          shutdownGracePeriodByPodPriority:
+            - {priority: 2000001000, shutdownGracePeriodSeconds: 20}
+            - {priority: 0, shutdownGracePeriodSeconds: 90}
+            - {priority: 2000000000, shutdownGracePeriodSeconds: 20}
+            - {priority: 1000000000, shutdownGracePeriodSeconds: 60}
+      # What the two-phase settings turn into: Longhorn with the workloads.
+      two_phase:
+        kubeletconfig:
+          shutdownGracePeriodByPodPriority:
+            - {priority: 0, shutdownGracePeriodSeconds: 150}
+            - {priority: 2000000000, shutdownGracePeriodSeconds: 40}
+      other_seconds:
+        kubeletconfig:
+          shutdownGracePeriodByPodPriority:
+            - {priority: 0, shutdownGracePeriodSeconds: 30}
+            - {priority: 1000000000, shutdownGracePeriodSeconds: 60}
+            - {priority: 2000000000, shutdownGracePeriodSeconds: 20}
+            - {priority: 2000001000, shutdownGracePeriodSeconds: 20}
+    logind_fixtures:
+      default: t 5000000
+      "on": t 190000000
+      more: t 300000000
+      unreadable: ""
+    inhibit_fixtures:
+      kubelet: >-
+        kubelet 0 root 1234 kubelet shutdown Kubelet needs time to handle node shutdown delay
+      none: ""
+      # Another program's delay lock, and a block lock of the kubelet's name.
+      others: |-
+        ModemManager 0 root 801 ModemManager sleep ModemManager needs to reset devices delay
+        kubelet 0 root 1234 kubelet shutdown Kubelet needs time to handle node shutdown block
+  tasks:
+    - name: Judge each kubelet table
+      ansible.builtin.set_fact:
+        shutdown_verdicts: >-
+          {{ shutdown_verdicts | default({}) | combine({item.key: rke2_server_shutdown_running | bool}) }}
+      vars:
+        rke2_server_kubelet_configz: {rc: 0, stdout: "{{ item.value | to_json }}"}
+      loop: "{{ shutdown_fixtures | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Judge each logind limit
+      ansible.builtin.set_fact:
+        logind_verdicts: >-
+          {{ logind_verdicts | default({}) | combine({item.key: rke2_server_logind_delay_ok | bool}) }}
+      vars:
+        rke2_server_logind_delay: {rc: 0, stdout: "{{ item.value }}"}
+      loop: "{{ logind_fixtures | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Judge each list of locks
+      ansible.builtin.set_fact:
+        inhibit_verdicts: >-
+          {{ inhibit_verdicts | default({}) | combine({item.key: rke2_server_shutdown_lock_held | bool}) }}
+      vars:
+        rke2_server_inhibitors: {rc: 0, stdout_lines: "{{ item.value.splitlines() }}"}
+      loop: "{{ inhibit_fixtures | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Write the graceful shutdown verdicts
+      ansible.builtin.copy:
+        content: >-
+          {{ {'kubelet': shutdown_verdicts, 'logind': logind_verdicts, 'inhibit': inhibit_verdicts,
+              'total': rke2_server_shutdown_grace_total | int} | to_json }}
+        dest: "{{ render_out }}/rke2-shutdown-verdicts.json"
+        mode: "0644"
+
+# rke2_server's judgement on the API server's static pod (vars/main.yml), on
+# fixtures shaped like RKE2's manifest: command kube-apiserver, the flags in
+# args, other containers beside it never read.
+- name: Judge the running API server's eviction timeouts offline
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/rke2_server/defaults/main.yml
+    - ../../ansible/roles/rke2_server/vars/main.yml
+  vars:
+    render_out: "{{ playbook_dir }}/out"
+    render_n: "{{ rke2_server_pod_eviction_seconds }}"
+    render_both:
+      - --default-not-ready-toleration-seconds={{ render_n }}
+      - --default-unreachable-toleration-seconds={{ render_n }}
+    render_apiserver: {name: kube-apiserver, command: [kube-apiserver]}
+    apiserver_fixtures:
+      "on":
+        spec:
+          containers: ["{{ render_apiserver | combine({'args': ['--allow-privileged=true'] + render_both}) }}"]
+      defaults:
+        spec:
+          containers: ["{{ render_apiserver | combine({'args': ['--allow-privileged=true']}) }}"]
+      one_only:
+        spec:
+          containers: ["{{ render_apiserver | combine({'args': render_both[:1]}) }}"]
+      other_container:
+        spec:
+          containers:
+            - "{{ render_apiserver | combine({'args': []}) }}"
+            - {name: sidecar, args: "{{ render_both }}"}
+  tasks:
+    - name: Judge each API server fixture
+      ansible.builtin.set_fact:
+        apiserver_verdicts: >-
+          {{ apiserver_verdicts | default({}) | combine({item.key: rke2_server_pod_eviction_running | bool}) }}
+      vars:
+        rke2_server_apiserver_pod: {content: "{{ item.value | to_yaml | b64encode }}"}
+      loop: "{{ apiserver_fixtures | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Write the API server verdicts
+      ansible.builtin.copy:
+        content: "{{ apiserver_verdicts | to_json }}"
+        dest: "{{ render_out }}/rke2-pod-eviction-verdicts.json"
+        mode: "0644"
+
+# rke2_server's CI seccomp profile (tasks/seccomp.yml; ADR-0042, "The CI
+# seccomp profile"), installed by the role's own tasks into a directory of
+# the output instead of the kubelet's, twice: the second run must change
+# nothing. Without the SELinux label (the workstation has no RKE2 policy).
+# The node's architecture given, x86_64 and then aarch64, which must be
+# refused before anything is written. tests/render/validate.py checks the
+# file and the verdicts.
+- name: Install the CI seccomp profile offline
+  hosts: localhost
+  gather_facts: false
+  vars:
+    render_out: "{{ playbook_dir }}/out"
+  tasks:
+    - name: Install the profile a first time
+      ansible.builtin.include_role:
+        name: rke2_server
+        tasks_from: seccomp
+      vars:
+        rke2_server_seccomp_dir: "{{ render_out }}/kubelet-seccomp"
+        rke2_server_seccomp_relabel: false
+        rke2_server_node_arch: x86_64
+
+    - name: Keep the first run's result
+      ansible.builtin.set_fact:
+        render_seccomp_first: "{{ rke2_server_ci_seccomp_result is changed }}"
+
+    - name: Install the profile a second time
+      ansible.builtin.include_role:
+        name: rke2_server
+        tasks_from: seccomp
+      vars:
+        rke2_server_seccomp_dir: "{{ render_out }}/kubelet-seccomp"
+        rke2_server_seccomp_relabel: false
+        rke2_server_node_arch: x86_64
+
+    - name: Keep the second run's result
+      ansible.builtin.set_fact:
+        render_seccomp_second: "{{ rke2_server_ci_seccomp_result is changed }}"
+
+    - name: Install the profile on an aarch64 node
+      block:
+        - name: Install the profile into a directory of its own
+          ansible.builtin.include_role:
+            name: rke2_server
+            tasks_from: seccomp
+          vars:
+            rke2_server_seccomp_dir: "{{ render_out }}/kubelet-seccomp-aarch64"
+            rke2_server_seccomp_relabel: false
+            rke2_server_node_arch: aarch64
+
+        - name: Note that aarch64 was not refused
+          ansible.builtin.set_fact:
+            render_seccomp_aarch64: installed
+      rescue:
+        - name: Note how aarch64 was refused
+          ansible.builtin.set_fact:
+            render_seccomp_aarch64: "{{ ansible_failed_task.name }}"
+
+    - name: Write the verdicts
+      ansible.builtin.copy:
+        content: >-
+          {{ {'first': render_seccomp_first | bool,
+              'second': render_seccomp_second | bool,
+              'aarch64': render_seccomp_aarch64} | to_json }}
+        dest: "{{ render_out }}/rke2-ci-seccomp-verdicts.json"
+        mode: "0644"

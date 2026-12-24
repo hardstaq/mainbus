@@ -1,0 +1,55 @@
+---
+# Dependabot version updates, kept quiet: monthly, one grouped pull request
+# per ecosystem, no labels, a week of cooldown after an upstream release.
+# A pull request only proposes a bump; it lands in a MainBus release like
+# any other pin (ADR-0009). Flux, the Helm charts, the vendored manifests,
+# requirements.yml and the release file are not ecosystems Dependabot reads
+# here; they are bumped by hand
+# (https://docs.hardstaq.com/mainbus/releasing.html#dependency-updates).
+# Alerts and security updates are switched on in the repository settings.
+version: 2
+updates:
+  # Third-party actions, pinned to full commit SHAs with a version comment.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 1
+    labels: []
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The controller toolchain: pyproject.toml and uv.lock.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 1
+    labels: []
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+
+  # The Dockerfile's base images, pinned by digest. The rust tag follows
+  # the release file's Rust (toolchain.workstation.rust, checked by mainbus
+  # test), so its version is bumped there, by hand.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 1
+    labels: []
+    cooldown:
+      default-days: 7
+    # The name as Dependabot records it may carry the registry path.
+    ignore:
+      - dependency-name: "*rust"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+    groups:
+      docker:
+        patterns: ["*"]

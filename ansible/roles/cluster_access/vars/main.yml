@@ -1,0 +1,77 @@
+---
+# tasks/ca.yml runs on the first server and leaves the CA there.
+# rebuild.yml passes cluster_access_first as an include_role var (the rebuilt
+# node itself), which outranks this role var; that is why it works from vars/.
+cluster_access_first: "{{ groups['rke2_servers'] | first }}"
+cluster_access_ca_pem: "{{ hostvars[cluster_access_first].cluster_access_ca | default('') }}"
+
+# authentik's OIDC issuers: authentik's per-application issuer (issuer_mode
+# per_provider), https://auth.<domain>/application/o/<application slug>/.
+cluster_access_issuer_base: https://{{ mainbus_hosts.authentik }}/application/o
+
+# Prefix of every authentik user and group in Kubernetes: oidc:mainbus-admins can
+# never collide with a system: group or a service account.
+cluster_access_prefix: "oidc:"
+
+# Where the API server reads its authentication configuration.
+#
+# On the node the file lives in cluster_access_host_dir. The API server sees
+# that directory, through an RKE2 kube-apiserver-extra-mount, at
+# cluster_access_pod_dir, which must NOT exist on the node: RKE2 mounts every
+# file named in an argument that exists on the node as a single file
+# (podtemplate.ReadFiles in RKE2 v1.36.5), and a single-file mount keeps the
+# old inode when Ansible replaces the file, so the API server's reload (it
+# re-reads the file every minute) would never see a change. A directory mount
+# does.
+cluster_access_host_dir: /etc/rancher/rke2/cluster-access
+cluster_access_pod_dir: /etc/mainbus/cluster-access
+cluster_access_config_name: authentication-config.yaml
+
+# Anonymous requests on /readyz alone, where the API is on a load balancer
+# (hcloud and aws, group_vars mainbus_api_on_loadbalancer; ADR-0038, "The
+# API's health check"; ADR-0046): the load balancer's check on /readyz
+# (Hetzner's http check, the NLB's HTTPS one), which fails on a server cut
+# off from etcd. Both configurations carry the stanza
+# (templates/authentication-config*.yaml.j2): the API server refuses a
+# reloaded file whose anonymous field differs from the one it started with
+# (Kubernetes v1.36.5, pkg/kubeapiserver/options/authentication.go, "changed
+# from initial configuration file"). The stanza needs --anonymous-auth
+# unset, which RKE2 v1.36.5 does once --authentication-config is among the
+# API server's arguments (k3s pkg/daemons/control/server.go, the commit
+# RKE2's go.mod pins). Anonymous then has system:public-info-viewer's paths
+# (Kubernetes' bootstrap RBAC), of which the condition leaves /readyz. Not on
+# libvirt: the lab's running API servers would refuse the changed reload.
+cluster_access_anonymous_readyz: "{{ mainbus_api_on_loadbalancer | bool }}"
+
+# The RKE2 drop-in that adds the argument and the mount. config.yaml.d keys
+# ending in + append to config.yaml's lists instead of replacing them
+# (k3s pkg/configfilearg, which RKE2 uses).
+cluster_access_dropin_dir: /etc/rancher/rke2/config.yaml.d
+cluster_access_dropin: "{{ cluster_access_dropin_dir }}/50-cluster-access.yaml"
+# SELinux type the API server (rke2_service_t) may read and watch.
+cluster_access_selinux_type: container_var_lib_t
+
+# The node's own answer for the platform names (ADR-0026): group_vars
+# mainbus_node_hosts_block, which says why.
+cluster_access_hosts_marker: "{{ mainbus_node_hosts_marker }}"
+cluster_access_hosts_block: "{{ mainbus_node_hosts_block }}"
+# RKE2's own crictl on its containerd socket (as rke2_server_crictl).
+cluster_access_crictl: >-
+  env CONTAINER_RUNTIME_ENDPOINT=unix:///run/k3s/containerd/containerd.sock
+  /var/lib/rancher/rke2/bin/crictl
+
+# Did this server's API server trust authentik before this run? From
+# cluster_access_previous, the configuration read before the write
+# (tasks/main.yml): no file, or the first start's one without
+# authenticators, is no. tasks/applied.yml fails on no and warns on yes.
+cluster_access_had_authentik: >-
+  {{ 'content' in cluster_access_previous
+     and ((cluster_access_previous.content | b64decode | from_yaml).jwt | default([], true) | length > 0) }}
+cluster_access_apply_timeout_current: >-
+  {{ cluster_access_apply_timeout if cluster_access_had_authentik | bool else cluster_access_apply_timeout_first }}
+# The line of the API server's metrics that says it runs the file on disk
+# (tasks/applied.yml): last_config_info with the file's sha256 as its hash
+# label, not as apiserver_id_hash.
+cluster_access_applied_pattern: >-
+  ^apiserver_authentication_config_controller_last_config_info[{](.*,)?hash="sha256:{{
+  cluster_access_config_stat.stat.checksum }}"(,.*)?[}] 1$

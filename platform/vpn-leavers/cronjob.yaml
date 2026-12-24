@@ -1,0 +1,131 @@
+---
+# The VPN leavers job (README.md; ADR-0026 "Leavers"): every hour, disables
+# the wg-portal peers of people who are no longer active members of
+# mainbus-vpn-users, mainbus-admins or customer-admins in authentik, and gives
+# peers without an expiry one 90 days ahead. Never deletes, never touches
+# the operator's peer.
+#
+# Starts in dry run (-dry-run): it logs what it would change and writes
+# nothing. Remove the flag once a run's log has been read on the
+# installation (README.md, "First run").
+#
+# Both APIs are reached as https://<host> through traefik-vpn (this
+# namespace is admitted on the vpn entrypoint), with TLS, never plain HTTP
+# across the cluster network.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: vpn-leavers
+  namespace: mainbus-vpn
+  labels:
+    app.kubernetes.io/name: vpn-leavers
+    app.kubernetes.io/part-of: vpn
+  annotations:
+    # A run only disables peers of leavers and sets missing expiries: a
+    # second one in the same hour changes nothing more, so a drill may run
+    # it again when its latest run failed during the drill
+    # (scripts/rerun-cronjobs.sh).
+    mainbus.hardstaq.com/rerun-safe: "true"
+spec:
+  schedule: "17 * * * *"
+  # One at a time; a run that overlaps the next is skipped, not doubled.
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      # A run is idempotent (rerun-safe, above), so a failed pod is
+      # retried twice, after Kubernetes' backoff of 10 s and 20 s, inside
+      # the same 600 s: one transient error (authentik's 503 during a
+      # restart) does not fail the
+      # hour. An error that lasts fails the Job, and the next hour tries
+      # again (README.md, "Failures").
+      backoffLimit: 2
+      activeDeadlineSeconds: 600
+      # A finished Job, failed or not, is deleted an hour after it ends,
+      # just after the next run: kube-prometheus-stack's KubeJobFailed fires
+      # while a failed Job exists, so a failure the next run cured no
+      # longer holds it for three runs (failedJobsHistoryLimit). A failure
+      # that repeats every hour keeps a failed Job, and the alert, up.
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: vpn-leavers
+            app.kubernetes.io/part-of: vpn
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: vpn-leavers
+              # The MainBus UI's image, from the installation's own Forgejo
+              # registry by digest (../mainbus-ui/README.md, "Image"). mainbus
+              # test checks it.
+              image: ${mainbus_image}
+              command: [/vpn-leavers]
+              args:
+                - -authentik-url=https://${authentik_host}
+                - -wg-portal-url=https://${wg_portal_host}
+                - -groups=mainbus-vpn-users,mainbus-admins,customer-admins
+                - -expiry-days=90
+                - -dry-run
+              env:
+                # The public roots and mainbus-ca, which signs both hosts'
+                # certificates (wg-portal's own Ingress certificate's ca.crt).
+                - name: SSL_CERT_DIR
+                  value: /etc/ssl/certs:/run/mainbus-ca
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: ${sizing_vpn_leavers_vpn_leavers_requests_cpu:=10m}
+                  memory: ${sizing_vpn_leavers_vpn_leavers_requests_memory:=16Mi}
+                limits:
+                  memory: ${sizing_vpn_leavers_vpn_leavers_limits_memory:=64Mi}
+              # Secrets as files, read once: never in the environment or the
+              # arguments.
+              volumeMounts:
+                - name: authentik
+                  mountPath: /run/secrets/authentik
+                  readOnly: true
+                - name: wg-portal
+                  mountPath: /run/secrets/wg-portal
+                  readOnly: true
+                - name: mainbus-ca
+                  mountPath: /run/mainbus-ca
+                  readOnly: true
+          volumes:
+            # authentik's API token (platform/authentik/blueprints/vpn-leavers.yaml).
+            - name: authentik
+              secret:
+                secretName: vpn-leavers-authentik
+                items:
+                  - key: token
+                    path: token
+            # wg-portal's local admin: its name and API token, not its
+            # password (platform/wg-portal/README.md, "Secrets").
+            - name: wg-portal
+              secret:
+                secretName: wg-portal-admin
+                items:
+                  - key: username
+                    path: username
+                  - key: api-token
+                    path: api-token
+            - name: mainbus-ca
+              secret:
+                secretName: wg-portal-tls
+                items:
+                  - key: ca.crt
+                    path: ca.crt

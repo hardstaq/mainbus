@@ -1,0 +1,35 @@
+---
+# mainbus down and mainbus purge on Hetzner Cloud (ADR-0038, "What the make
+# targets mean on hcloud"; https://docs.hardstaq.com/mainbus/hcloud.html#mainbus-down-and-mainbus-purge). The
+# tests (tests/hcloud_teardown) set the endpoint to the stub API.
+
+# Every module of hetzner.hcloud is given this endpoint (module_defaults in
+# tasks/main.yml), and so is mainbus reserve's role when purge includes it, so
+# an HCLOUD_ENDPOINT in the operator's shell never redirects the token.
+# https only; http only to the tests' stub on loopback.
+hcloud_teardown_endpoint: https://api.hetzner.cloud/v1
+
+# purge: down, then the snapshot, the stable objects of mainbus reserve, the
+# addresses and .secrets (the age key and the root CA kept, as on libvirt).
+hcloud_teardown_purge: "{{ mainbus_purge | default(false) | bool }}"
+
+# Set by bin/mainbus only after the typed code was typed back, or with
+# --force (mainbus down --force): without it the role calls nothing, so a bare
+# ansible-playbook down.yml never lifts a protection or deletes anything.
+hcloud_teardown_confirmed: "{{ mainbus_down_confirmed | default(false) | bool }}"
+
+# mainbus purge --logs-bucket (https://docs.hardstaq.com/mainbus/hcloud.html#mainbus-down-and-mainbus-purge):
+# the environment's own logs bucket is emptied and deleted first, with the
+# logs-store key (roles/object_store, tasks/logs_bucket_delete.yml), and only once the
+# servers are gone, since Loki writes to it. Set by bin/mainbus with -e
+# mainbus_purge_logs_bucket=true, only with purge, and the delete needs the
+# typed code (hcloud_teardown_confirmed) as everything here does. Never the
+# backup bucket. There is no role variable for it: every place that acts on
+# the option reads mainbus_purge_logs_bucket itself, so a role default cannot
+# turn the refusals and the delete off while the CLI asked for them. The
+# option is an ordinary variable, though, and a group_vars or inventory entry
+# can turn the delete ON as well: bin/mainbus therefore states both
+# permissions (mainbus_purge_logs_bucket and mainbus_purge_logs_bucket_pre)
+# on every down.yml run, false without the flag, and an extra var beats those
+# entries. A down.yml run by hand states nothing and reads such an entry as
+# the flag (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets).

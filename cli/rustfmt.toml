@@ -1,0 +1,4 @@
+# cargo fmt (mainbus lint runs cargo fmt --check). Wider than the default 100,
+# as the Go code was, and a short struct or call stays on one line.
+max_width = 120
+use_small_heuristics = "Max"

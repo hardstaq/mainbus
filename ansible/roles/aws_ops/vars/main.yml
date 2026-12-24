@@ -1,0 +1,97 @@
+---
+# What mainbus status, drift, failover and aws-smoke read and judge on aws
+# (filter_plugins/aws_ops.py, which tests/aws_ops checks on fixtures).
+aws_ops_env: "{{ mainbus_environment }}"
+aws_ops_nodes: "{{ groups['mainbus_nodes'] | default([]) }}"
+aws_ops_tag_filter:
+  - Name: tag:mainbus/env
+    Value: ["{{ aws_ops_env }}"]
+aws_ops_vpn_ip: "{{ mainbus_aws.network.vpn_private_ip }}"
+aws_ops_vpn_allocation: "{{ mainbus_aws_vpn_allocation_id }}"
+# provider.yml's values as the inventory holds them.
+aws_ops_node_hosts: "{{ aws_ops_nodes | map('extract', hostvars) | map(attribute='ansible_host', default='') | list }}"
+aws_ops_node_eni_list: >-
+  {{ aws_ops_nodes | map('extract', hostvars) | map(attribute='mainbus_node_eni', default='') | list }}
+aws_ops_node_allocations: >-
+  {{ aws_ops_nodes | map('extract', hostvars) | map(attribute='mainbus_node_allocation_id', default='') | list }}
+aws_ops_node_enis: "{{ dict(aws_ops_nodes | zip(aws_ops_node_eni_list)) }}"
+aws_ops_inventory_doc: >-
+  {{ aws_ops_nodes | aws_ops_inventory_doc(aws_ops_node_hosts, aws_ops_node_eni_list, aws_ops_node_allocations,
+                                           mainbus_provider_addresses | default({}),
+                                           mainbus_provider_aws | default({})) }}
+
+# >>> mainbus aws-smoke's probes (ADR-0046, "Smoke") >>>
+# Each key's least privilege, proven without creating anything: an EC2 call
+# with DryRun answers DryRunOperation when the policy allows it and
+# UnauthorizedOperation when it does not; S3 has no DryRun, so a read of a
+# bucket's versioning answers AccessDenied when refused. Before mainbus up
+# made the bucket, NoSuchBucket proves nothing either way (S3 may answer it
+# before it judges the policy): such a probe is reported unproven, never a
+# mismatch, and aws-smoke is run again after the first up. The probes that
+# name the stack's objects (the VPN's Elastic IP, a node's interface) need
+# provider.yml, and are left out before mainbus reserve. They rely on
+# AWS answering a DryRun's authorisation before it validates the resources
+# named, and on S3 answering NoSuchBucket before an explicit deny: on a new
+# account, check both (https://docs.hardstaq.com/mainbus/aws.html#new-account-checklist).
+aws_ops_buckets:
+  backup: "{{ mainbus_env.backup_store.bucket | default('') }}"
+  logs: "{{ mainbus_env.logs.bucket | default('') }}"
+aws_ops_first_eni: "{{ aws_ops_node_eni_list | select | first | default('') }}"
+aws_ops_probes_base:
+  - {kind: cluster_read, service: ec2, action: DescribeInstances, params: {MaxResults: 5}, expect: allowed}
+  - {kind: cluster_read, service: ec2, action: AllocateAddress, params: {Domain: vpc}, expect: denied}
+  - {kind: cluster_read, service: s3, action: GetBucketVersioning, bucket: backup, expect: allowed}
+  - {kind: cluster_read, service: s3, action: GetBucketVersioning, bucket: logs, expect: allowed}
+  - kind: cluster_write
+    service: ec2
+    action: AllocateAddress
+    params:
+      Domain: vpc
+      TagSpecification: [{ResourceType: elastic-ip, Tag: [{Key: mainbus/env, Value: "{{ aws_ops_env }}"}]}]
+    expect: allowed
+  - {kind: cluster_write, service: ec2, action: CreateKeyPair, params: {KeyName: "mainbus-{{ aws_ops_env }}-smoke"},
+     expect: denied}
+  - {kind: cluster_write, service: s3, action: GetBucketVersioning, bucket: logs, expect: allowed}
+  - {kind: cluster_write, service: s3, action: GetBucketVersioning, bucket: backup, expect: denied}
+  - {kind: cluster_failover, service: ec2, action: DescribeAddresses, params: {}, expect: allowed}
+  - {kind: cluster_failover, service: ec2, action: AllocateAddress, params: {Domain: vpc}, expect: denied}
+  - {kind: cluster_failover, service: s3, action: GetBucketVersioning, bucket: backup, expect: denied}
+  - {kind: backup_write, service: ec2, action: DescribeInstances, params: {MaxResults: 5}, expect: denied}
+  - {kind: backup_write, service: s3, action: GetBucketVersioning, bucket: backup, expect: allowed}
+  - {kind: backup_write, service: s3, action: GetBucketVersioning, bucket: logs, expect: denied}
+aws_ops_probes_reserved:
+  - kind: cluster_failover
+    service: ec2
+    action: AssignPrivateIpAddresses
+    params:
+      NetworkInterfaceId: "{{ aws_ops_first_eni }}"
+      PrivateIpAddress: ["{{ aws_ops_vpn_ip }}"]
+      AllowReassignment: true
+    expect: allowed
+  - kind: cluster_failover
+    service: ec2
+    action: AssociateAddress
+    params:
+      AllocationId: "{{ aws_ops_vpn_allocation }}"
+      NetworkInterfaceId: "{{ aws_ops_first_eni }}"
+      PrivateIpAddress: "{{ aws_ops_vpn_ip }}"
+      AllowReassociation: true
+    expect: allowed
+  - kind: cluster_read
+    service: ec2
+    action: AssociateAddress
+    params:
+      AllocationId: "{{ aws_ops_vpn_allocation }}"
+      NetworkInterfaceId: "{{ aws_ops_first_eni }}"
+      PrivateIpAddress: "{{ aws_ops_vpn_ip }}"
+      AllowReassociation: true
+    expect: denied
+aws_ops_probes: >-
+  {{ aws_ops_probes_base
+     + (aws_ops_probes_reserved if aws_ops_vpn_allocation | length > 0 and aws_ops_first_eni | length > 0 else []) }}
+# Every error code a probe may answer: returned, never failing the task.
+aws_ops_probe_codes: [DryRunOperation, UnauthorizedOperation, AccessDenied, AccessDeniedException, NoSuchBucket,
+                      InvalidParameterValue, InvalidParameterCombination, MissingParameter,
+                      InvalidAllocationID.NotFound, InvalidNetworkInterfaceID.NotFound, AddressLimitExceeded,
+                      InvalidKeyPair.Duplicate, PermanentRedirect, AuthFailure]
+# <<< aws-smoke <<<

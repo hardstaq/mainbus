@@ -1,0 +1,94 @@
+---
+# Customer dashboards (ADR-0036; ../README.md "Dashboards";
+# https://docs.hardstaq.com/mainbus/customer-manual.html): a ConfigMap labelled
+# mainbus.hardstaq.com/dashboard in a customer namespace becomes a Grafana
+# dashboard, loaded by the customer sidecar of platform/monitoring-metrics into
+# the folder named after its namespace. Grafana keeps one set of uids for
+# every provider: when a customer dashboard takes a uid the platform uses,
+# Grafana stops saving the dashboards of both providers (Grafana 13.2.4,
+# pkg/services/provisioning/dashboards/validator.go: "no database write
+# permissions because of duplicates"), and the last one saved wins. And
+# the sidecar acts on what the ConfigMap says (k8s-sidecar 2.14.1): a key
+# ending in .url is fetched from that URL by Grafana's pod, binaryData is
+# written as a file too, an absolute grafana_folder is used as is.
+#
+# So, for those ConfigMaps:
+# - every uid in the data is the namespace's name and a hyphen, then
+#   anything (c-acme-orders), a provisioned datasource's uid, a variable
+#   ($datasource) or empty (Grafana makes one up): the platform's
+#   dashboards (uid mainbus-<file>, and the chart's, the public mixins'
+#   uids) are not c-* names. Another namespace's uids are kept apart too,
+#   except where one namespace's name and a hyphen begin another's (c-shop
+#   may take c-shop-2-x): both are the one customer's (one installation
+#   per customer), and such a collision freezes only the customer
+#   provider, never the platform's. CEL cannot parse JSON, so the rule
+#   reads the text:
+#   every "uid": "<value>" anywhere, nested ones included; an escaped
+#   letter of the key ("uid") is refused, so the key cannot hide;
+# - keys end in .json (no .url), and no binaryData;
+# - grafana_folder, if set, is one plain folder name: no slash, no leading
+#   dot, at most 64 characters.
+# Not judged: the title (folders are per namespace, so it cannot collide
+# with a platform dashboard), the JSON's validity (Grafana logs and skips
+# it), the size (at most 1 MiB, a ConfigMap's own limit).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-dashboards
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [configmaps]
+  matchConditions:
+    - name: dashboard
+      expression: >-
+        has(object.metadata.labels) && 'mainbus.hardstaq.com/dashboard' in object.metadata.labels
+  variables:
+    - name: data
+      expression: "has(object.data) ? object.data : {}"
+    # The datasources Grafana provisions (platform/monitoring-metrics: the
+    # chart's Prometheus and Alertmanager, Loki) and Grafana's built-in
+    # ones. mainbus test checks the list against the HelmRelease.
+    - name: datasources
+      expression: >-
+        ['prometheus', 'alertmanager', 'loki',
+         'grafana', '-- Grafana --', '-- Mixed --', '-- Dashboard --', '__expr__']
+  validations:
+    - expression: "!has(object.binaryData)"
+      message: A dashboard ConfigMap has no binaryData; put the JSON in data.
+    - expression: "variables.data.all(k, k.endsWith('.json'))"
+      message: Every key of a dashboard ConfigMap ends in .json (one dashboard per key).
+    - expression: >-
+        !has(object.metadata.annotations) || !('grafana_folder' in object.metadata.annotations)
+        || object.metadata.annotations['grafana_folder'].matches('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$')
+      message: >-
+        grafana_folder is one folder name (letters, digits, space, dot,
+        underscore, hyphen; no slash), created inside the namespace's folder.
+    - expression: >-
+        variables.data.all(k, !variables.data[k].matches('\\\\u00(75|69|64)'))
+      message: A dashboard's JSON spells "uid" without escapes.
+    - expression: >-
+        variables.data.all(k, variables.data[k].findAll('"uid"\\s*:\\s*"[^"]*"')
+          .map(m, m.find('"[^"]*"$'))
+          .all(v, v.startsWith('"' + object.metadata.namespace + '-') || v.startsWith('"$') || v == '""'
+                  || variables.datasources.exists(d, v == '"' + d + '"')))
+      messageExpression: >-
+        'Every uid in a dashboard of ' + object.metadata.namespace + ' starts with "'
+        + object.metadata.namespace + '-" (a datasource uid or a $variable is fine too):'
+        + ' the platform keeps its own uids.'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-dashboards
+spec:
+  policyName: mainbus-customer-dashboards
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer

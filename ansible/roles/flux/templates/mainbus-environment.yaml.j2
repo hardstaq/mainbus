@@ -1,0 +1,27 @@
+# Managed by MainBus ({{ mainbus_release }}). The environment's values for
+# Flux, from environments/{{ mainbus_environment }}/inventory/environment.yml
+# (mainbus_flux_variables). Every Flux Kustomization that substitutes reads
+# them with postBuild.substituteFrom, the sync Kustomization flux-system too
+# (FluxInstance kustomize.patches). Edit environment.yml, not this object:
+# the next `mainbus up` puts it back. mainbus_image and ci_job_image are the
+# exceptions: the image Flux runs now stays (tasks/image.yml) until `mainbus
+# up` has pushed the release file's image, then the mainbus_image role sets
+# it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mainbus-environment
+  namespace: flux-system
+  labels:
+    # kustomize-controller reconciles the Kustomizations that read it as soon
+    # as it changes, not only at their next interval.
+    reconcile.fluxcd.io/watch: Enabled
+data:
+{# flux_environment_data: `mainbus start`'s, the values the ConfigMap has and
+   the keys it lacks (tasks/missing.yml); else the environment's. #}
+{% for key, value in flux_environment_data | default(mainbus_flux_variables)
+     | combine({'mainbus_image': flux_mainbus_image | default(mainbus_own_image),
+                'backup_cluster_id': flux_backup_cluster_id | default('')})
+     | combine({'ci_job_image': flux_ci_job_image} if flux_ci_job_image is defined else {}) | dictsort %}
+  {{ key }}: {{ value | string | to_json }}
+{% endfor %}

@@ -1,0 +1,135 @@
+---
+# mainbus down and mainbus purge on aws (ADR-0046;
+# https://docs.hardstaq.com/mainbus/aws.html#mainbus-down-and-mainbus-purge).
+# down terminates the environment's instances (their
+# root, data and images volumes go with them) and keeps the rest: the stack
+# (the VPC, the security groups, each node's network interface and Elastic
+# IP, the VPN's Elastic IP, the load balancer), the AMI, provider.yml, so
+# DNS records and VPN peers survive and mainbus up brings the nodes back.
+# purge then deletes the stack with mainbus reserve's own absent, every AMI
+# and snapshot of the environment, and .secrets as on libvirt. Neither ever
+# touches a bucket (no S3 call at all): the backup bucket is backup_write's,
+# which this run does not hold, and the logs bucket is emptied and deleted
+# by hand (ADR-0046). A purge that mainbus reserve's absent would
+# refuse (the environment, or a stack not tagged for it or being changed) is
+# stopped before anything changes, as on hcloud.
+#
+# Every call goes through mainbus_aws with the cluster_write key, which the
+# module reads from MAINBUS_AWS_CLUSTER_WRITE_*: no task carries it.
+- name: Stop unless the typed code was typed back
+  ansible.builtin.assert:
+    that: aws_teardown_confirmed | bool
+    fail_msg: >-
+      mainbus down and mainbus purge terminate the environment's instances, and lift their termination protection
+      first: run them as mainbus down -e {{ aws_teardown_env }} (or mainbus purge), which asks for a typed code and
+      then passes mainbus_down_confirmed. Nothing was called.
+    quiet: true
+
+- name: Stop in check mode
+  ansible.builtin.assert:
+    that: not ansible_check_mode
+    fail_msg: mainbus down and mainbus purge have no check mode.
+    quiet: true
+
+- name: Stop unless mainbus reserve's absent, which purge runs, would take the environment
+  ansible.builtin.include_role:
+    name: aws_reserve
+    tasks_from: purge_check
+  vars:
+    aws_reserve_mode: absent
+  when: aws_teardown_purge | bool
+
+- name: The key is the environment's
+  ansible.builtin.include_role:
+    name: aws_reserve
+    tasks_from: identity
+  vars:
+    aws_reserve_identity_kind: cluster_write
+
+- name: The environment, every call on its region
+  module_defaults:
+    mainbus_aws:
+      region: "{{ mainbus_aws_region }}"
+      endpoint_override: "{{ mainbus_aws_endpoint_override }}"
+  block:
+    # Reads only, before anything changes.
+    - name: Look up the stack, for the environment's VPC
+      mainbus_aws:
+        kind: cluster_write
+        service: cloudformation
+        action: DescribeStacks
+        params:
+          StackName: "{{ mainbus_aws_stack }}"
+        allow_errors: [ValidationError]
+      register: aws_teardown_stack
+
+    - name: Stop unless mainbus reserve's absent, which purge runs, would take the stack
+      ansible.builtin.include_role:
+        name: aws_reserve
+        tasks_from: purge_check
+      vars:
+        aws_reserve_mode: absent
+        aws_reserve_purge_described: "{{ aws_teardown_stack }}"
+      when: aws_teardown_purge | bool
+
+    - name: Look up the environment's instances, and every instance in its VPC
+      mainbus_aws:
+        kind: cluster_write
+        service: ec2
+        action: DescribeInstances
+        params:
+          Filter: "{{ [item] }}"
+        paginate: true
+      register: aws_teardown_instances
+      loop: >-
+        {{ aws_teardown_tag_filter
+           + ([{'Name': 'vpc-id', 'Value': [aws_teardown_vpc]}] if aws_teardown_vpc | length > 0 else []) }}
+      loop_control:
+        label: "{{ item.Name }}"
+
+    - name: Refuse an instance in the VPC of another environment or made by hand
+      ansible.builtin.assert:
+        that: aws_teardown_refusals | length == 0
+        fail_msg: "{{ aws_teardown_refusals | join(' ') }}"
+        quiet: true
+
+    - name: Look up the environment's AMIs
+      mainbus_aws:
+        kind: cluster_write
+        service: ec2
+        action: DescribeImages
+        params:
+          Owner: [self]
+          Filter: "{{ aws_teardown_tag_filter }}"
+      register: aws_teardown_images
+      when: aws_teardown_purge | bool
+
+    - name: Show what will be removed
+      ansible.builtin.debug:
+        msg: >-
+          Terminating instances: {{ aws_teardown_judged.targets | map(attribute='name') | join(', ') or 'none' }}
+          {{- (' (not in the inventory: ' ~ aws_teardown_judged.unlisted | join(', ') ~ ')')
+              if aws_teardown_judged.unlisted else '' }}, with their volumes
+          {%- if aws_teardown_purge | bool %}; then the stack {{ mainbus_aws_stack }}, the AMIs
+          {{ aws_teardown_images.result | aws_teardown_tagged(aws_teardown_env, 'imagesSet', 'imageId') | join(', ')
+             or 'none' }} and every snapshot of the environment{% endif %}. No bucket is touched.
+
+    - name: Terminate the instances, then delete the volumes left
+      ansible.builtin.include_tasks: down.yml
+
+    - name: Delete the stack, the AMIs and the snapshots
+      ansible.builtin.include_tasks: purge.yml
+      when: aws_teardown_purge | bool
+
+# The instances are gone: the next mainbus up's have new host keys behind the
+# same Elastic IPs, which a kept known_hosts would refuse.
+- name: Forget the environment's host keys
+  ansible.builtin.file:
+    path: "{{ mainbus_known_hosts }}"
+    state: absent
+
+- name: Remove the generated secrets, but the age key and the root CA
+  ansible.builtin.include_role:
+    name: env_teardown
+    tasks_from: secrets
+  when: aws_teardown_purge | bool

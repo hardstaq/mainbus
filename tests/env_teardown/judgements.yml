@@ -1,0 +1,227 @@
+---
+# Offline checks of what `mainbus down` selects (env_teardown): only domains
+# with the name prefix AND the MainBus metadata for this environment
+# (https://docs.hardstaq.com/mainbus/local-environment.html#safety-what-it-touches-on-the-workstation),
+# the volumes of those domains and of inventory nodes that have no domain at
+# all, and a purge that keeps the age key and the root CA unless asked to
+# delete them, and the SSH key while the backup store exists. Fixtures
+# shaped like the registered virsh output in, the expected selection out.
+# Run by `mainbus test` with the libvirt sample's inventory; needs no
+# libvirt.
+- name: Teardown selection
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/env_teardown/defaults/main.yml
+    - ../../ansible/roles/env_teardown/vars/main.yml
+  vars:
+    ns: https://hardstaq.com/ns/mainbus/1
+    ours: >-
+      <domain type='kvm'><name>X</name><metadata><mainbus:node xmlns:mainbus='{{ ns }}'>
+      <mainbus:environment>{{ mainbus_environment }}</mainbus:environment>
+      </mainbus:node></metadata></domain>
+    other_env: >-
+      <domain type='kvm'><name>X</name><metadata><mainbus:node xmlns:mainbus='{{ ns }}'>
+      <mainbus:environment>other</mainbus:environment>
+      </mainbus:node></metadata></domain>
+    no_metadata: <domain type='kvm'><name>X</name></domain>
+    # The backup store VM (backup_store_vm's domain.xml.j2), of
+    # this environment and with the prefix: it holds the backups, and down
+    # and purge must leave it alone (stop and start power it apart,
+    # env_power_store).
+    backup: >-
+      <domain type='kvm'><name>X</name><metadata><backup:store
+      xmlns:backup='https://hardstaq.com/ns/mainbus-backup-store/1'>
+      <backup:installation>{{ mainbus_environment }}</backup:installation>
+      </backup:store></metadata></domain>
+    # The environment element without the namespace: not ours either.
+    no_namespace: >-
+      <domain type='kvm'><name>X</name><metadata>
+      <mainbus:environment>{{ mainbus_environment }}</mainbus:environment>
+      </metadata></domain>
+    node1: "{{ groups['mainbus_nodes'][0] }}"
+    node2: "{{ groups['mainbus_nodes'][1] }}"
+    node3: "{{ groups['mainbus_nodes'][2] }}"
+  tasks:
+    - name: The fixtures use inventory nodes with the prefix
+      ansible.builtin.assert:
+        that:
+          - groups['mainbus_nodes'] | length >= 3
+          - groups['mainbus_nodes'] | select('match', '^' ~ mainbus_vm_prefix) | list == groups['mainbus_nodes']
+        quiet: true
+
+    # The store is never a target; env_teardown_store names it apart (for
+    # purge's SSH key and for start, which boots it: env_power_store).
+    - name: Only this environment's MainBus domains are selected
+      ansible.builtin.assert:
+        that:
+          - env_teardown_targets == [node1]
+          - env_teardown_store == [mainbus_vm_prefix ~ 'backup']
+        fail_msg: "{{ env_teardown_targets }} / {{ env_teardown_store }}"
+        quiet: true
+      vars:
+        env_teardown_xml:
+          results:
+            - {item: "{{ node1 }}", stdout: "{{ ours }}"}
+            - {item: "{{ node2 }}", stdout: "{{ other_env }}"}
+            - {item: "{{ node3 }}", stdout: "{{ no_metadata }}"}
+            - {item: "{{ mainbus_vm_prefix }}by-hand", stdout: "{{ no_namespace }}"}
+            - {item: "{{ mainbus_vm_prefix }}backup", stdout: "{{ backup }}"}
+
+    - name: No domain with the prefix selects nothing
+      ansible.builtin.assert:
+        that:
+          - env_teardown_targets == []
+        fail_msg: "{{ env_teardown_targets }}"
+        quiet: true
+      vars:
+        env_teardown_xml: {results: []}
+
+    # node1: ours, removed. node2: another environment's domain with the
+    # node's name, so its disks stay. node3: no domain at all, an orphan.
+    - name: Volumes of the targets and of nodes without any domain, never of a foreign domain
+      ansible.builtin.assert:
+        that:
+          - env_teardown_volume_nodes | sort == [node1, node3] | sort
+          - node2 not in env_teardown_volume_nodes
+        fail_msg: "{{ env_teardown_volume_nodes }}"
+        quiet: true
+      vars:
+        env_teardown_vms: {list_vms: ["{{ node1 }}", "{{ node2 }}", "unrelated"]}
+        env_teardown_xml:
+          results:
+            - {item: "{{ node1 }}", stdout: "{{ ours }}"}
+            - {item: "{{ node2 }}", stdout: "{{ other_env }}"}
+
+    - name: A target listed twice (domain and inventory) gets its volumes once
+      ansible.builtin.assert:
+        that:
+          - env_teardown_volume_nodes | sort == groups['mainbus_nodes'] | sort
+        fail_msg: "{{ env_teardown_volume_nodes }}"
+        quiet: true
+      vars:
+        env_teardown_vms: {list_vms: ["{{ node1 }}"]}
+        env_teardown_xml:
+          results:
+            - {item: "{{ node1 }}", stdout: "{{ ours }}"}
+
+- name: Purge keeps the age key and the root CA
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/env_teardown/defaults/main.yml
+    - ../../ansible/roles/env_teardown/vars/main.yml
+  vars:
+    store_xml: >-
+      <domain type='kvm'><name>X</name><metadata><backup:store
+      xmlns:backup="{{ mainbus_backup_store_vm_namespace }}">
+      <backup:installation>{{ mainbus_environment }}</backup:installation></backup:store></metadata></domain>
+    # Another environment's store under the same prefix: keeps no key of this one.
+    other_store_xml: "{{ store_xml | replace('>' ~ mainbus_environment ~ '<', '>other<') }}"
+  tasks:
+    - name: Make a throwaway secrets directory
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: .mainbus-secrets
+      register: secrets
+
+    - name: Fill it with an age key, the root CA and two generated secrets
+      ansible.builtin.copy:
+        content: "test\n"
+        dest: "{{ secrets.path }}/{{ item }}"
+        mode: "0600"
+      loop:
+        - "{{ mainbus_age_key | basename }}"
+        - "{{ mainbus_ca_root_key | basename }}"
+        - "{{ mainbus_ca_root_crt | basename }}"
+        - "{{ mainbus_ssh_key | basename }}"
+        - "{{ mainbus_ssh_key | basename }}.pub"
+        - rke2-token
+        - .hidden-state
+
+    # The find of env_teardown's "Find the generated secrets", on the
+    # throwaway directory, for each combination of the two flags.
+    - name: Find the generated secrets
+      ansible.builtin.find:
+        paths: "{{ secrets.path }}"
+        hidden: true
+        file_type: any
+        excludes: "{{ env_teardown_secret_excludes }}"
+      register: found
+      loop:
+        - {mainbus_purge: true}
+        - {mainbus_purge: true, mainbus_purge_age_key: false}
+        - {mainbus_purge: true, mainbus_purge_age_key: true}
+        - {mainbus_purge_age_key: true}
+        - {mainbus_purge: true, store: true}
+        - {mainbus_purge: true, mainbus_purge_age_key: true, store: true}
+        - {mainbus_purge: true, other_store: true}
+      vars:
+        mainbus_purge: "{{ item.mainbus_purge | default(false) }}"
+        mainbus_purge_age_key: "{{ item.mainbus_purge_age_key | default(false) }}"
+        # The backup store VM among the domains with the prefix (targets.yml).
+        env_teardown_xml:
+          results: >-
+            {{ ([{'item': 'mainbus-backup-store', 'stdout': store_xml}] if item.store | default(false) else [])
+               + ([{'item': 'mainbus-other-backup-store', 'stdout': other_store_xml}]
+                  if item.other_store | default(false) else []) }}
+
+    - name: Only purge with the age key flag deletes the age key and the root CA; the SSH key stays with the store
+      ansible.builtin.assert:
+        that:
+          - found_names[0] == ['.hidden-state', ssh, ssh_pub, 'rke2-token'] | sort
+          - found_names[1] == ['.hidden-state', ssh, ssh_pub, 'rke2-token'] | sort
+          - found_names[2] == ['.hidden-state', mainbus_age_key | basename, mainbus_ca_root_crt | basename,
+                               mainbus_ca_root_key | basename, ssh, ssh_pub, 'rke2-token'] | sort
+          # The age key flag without purge is no purge at all; the find would
+          # not run, and its exclusion still keeps the key.
+          - found_names[3] == ['.hidden-state', ssh, ssh_pub, 'rke2-token'] | sort
+          # While the backup store exists, purge keeps the SSH key it accepts.
+          - found_names[4] == ['.hidden-state', 'rke2-token']
+          - found_names[5] == found_names[2]
+          # Another environment's store keeps nothing of this one.
+          - found_names[6] == found_names[0]
+        fail_msg: "{{ found_names | to_json }}"
+        quiet: true
+      vars:
+        found_names: "{{ found.results | map(attribute='files') | map('map', attribute='path') | map('map', 'basename')
+                         | map('sort') | map('list') | list }}"
+        ssh: "{{ mainbus_ssh_key | basename }}"
+        ssh_pub: "{{ mainbus_ssh_key | basename }}.pub"
+
+    - name: Remove the throwaway directory
+      ansible.builtin.file:
+        path: "{{ secrets.path }}"
+        state: absent
+
+# Nothing is removed before the pool (and, for a purge, the network) is
+# known to be this environment's: the checks come first, and the pool is
+# started only when it is defined (what the check read).
+- name: Teardown checks the pool and the network before it removes anything
+  hosts: localhost
+  gather_facts: false
+  vars:
+    main: "{{ lookup('ansible.builtin.file', '../../ansible/roles/env_teardown/tasks/main.yml') | from_yaml }}"
+    includes: >-
+      {{ main | map('dict2items') | map('selectattr', 'key', 'equalto', 'ansible.builtin.include_role')
+         | map('map', attribute='value') | map('list') | sum(start=[]) }}
+    # The names of the tasks that change a domain (community.libvirt.virt).
+    changes: >-
+      {{ main | map('dict2items') | map('selectattr', 'key', 'equalto', 'community.libvirt.virt')
+         | map('list') | map('length') | zip(main | map(attribute='name'))
+         | selectattr(0) | map(attribute=1) | list }}
+  tasks:
+    - name: The ownership checks are the first tasks, before any domain is stopped
+      ansible.builtin.assert:
+        that:
+          - >-
+            includes[:2] == [{'name': 'libvirt_pool', 'tasks_from': 'owner'},
+                             {'name': 'libvirt_network', 'tasks_from': 'owner'}]
+          - main[0]['ansible.builtin.include_role'] | default({}) == includes[0]
+          - main[1]['ansible.builtin.include_role'] | default({}) == includes[1]
+          - main[1].when == 'env_teardown_purge'
+          - changes[0] == 'Stop the domains'
+          - (main | selectattr('name', 'equalto', 'Start the pool, so its volumes can be deleted') | first).when
+            == 'libvirt_pool_existing.rc == 0'
+        fail_msg: "{{ includes }} {{ changes }}"
+        quiet: true

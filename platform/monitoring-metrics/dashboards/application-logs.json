@@ -1,0 +1,360 @@
+{
+ "title": "Application logs",
+ "uid": "mainbus-application-logs",
+ "description": "The logs of the applications, for people who do not write LogQL: pick a namespace, a container and a pod, search for a word, read the lines and how many there are per level. Customer namespaces by default, the platform's on request. Written for MainBus (scripts/dashboard-application-logs.py).",
+ "tags": [
+  "mainbus",
+  "logs",
+  "customers"
+ ],
+ "editable": false,
+ "schemaVersion": 41,
+ "graphTooltip": 1,
+ "time": {
+  "from": "now-1h",
+  "to": "now"
+ },
+ "refresh": "1m",
+ "timezone": "utc",
+ "templating": {
+  "list": [
+   {
+    "name": "scope",
+    "label": "Scope",
+    "type": "custom",
+    "multi": false,
+    "includeAll": false,
+    "query": "Customer applications : c-.+,Everything, the platform's namespaces too : .+",
+    "current": {
+     "text": "Customer applications",
+     "value": "c-.+",
+     "selected": true
+    },
+    "options": [
+     {
+      "text": "Customer applications",
+      "value": "c-.+",
+      "selected": true
+     },
+     {
+      "text": "Everything, the platform's namespaces too",
+      "value": ".+",
+      "selected": false
+     }
+    ]
+   },
+   {
+    "name": "namespace",
+    "label": "Namespace",
+    "description": "The namespaces of the scope that have logs in the time range.",
+    "type": "query",
+    "datasource": {
+     "type": "loki",
+     "uid": "loki"
+    },
+    "definition": "label_values({namespace=~\"$scope\"},namespace)",
+    "query": {
+     "label": "namespace",
+     "refId": "LokiVariableQueryEditor-VariableQuery",
+     "stream": "{namespace=~\"$scope\"}",
+     "type": 1
+    },
+    "refresh": 2,
+    "sort": 1,
+    "multi": true,
+    "includeAll": true,
+    "current": {
+     "text": "All",
+     "value": "$__all"
+    }
+   },
+   {
+    "name": "container",
+    "label": "Container",
+    "description": "The containers of those namespaces.",
+    "type": "query",
+    "datasource": {
+     "type": "loki",
+     "uid": "loki"
+    },
+    "definition": "label_values({namespace=~\"$namespace\"},container)",
+    "query": {
+     "label": "container",
+     "refId": "LokiVariableQueryEditor-VariableQuery",
+     "stream": "{namespace=~\"$namespace\"}",
+     "type": 1
+    },
+    "refresh": 2,
+    "sort": 1,
+    "multi": true,
+    "includeAll": true,
+    "current": {
+     "text": "All",
+     "value": "$__all"
+    },
+    "allValue": ".+"
+   },
+   {
+    "name": "pod",
+    "label": "Pod",
+    "description": "The pods Prometheus knows in those namespaces (kube-state-metrics).",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "prometheus"
+    },
+    "definition": "label_values(kube_pod_info{namespace=~\"$namespace\"},pod)",
+    "query": {
+     "query": "label_values(kube_pod_info{namespace=~\"$namespace\"},pod)",
+     "refId": "PrometheusVariableQueryEditor-VariableQuery",
+     "qryType": 1
+    },
+    "refresh": 2,
+    "sort": 1,
+    "multi": true,
+    "includeAll": true,
+    "allValue": ".+",
+    "current": {
+     "text": "All",
+     "value": "$__all"
+    }
+   },
+   {
+    "name": "search",
+    "label": "Search",
+    "description": "Lines containing this text, as typed (case sensitive).",
+    "type": "textbox",
+    "query": "",
+    "current": {
+     "text": "",
+     "value": ""
+    },
+    "options": [
+     {
+      "selected": true,
+      "text": "",
+      "value": ""
+     }
+    ]
+   }
+  ]
+ },
+ "annotations": {
+  "list": [
+   {
+    "builtIn": 1,
+    "datasource": {
+     "type": "grafana",
+     "uid": "-- Grafana --"
+    },
+    "enable": true,
+    "hide": true,
+    "iconColor": "rgba(0, 211, 255, 1)",
+    "name": "Annotations & Alerts",
+    "type": "dashboard"
+   }
+  ]
+ },
+ "links": [
+  {
+   "type": "dashboards",
+   "tags": [
+    "mainbus"
+   ],
+   "asDropdown": true,
+   "title": "MainBus",
+   "includeVars": false,
+   "keepTime": true,
+   "icon": "external link",
+   "targetBlank": false
+  }
+ ],
+ "panels": [
+  {
+   "id": 1,
+   "type": "text",
+   "title": "How to use this",
+   "gridPos": {
+    "h": 5,
+    "w": 24,
+    "x": 0,
+    "y": 0
+   },
+   "options": {
+    "mode": "markdown",
+    "content": "Choose a **Scope**, then the **Namespace**, **Container** and **Pod** (leave a list on All for no filter), and type a word in **Search** to see only the lines that contain it (as typed, upper and lower case count). The top graph counts the lines per level; the list below shows the newest lines first, each starting with its pod and container. Click a line for its details. Widen the time range at the top right to look further back (the logs are kept for the time the installation is set to; at most 7 days in the lab).\n\nEverybody who can open Grafana can read every namespace's logs, production included: do not print passwords or personal data in your application's logs. Write a LogQL query yourself in Explore (the compass in the menu) when this is not enough."
+   }
+  },
+  {
+   "id": 2,
+   "type": "timeseries",
+   "title": "Lines per level",
+   "description": "How many lines each level has in the selection, per interval. The level is the one Loki detects in the line (error, warn, info, debug, unknown when the line names none).",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 24,
+    "x": 0,
+    "y": 5
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum by (detected_level) (count_over_time({namespace=~\"$namespace\", container=~\"$container\"} |= \"$search\" | pod=~\"$pod\" [$__auto]))",
+     "legendFormat": "{{detected_level}}",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "min": 0,
+     "noValue": "No lines",
+     "custom": {
+      "drawStyle": "bars",
+      "lineWidth": 1,
+      "fillOpacity": 60,
+      "showPoints": "never",
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "error"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "warn"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "orange"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "info"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "blue"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "debug"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "purple"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "unknown"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "gray"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 3,
+   "type": "logs",
+   "title": "Lines",
+   "description": "The newest lines of the selection (at most 500), each starting with its pod and container.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "gridPos": {
+    "h": 18,
+    "w": 24,
+    "x": 0,
+    "y": 12
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "{namespace=~\"$namespace\", container=~\"$container\"} |= \"$search\" | pod=~\"$pod\" | line_format \"{{.pod}} {{.container}} {{__line__}}\"",
+     "queryType": "range",
+     "maxLines": 500
+    }
+   ],
+   "options": {
+    "showTime": true,
+    "wrapLogMessage": true,
+    "sortOrder": "Descending",
+    "enableLogDetails": true,
+    "dedupStrategy": "none",
+    "prettifyLogMessage": false,
+    "showCommonLabels": false,
+    "showLabels": false
+   }
+  }
+ ]
+}

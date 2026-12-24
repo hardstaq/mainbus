@@ -1,0 +1,54 @@
+---
+# Runs env_power's tasks/hibernate.yml itself, with a stub kubectl, so its
+# `when:` conditions are evaluated the way a real `mainbus stop` evaluates them
+# (a dict used as a condition fails the stop before anything happens, and
+# the judgements alone do not run the tasks).
+# The stub answers with shapes read on the lab: the Cluster as `kubectl get
+# -o json` prints it (trimmed), instance pods as `-o name` lines. Run by
+# `mainbus test` with the libvirt sample's inventory; needs no cluster.
+- name: Hibernate with a stub kubectl
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    stub: "{{ stub_dir }}/kubectl"
+    calls: "{{ stub_dir }}/calls"
+    cluster_json: >-
+      {"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata":
+      {"name": "platform", "namespace": "mainbus-db", "annotations": {}}}
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-hibernate-test-
+      register: stub_tmp
+
+    # The mode file: up (cluster present, not hibernated), absent (no Cluster),
+    # down (API does not answer). Every call is logged.
+    - name: Write the stub kubectl
+      ansible.builtin.copy:
+        dest: "{{ stub }}"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          echo "$*" >> "{{ calls }}"
+          MODE=$(cat "{{ stub_dir }}/mode")
+          case "$MODE:$*" in
+            down:*) echo "Unable to connect to the server" >&2; exit 1 ;;
+            *"get --raw /readyz"*) echo ok ;;
+            absent:*"get clusters"*) : ;;
+            *"get clusters"*) echo '{{ cluster_json }}' ;;
+            *annotate*) echo "cluster.postgresql.cnpg.io/platform annotated" ;;
+            *"get pods"*) : ;;
+          esac
+
+    - name: Run hibernate.yml per mode
+      ansible.builtin.include_tasks: hibernate_case.yml
+      loop: [up, absent, down]
+      loop_control:
+        loop_var: mode
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

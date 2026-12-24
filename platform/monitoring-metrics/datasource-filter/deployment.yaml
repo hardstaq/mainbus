@@ -1,0 +1,151 @@
+---
+# The data source filter (README.md, "The data source filter"): nginx in front
+# of Loki (port 3100) and Prometheus (port 9090) for Grafana only, answering
+# 403 to any path Grafana's data source proxy forwards that is not on the
+# lists in nginx.conf. Two replicas on different nodes, so that one node's
+# maintenance does not blind every dashboard; each uses about
+# 3 MiB (measured, nginx 1.31.7 with the config below
+# under docker).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: datasource-filter
+  namespace: mainbus-monitoring
+  labels:
+    app.kubernetes.io/name: datasource-filter
+    app.kubernetes.io/part-of: monitoring
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: datasource-filter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: datasource-filter
+        app.kubernetes.io/part-of: monitoring
+    spec:
+      # No Kubernetes API access: nginx only proxies.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      # Never both on one node (the platform has at least three), as the other
+      # workloads with a PodDisruptionBudget.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: datasource-filter
+      containers:
+        - name: nginx
+          # nginx-unprivileged 1.31 (nginx 1.31.10, the maintained
+          # nginx/nginx-unprivileged), multi-arch index pinned by digest: the
+          # image the Loki chart's own gateway names. Must match
+          # releases/<version>.yaml (monitoring.datasource_filter.image);
+          # mainbus test checks it.
+          # yamllint disable-line rule:line-length
+          image: docker.io/nginx/nginx-unprivileged:1.31.10-alpine3.24@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: loki
+              containerPort: 3100
+              protocol: TCP
+            - name: prometheus
+              containerPort: 9090
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: ${sizing_monitoring_metrics_nginx_requests_cpu:=10m}
+              memory: ${sizing_monitoring_metrics_nginx_requests_memory:=16Mi}
+            limits:
+              memory: ${sizing_monitoring_metrics_nginx_limits_memory:=64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # The name carries a hash of the content (kustomization.yaml), so a
+        # change of the lists rolls the pods.
+        - name: config
+          configMap:
+            name: datasource-filter-config
+        - name: tmp
+          emptyDir: {}
+---
+# Grafana's data sources point here: loki on 3100 and prometheus on 9090, the
+# ports they had on Loki and Prometheus.
+apiVersion: v1
+kind: Service
+metadata:
+  name: datasource-filter
+  namespace: mainbus-monitoring
+  labels:
+    app.kubernetes.io/name: datasource-filter
+    app.kubernetes.io/part-of: monitoring
+spec:
+  selector:
+    app.kubernetes.io/name: datasource-filter
+  # As the Service monitoring-prometheus has (README.md, "Replication"): each
+  # Grafana pod sticks to one filter pod, and that one to one Prometheus
+  # replica, so a graph never mixes the replicas' small differences.
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: 10800
+  ports:
+    - name: loki
+      port: 3100
+      targetPort: loki
+      protocol: TCP
+    - name: prometheus
+      port: 9090
+      targetPort: prometheus
+      protocol: TCP
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: datasource-filter
+  namespace: mainbus-monitoring
+  labels:
+    app.kubernetes.io/name: datasource-filter
+    app.kubernetes.io/part-of: monitoring
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: datasource-filter

@@ -1,0 +1,24 @@
+---
+# Before ADR-0030 a cert-manager Certificate of the same name owned the
+# Secret cert-manager/mainbus-ca, and would overwrite the intermediate with a
+# new in-cluster root. Flux prunes it once the change that removed it from
+# platform/mainbus-ca is in the repository Flux reads. Read-only, with
+# mainbus_ca_kubectl: the first server's kubectl from tasks/main.yml, the
+# workstation's from the preflight (roles/preflight), which runs it when the
+# cluster already answers. Sets mainbus_ca_old_certificate_problem: empty,
+# or what to do.
+- name: Look for the old in-cluster root Certificate
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_ca_kubectl }} -n cert-manager get certificates.cert-manager.io mainbus-ca
+      --ignore-not-found -o name
+  register: mainbus_ca_old_certificate
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Judge the old in-cluster root Certificate
+  ansible.builtin.set_fact:
+    mainbus_ca_old_certificate_problem: >-
+      {{ mainbus_ca_old_certificate_message
+         if mainbus_ca_old_certificate.stdout | default('') | length > 0 else '' }}

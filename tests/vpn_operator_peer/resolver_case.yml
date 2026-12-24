@@ -1,0 +1,41 @@
+---
+# One case of the VPN resolver's gate (stub_run.yml): the stub's Flux and
+# Deployment state, then a run of the role, then the DNS the interface and
+# the client file carry. resolver_case: revision, vpn_dns and wg_portal (the
+# revisions they applied), available, fresh (no interface, peer or file
+# before the run), expect (the interface's PeerDefDns after it).
+- name: "The stub's state for resolver case {{ resolver_case.name }}"
+  ansible.builtin.shell:
+    cmd: >-
+      printf %s {{ resolver_case.revision | quote }} > {{ (stub_dir ~ '/revision') | quote }} &&
+      printf %s {{ resolver_case.vpn_dns | quote }} > {{ (stub_dir ~ '/applied-vpn-dns') | quote }} &&
+      printf %s {{ resolver_case.wg_portal | quote }} > {{ (stub_dir ~ '/applied-wg-portal') | quote }} &&
+      {{ ('touch ' if resolver_case.available else 'rm -f ') ~ (stub_dir ~ '/vpn-dns-available') | quote }} &&
+      rm -f {{ conf | quote }}
+      {{ ('&& rm -f ' ~ (stub_dir ~ '/interface.json') | quote ~ ' ' ~ (stub_dir ~ '/peers.json') | quote)
+         if resolver_case.fresh else '' }}
+  changed_when: true
+
+- name: "Run the role in resolver case {{ resolver_case.name }}"
+  ansible.builtin.include_role:
+    name: vpn_operator_peer
+  vars:
+    vpn_operator_peer_kubectl: "{{ stub_dir }}/kubectl"
+    vpn_operator_peer_conf: "{{ conf }}"
+    vpn_operator_peer_ready_timeout: 2
+    vpn_operator_peer_dns_ready_timeout: 2
+    vpn_operator_peer_poll_delay: 1
+
+- name: "Read the interface in resolver case {{ resolver_case.name }}"
+  ansible.builtin.slurp:
+    src: "{{ stub_dir }}/interface.json"
+  register: resolver_iface
+
+- name: "The interface and the client file name the expected DNS in resolver case {{ resolver_case.name }}"
+  ansible.builtin.assert:
+    that:
+      - (resolver_iface.content | b64decode | from_json).PeerDefDns == resolver_case.expect
+      - ('DNS = ' ~ (resolver_case.expect | join(', ')) ~ ', ') in lookup('ansible.builtin.file', conf)
+      - (vpn_operator_peer_dns_wait.rc == 0) == (resolver_case.expect == ['10.43.0.53'])
+    fail_msg: "{{ resolver_iface.content | b64decode }} {{ vpn_operator_peer_dns_wait.stdout | default('') }}"
+    quiet: true

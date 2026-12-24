@@ -1,0 +1,43 @@
+#!/bin/bash
+# combustion: network
+# MainBus first boot for {{ backup_store_vm_name }}, the backup store's object
+# store (ADR-0031). Combustion runs this once, in the initrd, inside the
+# first transactional snapshot. Only what Ansible needs to reach it: the
+# name and SSH. Garage is backup_store_garage's.
+set -euo pipefail
+
+echo '{{ backup_store_vm_name }}' > /etc/hostname
+
+# Its address comes from the libvirt network's DHCP reservation, as the
+# nodes' does (backup_store_vm adds it to the running network). A static
+# NetworkManager profile written here lost, on the first boot, to the DHCP
+# connection NetworkManager keeps from the initrd.
+
+# SSH access for Ansible, key only.
+if ! command -v sshd >/dev/null 2>&1; then
+  zypper --non-interactive install --no-recommends openssh-server
+fi
+mkdir -p /root/.ssh
+chmod 0700 /root/.ssh
+echo '{{ mainbus_ssh_public_key }}' > /root/.ssh/authorized_keys
+chmod 0600 /root/.ssh/authorized_keys
+mkdir -p /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/10-mainbus.conf <<'EOF'
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+EOF
+systemctl enable sshd.service
+
+systemctl disable jeos-firstboot.service 2>/dev/null || true
+
+# No unattended updates or reboots (ADR-0014), as on the nodes: an update
+# is a deliberate step.
+systemctl disable transactional-update.timer 2>/dev/null || true
+systemctl disable rebootmgr.service 2>/dev/null || true
+if grep -q '^#\?[[:space:]]*REBOOT_METHOD=' /etc/transactional-update.conf 2>/dev/null; then
+  sed -i 's/^#\?[[:space:]]*REBOOT_METHOD=.*/REBOOT_METHOD=none/' /etc/transactional-update.conf
+else
+  echo 'REBOOT_METHOD=none' >> /etc/transactional-update.conf
+fi
+
+echo 'mainbus {{ mainbus_release }} backup store combustion done' > /etc/mainbus-firstboot

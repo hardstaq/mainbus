@@ -1,0 +1,62 @@
+---
+# The two buckets on S3 (ADR-0046, "The buckets"; https://docs.hardstaq.com/mainbus/aws.html#the-buckets),
+# both in aws.backup_region: Loki's bucket logs.bucket with
+# cluster_write, the backup bucket backup_store.bucket with backup_write
+# (no other kind may touch it). Created when missing, then kept as the ADR
+# has them: versioning (the backup bucket), Object Lock Compliance
+# mainbus_backup_object_lock_days on stage pre and prod, the lifecycle,
+# the public access block, BucketOwnerEnforced, SSE-S3, the bucket policy
+# (no request without TLS; on the backup bucket no DeleteBucket,
+# DeleteObjectVersion or BypassGovernanceRetention for anyone), the tags.
+# Never deleted here: no MainBus key may delete the backup bucket or a
+# version in it. Every call through the module mainbus_aws, the key read
+# from the two variables bin/mainbus sets for this run only.
+- name: Stop without the cluster_write or backup_write key
+  ansible.builtin.assert:
+    that: aws_buckets_missing_kinds | length == 0
+    fail_msg: >-
+      No {{ aws_buckets_missing_kinds | join(' or ') }} key in this run: run mainbus up -e {{ aws_buckets_env }},
+      which decrypts them (https://docs.hardstaq.com/mainbus/aws.html#how-a-run-gets-the-keys); store a missing one
+      first with mainbus
+      aws-key-set -e {{ aws_buckets_env }} --kind {{ (aws_buckets_missing_kinds + ['<kind>']) | first }}.
+    quiet: true
+
+- name: Stop outside aws
+  ansible.builtin.assert:
+    that: mainbus_provider == 'aws'
+    fail_msg: The buckets on S3 are for an environment on AWS (an aws section in {{ mainbus_env_file }}; ADR-0046).
+    quiet: true
+
+- name: The buckets, every call in aws.backup_region owned by the environment's account
+  module_defaults:
+    mainbus_aws:
+      region: "{{ aws_buckets_region }}"
+      endpoint_override: "{{ aws_buckets_endpoint_override }}"
+      expected_bucket_owner: "{{ aws_buckets_account }}"
+  block:
+    # Before any write: each key is its IAM user's in the environment's
+    # account.
+    - name: Ask AWS whose each key is
+      mainbus_aws:
+        kind: "{{ item }}"
+        service: sts
+        action: GetCallerIdentity
+        region: "{{ mainbus_aws_region }}"
+      loop: "{{ aws_buckets_kinds }}"
+      register: aws_buckets_identity
+
+    - name: Stop unless each key is its own IAM user's in {{ aws_buckets_account }}
+      ansible.builtin.assert:
+        that: aws_buckets_identity_problems | length == 0
+        fail_msg: "{{ aws_buckets_identity_problems | join(' ') }}"
+        quiet: true
+      vars:
+        aws_buckets_identity_problems: >-
+          {{ aws_buckets_identity.results | mainbus_aws_caller_problems(aws_buckets_env, aws_buckets_account) }}
+
+    - name: Each bucket
+      ansible.builtin.include_tasks: bucket.yml
+      loop: "{{ aws_buckets_list }}"
+      loop_control:
+        loop_var: aws_buckets_item
+        label: "{{ aws_buckets_item.what }} {{ aws_buckets_item.bucket }}"

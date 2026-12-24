@@ -1,0 +1,1741 @@
+---
+# Offline check of the stage Flux gets (ADR-0027): mainbus_flux_variables
+# (ansible/inventory/group_vars/all.yml) with the environment's file, once as
+# written and once without its stage key. A forgotten key must render as
+# prod, so load test tools refuse the installation, and so a lab's short
+# metrics retention is refused (mainbus_env_problems). Also the other
+# environment judgements of mainbus_env_problems that need cases: Forgejo's
+# limits, and the VM component, which runs where environment.yml has a
+# virtualization section (mainbus_vm_component). Also which code each
+# stage runs (the Code ref judgement, below). Run by `mainbus test`.
+- name: Stage judgement
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stage_env: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/environment.yml')
+          | from_yaml).all.vars.mainbus_env }}
+  tasks:
+    - name: The environment's stage reaches Flux as mainbus_stage
+      ansible.builtin.assert:
+        that: mainbus_flux_variables.mainbus_stage == stage_env.stage | default('prod')
+        fail_msg: "mainbus_stage: {{ mainbus_flux_variables.mainbus_stage | default('undefined') }}"
+        quiet: true
+
+    - name: Without a stage key, mainbus_stage is prod
+      ansible.builtin.assert:
+        that: mainbus_flux_variables.mainbus_stage == 'prod'
+        fail_msg: "mainbus_stage without a stage key: {{ mainbus_flux_variables.mainbus_stage | default('undefined') }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | dict2items | rejectattr('key', 'eq', 'stage') | items2dict }}"
+
+    # The Mail Relay's discard rule for the test domains
+    # (platform/mail-relay/README.md, "Test domains: accepted and
+    # discarded"): the exact tables on lab and pre; on prod, and without a
+    # stage key, no trace of a test domain in either variable.
+    - name: On lab and pre the relay discards the test domains
+      ansible.builtin.assert:
+        that:
+          - mainbus_flux_variables.mail_discard_access
+            == 'inline:{ nauvis.test=test_domain_discard, .nauvis.test=test_domain_discard }'
+          - mainbus_flux_variables.mail_discard_transport
+            == 'inline:{ nauvis.test=discard:test-domain, .nauvis.test=discard:test-domain }'
+        fail_msg: >-
+          {{ item }}: {{ mainbus_flux_variables.mail_discard_access }}
+          | {{ mainbus_flux_variables.mail_discard_transport }}
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'stage': item}) }}"
+      loop: [lab, pre]
+
+    - name: On prod, or without a stage key, the relay has no discard rule
+      ansible.builtin.assert:
+        that:
+          - mainbus_flux_variables.mail_discard_access == 'static:DUNNO'
+          - mainbus_flux_variables.mail_discard_transport == ''
+          - "'mail_discard_transport' in mainbus_flux_variables"
+        fail_msg: >-
+          {{ item }}: {{ mainbus_flux_variables.mail_discard_access }}
+          | {{ mainbus_flux_variables.mail_discard_transport }}
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'stage': item}) if item == 'prod'
+             else stage_env | dict2items | rejectattr('key', 'eq', 'stage') | items2dict }}
+      loop: [prod, absent]
+
+    # Prometheus's retention
+    # (https://docs.hardstaq.com/mainbus/environments.html#the-metrics-section):
+    # a copy of the lab's file without its stage is prod, and its 3 days are
+    # refused before anything is published; 14 days pass.
+    - name: Without a stage key, the lab's 3 days of metrics are refused
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'at least 7d on stage prod') | list | length == 1
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | dict2items | rejectattr('key', 'eq', 'stage') | items2dict
+             | combine({'metrics': {'retention': '3d', 'volume_gib': 10}}) }}
+
+    - name: Without a stage key, 14 days of metrics pass
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'metrics in ') | list | length == 0
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | dict2items | rejectattr('key', 'eq', 'stage') | items2dict
+             | combine({'metrics': {'retention': '14d', 'volume_gib': 20}}) }}
+
+    # Forgejo's limits
+    # (https://docs.hardstaq.com/mainbus/environments.html#the-forgejo-section):
+    # the lab's pass; a quota that leaves no room on the volume, an LFS
+    # object above the quota, or a value that is not a whole number are
+    # refused before anything is published; a missing key is named.
+    - name: The lab's Forgejo limits pass
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'forgejo in ') | list | length == 0
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env }}"
+
+    - name: Forgejo limits that do not fit the volume are refused
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'forgejo in ') | list | length == 1
+        fail_msg: "{{ item | string }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'forgejo': item}) }}"
+      loop:
+        - {volume_gib: 10, quota_gib: 6, lfs_max_file_mib: 512}
+        - {volume_gib: 10, quota_gib: 1, lfs_max_file_mib: 2048}
+        - {volume_gib: 10, quota_gib: '2', lfs_max_file_mib: 512}
+        - {volume_gib: 10, quota_gib: 0, lfs_max_file_mib: 512}
+
+    - name: A missing Forgejo limit is named
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'lacks forgejo.quota_gib') | list | length == 1
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'forgejo': {'volume_gib': 10, 'lfs_max_file_mib': 512}}) }}"
+
+    # The alert receiver's networks
+    # (https://docs.hardstaq.com/mainbus/environments.html#the-alerting-section):
+    # one cidr, or a list cidrs, reach Flux as one JSON list of ipBlock peers;
+    # both, neither, an empty list or a string are refused, since an empty `to`
+    # in the egress NetworkPolicy would allow every address.
+    - name: The lab's one cidr is a list of one peer, and passes
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | select('search', 'alerting.webhook in ') | list | length == 0
+          - >-
+            mainbus_flux_variables.alerting_webhook_peers
+            == '[{"ipBlock": {"cidr": "' ~ stage_env.alerting.webhook.cidr ~ '"}}]'
+        fail_msg: "{{ mainbus_flux_variables.alerting_webhook_peers }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env }}"
+
+    - name: A list of cidrs is one peer each, and passes
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | select('search', 'alerting.webhook in ') | list | length == 0
+          - mainbus_flux_variables.alerting_webhook_peers is string
+          - >-
+            mainbus_flux_variables.alerting_webhook_peers
+            == '[{"ipBlock": {"cidr": "192.0.2.10/32"}}, {"ipBlock": {"cidr": "198.51.100.0/24"}}]'
+        fail_msg: "{{ mainbus_flux_variables.alerting_webhook_peers }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'alerting': {'webhook': {'url': 'https://192.0.2.10/alertmanager', 'port': 443,
+                                                           'cidrs': ['192.0.2.10/32', '198.51.100.0/24']}}}) }}
+
+    - name: Both, neither, an empty list or a string of cidrs are refused
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'alerting.webhook in ') | list | length == 1
+        fail_msg: "{{ item | string }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'alerting': {'webhook': {'url': 'http://192.0.2.10:9095/alertmanager',
+                                                           'port': 9095} | combine(item)}}) }}
+      loop:
+        - {cidr: 192.0.2.10/32, cidrs: [192.0.2.10/32]}
+        - {}
+        - {cidrs: []}
+        - {cidrs: 192.0.2.10/32}
+        - {cidr: ''}
+
+    # The receiver
+    # (https://docs.hardstaq.com/mainbus/alerts.html#receivers): alerting
+    # has exactly one of webhook or discord, and Flux gets it as
+    # alerting_receiver, the Component monitoring-metrics and
+    # monitoring-alerts select. Only a webhook has alerting_webhook_*:
+    # Flux substitutes strictly, and with Discord nothing refers to them.
+    - name: The lab's webhook is the receiver webhook, with its three variables
+      ansible.builtin.assert:
+        that:
+          - mainbus_alerting_receiver == 'webhook'
+          - mainbus_flux_variables.alerting_receiver == 'webhook'
+          - mainbus_flux_variables.alerting_webhook_url == stage_env.alerting.webhook.url
+          - mainbus_flux_variables.alerting_webhook_port == stage_env.alerting.webhook.port | string
+          - mainbus_env_problems | select('search', 'alerting') | list | length == 0
+        fail_msg: "{{ mainbus_flux_variables }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env }}"
+
+    - name: Discord alone passes, without the webhook's keys or variables
+      ansible.builtin.assert:
+        that:
+          - mainbus_alerting_receiver == 'discord'
+          - mainbus_flux_variables.alerting_receiver == 'discord'
+          - mainbus_flux_variables.keys() | select('match', 'alerting_webhook_') | list | length == 0
+          - mainbus_env_problems | select('search', 'alerting') | list | length == 0
+        fail_msg: >-
+          {{ mainbus_flux_variables | dict2items | selectattr('key', 'match', 'alerting') | list }}:
+          {{ mainbus_env_problems }}
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'alerting': {'discord': {}}}) }}"
+
+    - name: Both receivers, neither, a Discord with keys, or another key are refused
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'needs exactly one receiver') | list | length == 1
+        fail_msg: "{{ item | string }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'alerting': item}) }}"
+      loop:
+        - {webhook: {url: 'http://192.0.2.10:9095/alertmanager', port: 9095, cidr: 192.0.2.10/32}, discord: {}}
+        - {}
+        - {discord: {webhook_url: 'https://discord.com/api/webhooks/x'}}
+        - {discord: null}
+        - {discord: {}, slack: {}}
+
+    # The VM component (platform/vms, KubeVirt and CDI) is optional
+    # (ADR-0038): an environment without a
+    # virtualization section runs none (its clusters/<env> selects none,
+    # tests/render/validate.py), and Flux then gets no
+    # virtualization_infra_replicas. The lab selects it.
+    - name: Keep the lab's Flux variables as written
+      ansible.builtin.set_fact:
+        stage_flux_variables: "{{ mainbus_flux_variables }}"
+
+    - name: The lab selects the VM component, and Flux gets its infra replicas
+      ansible.builtin.assert:
+        that:
+          - mainbus_vm_component | bool
+          - mainbus_flux_variables.virtualization_infra_replicas == stage_env.virtualization.infra_replicas | string
+          - mainbus_env_problems | select('search', 'virtualization') | list | length == 0
+        fail_msg: >-
+          {{ mainbus_vm_component }}: {{ mainbus_flux_variables.virtualization_infra_replicas | default('undefined') }}
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env }}"
+
+    - name: An environment without a virtualization section selects no VM component
+      ansible.builtin.assert:
+        that: not (mainbus_vm_component | bool)
+        fail_msg: "mainbus_vm_component: {{ mainbus_vm_component }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | dict2items | rejectattr('key', 'eq', 'virtualization') | items2dict }}"
+
+    - name: Without the VM component and its section, nothing is missing and Flux gets the rest unchanged
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | select('search', 'virtualization') | list | length == 0
+          - "'virtualization_infra_replicas' not in mainbus_flux_variables"
+          - mainbus_flux_variables | dict2items | rejectattr('key', 'eq', 'virtualization_infra_replicas') | items2dict
+            == stage_flux_variables | dict2items | rejectattr('key', 'eq', 'virtualization_infra_replicas') | items2dict
+        fail_msg: "{{ mainbus_env_problems }}: {{ mainbus_flux_variables }}"
+        quiet: true
+      vars:
+        mainbus_vm_component: false
+        mainbus_env: "{{ stage_env | dict2items | rejectattr('key', 'eq', 'virtualization') | items2dict }}"
+
+    - name: Without the VM component, a virtualization section reaches Flux as nothing
+      ansible.builtin.assert:
+        that: "'virtualization_infra_replicas' not in mainbus_flux_variables"
+        fail_msg: "mainbus_flux_variables: {{ mainbus_flux_variables }}"
+        quiet: true
+      vars:
+        mainbus_vm_component: false
+        mainbus_env: "{{ stage_env }}"
+
+    - name: With the VM component, a missing virtualization section is named
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'lacks virtualization.infra_replicas') | list | length == 1
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_vm_component: true
+        mainbus_env: "{{ stage_env | dict2items | rejectattr('key', 'eq', 'virtualization') | items2dict }}"
+
+    # authentik's web workers
+    # (https://docs.hardstaq.com/mainbus/environments.html#the-authentik-section):
+    # absent is authentik's 2; 1 and the most the connection budget
+    # holds pass; more, 0, a string or another key is refused.
+    - name: Without an authentik section, 2 web workers reach Flux
+      ansible.builtin.assert:
+        that:
+          - mainbus_authentik_problems == []
+          - mainbus_flux_variables.authentik_web_workers == '2'
+        fail_msg: "{{ mainbus_authentik_problems }}: {{ mainbus_flux_variables.authentik_web_workers | default('') }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | dict2items | rejectattr('key', 'eq', 'authentik') | items2dict }}"
+
+    - name: Web workers within the budget pass and reach Flux
+      ansible.builtin.assert:
+        that:
+          - mainbus_authentik_problems == []
+          - mainbus_flux_variables.authentik_web_workers == item | string
+        fail_msg: "{{ item }}: {{ mainbus_authentik_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'authentik': {'web_workers': item}}) }}"
+      loop: [1, "{{ mainbus_authentik_web_workers_max }}"]
+
+    - name: Web workers beyond the budget, or not a whole number, are refused
+      ansible.builtin.assert:
+        that: mainbus_authentik_problems | select('search', item.says) | list | length == 1
+        fail_msg: "{{ item.change | string }}: {{ mainbus_authentik_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'authentik': item.change}) }}"
+      loop:
+        - {change: {web_workers: 3}, says: 'do not fit its connection budget'}
+        - {change: {web_workers: 0}, says: '^authentik.web_workers in '}
+        - {change: {web_workers: '2'}, says: '^authentik.web_workers in '}
+        - {change: {web_workers: true}, says: '^authentik.web_workers in '}
+        - {change: {web_workers: 2, threads: 4}, says: 'has only the key web_workers'}
+      loop_control:
+        label: "{{ item.change | string }}"
+
+    # Node recovery
+    # (https://docs.hardstaq.com/mainbus/environments.html#the-node_recovery-section):
+    # absent is off; true and false pass; anything else is refused.
+    - name: Without a node_recovery section, recovery is off
+      ansible.builtin.assert:
+        that:
+          - mainbus_node_recovery_problems == []
+          - not (mainbus_node_recovery | bool)
+        fail_msg: "{{ mainbus_node_recovery_problems }}: {{ mainbus_node_recovery }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | dict2items | rejectattr('key', 'eq', 'node_recovery') | items2dict }}"
+
+    - name: A node_recovery.enabled of true or false passes and is what node_base gets
+      ansible.builtin.assert:
+        that:
+          - mainbus_node_recovery_problems == []
+          - (mainbus_node_recovery | bool) == item
+        fail_msg: "{{ item }}: {{ mainbus_node_recovery_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'node_recovery': {'enabled': item}}) }}"
+      loop: [true, false]
+
+    - name: A node_recovery that is not one boolean enabled is refused
+      ansible.builtin.assert:
+        that:
+          - mainbus_node_recovery_problems | length == 1
+          - mainbus_node_recovery_problems[0] is search('^node_recovery in .* has only the key enabled')
+          - mainbus_env_problems | select('search', '^node_recovery in ') | list | length == 1
+        fail_msg: "{{ item | string }}: {{ mainbus_node_recovery_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'node_recovery': item}) }}"
+      loop:
+        - {enabled: 'yes'}
+        - {enabled: 1}
+        - {enabled: true, watchdog_secs: 30}
+        - {}
+        - true
+      loop_control:
+        label: "{{ item | string }}"
+
+    # The kubelet's reservations
+    # (https://docs.hardstaq.com/mainbus/environments.html#the-kubelet-section):
+    # required, with no default in the shared code; the sample's pass; a
+    # missing section or key is named as missing; a quantity in another
+    # form, a soft threshold not above the hard one, a grace of 0, an
+    # unknown key, or more than a quarter of the libvirt node is refused.
+    - name: The sample's kubelet section passes
+      ansible.builtin.assert:
+        that:
+          - mainbus_kubelet_problems == []
+          - mainbus_env_problems | select('search', 'kubelet') | list == []
+        fail_msg: "{{ mainbus_kubelet_problems }} {{ mainbus_env_problems | select('search', 'kubelet') | list }}"
+        quiet: true
+
+    - name: Without a kubelet section, every one of its keys is named as missing
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_missing | select('match', '^kubelet[.]') | list | length == 8
+          - mainbus_env_problems | select('search', 'lacks .*kubelet[.]system_reserved[.]cpu') | list | length == 1
+        fail_msg: "{{ mainbus_env_missing }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | dict2items | rejectattr('key', 'eq', 'kubelet') | items2dict }}"
+
+    - name: A kubelet section with a key missing names that key
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_missing | select('match', '^kubelet[.]') | list == ['kubelet.eviction.soft_grace_seconds']
+          - mainbus_kubelet_problems == []
+        fail_msg: "{{ mainbus_env_missing }} {{ mainbus_kubelet_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'kubelet': stage_env.kubelet
+                                             | combine({'eviction': stage_env.kubelet.eviction | dict2items
+                                                                    | rejectattr('key', 'eq', 'soft_grace_seconds')
+                                                                    | items2dict})}) }}
+
+    - name: A kubelet section that is wrong is refused, with its fix
+      ansible.builtin.assert:
+        that:
+          - mainbus_kubelet_problems | length == 1
+          - mainbus_kubelet_problems[0] is search(item.says)
+          - mainbus_env_problems | select('search', item.says) | list | length == 1
+        fail_msg: "{{ item.change | string }}: {{ mainbus_kubelet_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'kubelet': item.change}, recursive=true) }}"
+      loop:
+        - {change: {system_reserved: {cpu: '0.1'}}, says: '^kubelet.system_reserved.cpu in .* millicores'}
+        - {change: {kube_reserved: {cpu: 200}}, says: '^kubelet.kube_reserved.cpu in .* millicores'}
+        - {change: {kube_reserved: {memory: 1G}}, says: '^kubelet.kube_reserved.memory in .* Mi or Gi'}
+        - {change: {eviction: {hard_memory: '5%'}}, says: '^kubelet.eviction.hard_memory in .* Mi or Gi'}
+        - {change: {eviction: {soft_memory: 500Mi}}, says: 'soft_memory in .* must be above hard_memory'}
+        - {change: {eviction: {max_pod_grace_seconds: 0}}, says: 'max_pod_grace_seconds in .* at least 1'}
+        - {change: {eviction: {soft_grace_seconds: '90s'}}, says: 'soft_grace_seconds in .* at least 1'}
+        - {change: {eviction: {min_reclaim: 1Gi}}, says: '^kubelet.eviction in .* has the keys'}
+        - {change: {enforce: [pods]}, says: '^kubelet in .* has the sections'}
+        - {change: {kube_reserved: {cpu: 1500m}}, says: 'reserves 1600m of CPU, more than 25%'}
+        - {change: {kube_reserved: {memory: 4Gi}}, says: 'more than 25% of the 12288Mi of libvirt.node'}
+      loop_control:
+        label: "{{ item.change | string }}"
+
+    # Sizes and retention
+    # (https://docs.hardstaq.com/mainbus/environments.html: the logs, db,
+    # vaultwarden and backups sections): the lab's pass and reach Flux as
+    # the values the manifests held before; a copy of the lab's file without
+    # its stage is prod and still passes, at the floors; less on prod, a
+    # value that is not a whole number, or a missing key is refused; Loki's
+    # bucket is judged on every stage.
+    - name: The lab's sizes and retention pass and reach Flux and RKE2 as before
+      ansible.builtin.assert:
+        that:
+          - mainbus_sizing_problems == []
+          - mainbus_flux_variables.loki_retention == '168h'
+          - mainbus_flux_variables.loki_volume == '10Gi'
+          - mainbus_flux_variables.db_volume == '5Gi'
+          - mainbus_flux_variables.db_wal_volume == '2Gi'
+          - mainbus_flux_variables.db_memory == '1Gi'
+          - mainbus_flux_variables.db_shared_buffers == '256MB'
+          - mainbus_flux_variables.db_effective_cache_size == '512MB'
+          - mainbus_flux_variables.vaultwarden_volume == '1Gi'
+          - mainbus_flux_variables.backup_db_retention == '7d'
+          - mainbus_flux_variables.backup_volume_daily_retain == '7'
+          - mainbus_flux_variables.backup_volume_weekly_retain == '4'
+          - mainbus_flux_variables.backup_volume_concurrency == '2'
+          - mainbus_flux_variables.backup_etcd_weekly_min_age == '26d'
+          - mainbus_etcd_s3_retention == '21'
+        fail_msg: "{{ mainbus_sizing_problems }}: {{ mainbus_flux_variables }} {{ mainbus_etcd_s3_retention }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env }}"
+
+    - name: Other sizes reach Flux in the units their manifests take
+      ansible.builtin.assert:
+        that:
+          - mainbus_sizing_problems == []
+          - mainbus_flux_variables.loki_retention == '336h'
+          - mainbus_flux_variables.db_memory == '1536Mi'
+          - mainbus_flux_variables.db_shared_buffers == '384MB'
+          - mainbus_flux_variables.db_effective_cache_size == '768MB'
+          - mainbus_flux_variables.backup_etcd_weekly_min_age == '33d'
+          - mainbus_etcd_s3_retention == '30'
+        fail_msg: "{{ mainbus_sizing_problems }}: {{ mainbus_flux_variables }} {{ mainbus_etcd_s3_retention }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'logs': {'retention': '14d'}, 'db': {'memory_mib': 1536},
+                                  'backups': {'etcd': {'daily': 10, 'weekly': 5}}}, recursive=true) }}
+
+    - name: Without a stage key, the lab's sizes and retention pass at the prod floors
+      ansible.builtin.assert:
+        that: mainbus_sizing_problems == []
+        fail_msg: "{{ mainbus_sizing_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | dict2items | rejectattr('key', 'eq', 'stage') | items2dict }}"
+
+    - name: Without a stage key, less than the floors is refused
+      ansible.builtin.assert:
+        that: mainbus_sizing_problems | select('search', item.says) | list | length == 1
+        fail_msg: "{{ item.change | string }}: {{ mainbus_sizing_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | dict2items | rejectattr('key', 'eq', 'stage') | items2dict
+             | combine(item.change, recursive=true) }}
+      loop:
+        - {change: {logs: {retention: 3d}}, says: 'at least 7d on stage prod'}
+        - {change: {backups: {db_days: 3}}, says: 'keeps less than stage prod needs'}
+        - {change: {backups: {volumes: {daily: 5}}}, says: 'keeps less than stage prod needs'}
+        - {change: {backups: {etcd: {weekly: 2}}}, says: 'keeps less than stage prod needs'}
+      loop_control:
+        label: "{{ item.change | string }}"
+
+    - name: Sizes and retention that are not whole numbers are refused
+      ansible.builtin.assert:
+        that: mainbus_sizing_problems | select('search', item.says) | list | length == 1
+        fail_msg: "{{ item.change | string }}: {{ mainbus_sizing_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine(item.change, recursive=true) }}"
+      loop:
+        - {change: {logs: {retention: 168h}}, says: '^logs in '}
+        - {change: {logs: {volume_gib: 0}}, says: '^logs in '}
+        - {change: {db: {volume_gib: '5'}}, says: '^db in '}
+        - {change: {db: {memory_mib: 256}}, says: '^db in '}
+        - {change: {vaultwarden: {volume_gib: 0}}, says: '^vaultwarden.volume_gib in '}
+        - {change: {backups: {volumes: {concurrency: 0}}}, says: 'whole numbers of at least 1'}
+        - {change: {backups: {etcd: {daily: true}}}, says: 'whole numbers of at least 1'}
+      loop_control:
+        label: "{{ item.change | string }}"
+
+    - name: A missing size or retention is named
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | select('search', 'lacks .*backups.etcd.weekly') | list | length == 1
+          - mainbus_sizing_problems == []
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'backups': stage_env.backups
+                                  | combine({'etcd': {'daily': 7}})}) }}
+
+    - name: Loki's bucket breaking the bucket name rule, or being the backup bucket, is refused on every stage
+      ansible.builtin.assert:
+        that: mainbus_sizing_problems | select('search', item.says) | list | length == 1
+        fail_msg: "{{ item.bucket }}: {{ mainbus_sizing_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'logs': {'bucket': item.bucket}}, recursive=true) }}"
+      loop:
+        - {bucket: mainbus-local-logs, says: '^logs.bucket in .* is lowercase letters and digits only'}
+        - {bucket: "{{ stage_env.backup_store.bucket }}", says: '^logs.bucket in .* must not be backup_store.bucket'}
+      loop_control:
+        label: "{{ item.bucket }}"
+
+    - name: A missing logs.bucket is named, not judged
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | select('search', 'lacks .*logs.bucket') | list | length == 1
+          - mainbus_sizing_problems == []
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'logs': stage_env.logs | dict2items | rejectattr('key', 'eq', 'bucket')
+                                          | items2dict}) }}
+
+# Stage prod (ADR-0027;
+# https://docs.hardstaq.com/mainbus/environments.html#stage-prod): what a
+# production installation may not run with, judged by mainbus_stage_problems
+# (ansible/filter_plugins/mainbus_env.py). The lab's file made prod (with 14
+# days of metrics, which prod needs anyway): its 2 Longhorn replicas and 1
+# KubeVirt infra replica are refused, each accepted for one run with its -e
+# flag; the host firewall off and SSH open to the internet are refused, the
+# open sources accepted in the file with firewall.open_accepted. Also the
+# maintenance section's shape, on every stage (mainbus_maintenance_problems);
+# the window itself is the preflight's (tests/preflight). And the deploy key
+# hint, gh for GitHub only.
+- name: Stage prod judgement
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stage_env: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/environment.yml')
+          | from_yaml).all.vars.mainbus_env }}
+    prod_env: >-
+      {{ stage_env | combine({'stage': 'prod', 'metrics': {'retention': '14d'},
+                              'storage': {'replicas': 3}, 'virtualization': {'infra_replicas': 2},
+                              'code': {'ref': 'refs/tags/' ~ stage_env.release}},
+                             recursive=true) }}
+    stage_prod: on stage prod in
+    # These cases judge the prod clauses as if the release were certified
+    # (the code's ref on prod: the Code ref judgement, below).
+    mainbus_release_status: certified
+  tasks:
+    - name: The lab's file made prod with 3 replicas, 2 infra replicas and its firewall passes
+      ansible.builtin.assert:
+        that: mainbus_env_problems == []
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ prod_env }}"
+
+    - name: On the lab the same values as the lab's pass, prod's clauses hold only prod
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', stage_prod) | list == []
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'firewall': {'enabled': false, 'operator_sources': ['0.0.0.0/0']}},
+                                 recursive=true) }}
+
+    # One case per clause: what changes from the passing prod file, what the
+    # one message must say, and the -e flag that accepts it.
+    - name: Each prod clause is refused, and accepted for one run with its -e flag
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | length == 1
+          - mainbus_env_problems[0] is search(item.search)
+          - mainbus_env_problems[0] is search('-e mainbus_prod_accept_' ~ item.accept ~ '=true')
+          - >-
+            (mainbus_env | mainbus_stage_problems(mainbus_env_file, 'prod', mainbus_provider, true,
+                                                  mainbus_prod_accepted | combine({item.accept: true}))) == []
+        fail_msg: "{{ item.name }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ prod_env | combine(item.env, recursive=true) }}"
+      loop:
+        - name: the lab's 2 Longhorn replicas
+          env: {storage: {replicas: 2}}
+          search: storage.replicas is 2 on stage prod in .* at least 3 copies
+          accept: storage_replicas
+        - name: one KubeVirt infra replica
+          env: {virtualization: {infra_replicas: 1}}
+          search: virtualization.infra_replicas is 1 on stage prod in
+          accept: infra_replicas
+        - name: the host firewall off
+          env: {firewall: {enabled: false}}
+          search: firewall.enabled is false on stage prod in
+          accept: firewall_off
+        - name: SSH open to the internet
+          env: {firewall: {operator_sources: [0.0.0.0/0]}}
+          search: whole internet .*0.0.0.0/0.* firewall.open_accepted
+          accept: open_sources
+        - name: the internet next to the operator
+          env: {firewall: {operator_sources: [10.77.0.1/32, 0.0.0.0/0]}}
+          search: whole internet .*0.0.0.0/0
+          accept: open_sources
+        - name: all of IPv6, however it is spelled
+          env: {firewall: {operator_sources: [10.77.0.1/32, "::0/0"]}}
+          search: whole internet .*::0/0
+          accept: open_sources
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Without a stage key, which is prod, the lab's 2 Longhorn replicas are refused
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'storage.replicas is 2 on stage prod') | list | length == 1
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ prod_env | dict2items | rejectattr('key', 'eq', 'stage') | items2dict
+             | combine({'storage': {'replicas': 2}}, recursive=true) }}
+
+    - name: The -e flags reach the judgement, as bin/mainbus up <env> -e passes them
+      ansible.builtin.assert:
+        that: mainbus_env_problems == []
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ prod_env | combine({'storage': {'replicas': 2}, 'virtualization': {'infra_replicas': 1},
+                                 'firewall': {'enabled': false}}, recursive=true) }}
+        mainbus_prod_accept_storage_replicas: "true"
+        mainbus_prod_accept_infra_replicas: "true"
+        mainbus_prod_accept_firewall_off: "true"
+
+    - name: Without the VM component, KubeVirt's infra replicas are not judged
+      ansible.builtin.assert:
+        that: mainbus_env_problems == []
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_vm_component: false
+        mainbus_env: "{{ prod_env | combine({'virtualization': {'infra_replicas': 1}}, recursive=true) }}"
+
+    - name: SSH open to the internet passes on prod when the file records the choice
+      ansible.builtin.assert:
+        that: mainbus_env_problems == []
+        fail_msg: "mainbus_env_problems: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ prod_env | combine({'firewall': {'operator_sources': ['0.0.0.0/0'], 'open_accepted': true}},
+                                recursive=true) }}
+
+    - name: The key firewall.open_accepted is true or false, on every stage
+      ansible.builtin.assert:
+        that: >-
+          mainbus_env_problems | select('search', 'firewall.open_accepted in .* is true or false') | list
+          | length == 1
+        fail_msg: "{{ item }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ (prod_env if item == 'prod' else stage_env)
+             | combine({'firewall': {'open_accepted': 'yes'}}, recursive=true) }}
+      loop: [prod, lab]
+
+    # The deploy key hint of the preflight and flux_access: the gh command
+    # only where the repository is on GitHub.
+    - name: The deploy key hint is a gh command only for a repository on GitHub
+      ansible.builtin.assert:
+        that: mainbus_flux_sync.deploy_key_hint is search(item.hint)
+        fail_msg: "{{ item.url }}: {{ mainbus_flux_sync.deploy_key_hint }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'flux_sync': {'url': item.url}}, recursive=true) }}"
+      loop:
+        - url: ssh://git@github.com/hardstaq/mainbus.git
+          hint: >-
+            ^gh repo deploy-key add \S+/flux-deploy-key.pub -R hardstaq/mainbus
+            -t mainbus-{{ mainbus_environment }}-flux$
+        - url: ssh://git@forge.example.test/ops/platform.git
+          hint: ^(?!gh )\S+/flux-deploy-key.pub as a deploy key of ssh://git@forge.example.test/ops/platform.git on
+      loop_control:
+        label: "{{ item.url }}"
+
+    # maintenance.window (ADR-0032): absent is fine for the judgement of the
+    # file (the preflight of maintain and rebuild refuses it on prod); when
+    # present, its four keys and nothing else.
+    - name: A valid maintenance window passes
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'maintenance') | list == []
+        fail_msg: "{{ item | string }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ prod_env | combine({'maintenance': {'window': item}}) }}"
+      loop:
+        - {day: 2nd tue, start: "22:00", hours: 6, timezone: Europe/Berlin}
+        - {day: last sun, start: "00:00", hours: 24, timezone: UTC}
+        - {day: 15, start: "23:30", hours: 1, timezone: Europe/Madrid}
+
+    - name: An invalid maintenance window is refused
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'maintenance.window in .* needs exactly') | list | length == 1
+        fail_msg: "{{ item | string }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'maintenance': item}) }}"
+      loop:
+        - {window: {day: 29, start: "22:00", hours: 6, timezone: Europe/Berlin}}
+        - {window: {day: 5th tue, start: "22:00", hours: 6, timezone: Europe/Berlin}}
+        - {window: {day: 2nd tue, start: "24:00", hours: 6, timezone: Europe/Berlin}}
+        - {window: {day: 2nd tue, start: "22:00", hours: 25, timezone: Europe/Berlin}}
+        - {window: {day: 2nd tue, start: "22:00", hours: "6", timezone: Europe/Berlin}}
+        - {window: {day: 2nd tue, start: "22:00", hours: 6, timezone: Mars/Olympus}}
+        - {window: {day: 2nd tue, start: "22:00", hours: 6}}
+        - {window: {day: 2nd tue, start: "22:00", hours: 6, timezone: UTC, notice_days: 5}}
+        - {}
+        - monthly
+
+    - name: An unquoted start, which YAML 1.1 reads as minutes, is told to be quoted
+      ansible.builtin.assert:
+        that: >-
+          mainbus_env_problems | select('search', 'start reads as the number 1320: an unquoted 22:00 is a number'
+          ~ ' in YAML, quote it: start: "22:00"') | list | length == 1
+        fail_msg: "{{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'maintenance': {'window': {'day': '2nd tue', 'start': 1320, 'hours': 6,
+                                                              'timezone': 'Europe/Berlin'}}}) }}
+
+# Two sources and which code each stage runs (ADR-0040;
+# https://docs.hardstaq.com/mainbus/environments.html#two-sources and
+# "Which code each stage runs"): mainbus_code_problems
+# (ansible/filter_plugins/mainbus_env.py) through mainbus_env_problems, on
+# the lab's file (a code section, stage lab) with the stage and the refs
+# changed. On every stage flux_sync.ref is a branch; the code's ref is a
+# branch or a tag of the release on lab, the release's tag or one of its rc
+# on pre, exactly the certified release's tag on prod. A code section is
+# required: the single-source mode left with the environments in the code
+# repository (ADR-0040, "Migration", step 6).
+- name: Code ref judgement
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stage_env: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/environment.yml')
+          | from_yaml).all.vars.mainbus_env }}
+    release_tag: refs/tags/{{ stage_env.release }}
+    no_code: "{{ stage_env | dict2items | rejectattr('key', 'eq', 'code') | items2dict }}"
+    code_problems: >-
+      {{ mainbus_env_problems | select('search', 'code[.]ref in |flux_sync[.]ref in |not certified') | list }}
+  tasks:
+    - name: The lab's file names its code, and its ref passes
+      ansible.builtin.assert:
+        that:
+          - stage_env.code.ref is match('refs/heads/')
+          - code_problems == []
+        fail_msg: "{{ code_problems }}"
+        quiet: true
+
+    - name: Each stage takes the refs it may run
+      ansible.builtin.assert:
+        that: code_problems == []
+        fail_msg: "{{ item.stage }} {{ item.ref }}: {{ code_problems }}"
+        quiet: true
+      vars:
+        mainbus_release_status: "{{ item.status | default('draft') }}"
+        mainbus_env: "{{ stage_env | combine({'stage': item.stage, 'code': {'ref': item.ref}}, recursive=true) }}"
+      loop:
+        - {stage: lab, ref: refs/heads/master}
+        - {stage: lab, ref: refs/heads/feature/x}
+        - {stage: lab, ref: "{{ release_tag }}"}
+        - {stage: lab, ref: "{{ release_tag }}-alpha.3"}
+        - {stage: lab, ref: "{{ release_tag }}-rc.1"}
+        - {stage: pre, ref: "{{ release_tag }}"}
+        - {stage: pre, ref: "{{ release_tag }}-rc.2"}
+        - {stage: prod, ref: "{{ release_tag }}", status: certified}
+      loop_control:
+        label: "{{ item.stage }} {{ item.ref }}"
+
+    - name: Each stage refuses the refs it may not run, saying what it takes
+      ansible.builtin.assert:
+        that:
+          - code_problems | length == 1
+          - code_problems[0] is search(item.says)
+        fail_msg: "{{ item.stage }} {{ item.ref }}: {{ code_problems }}"
+        quiet: true
+      vars:
+        mainbus_release_status: "{{ item.status | default('draft') }}"
+        mainbus_env: >-
+          {{ stage_env | combine({'stage': item.stage, 'code': {'ref': item.ref}}, recursive=true)
+             if item.stage != 'absent' else
+             stage_env | dict2items | rejectattr('key', 'eq', 'stage') | items2dict
+             | combine({'code': {'ref': item.ref}}, recursive=true) }}
+      loop:
+        - {stage: lab, ref: master, says: a lab environment runs a branch}
+        - {stage: lab, ref: refs/pull/7/head, says: a lab environment runs a branch}
+        - {stage: lab, ref: refs/tags/v9.9.9, says: or a tag of its release}
+        - {stage: lab, ref: "{{ release_tag }}-pre.1", says: or one of its pre-releases}
+        - {stage: pre, ref: refs/heads/master, says: never a branch}
+        - {stage: pre, ref: "{{ release_tag }}-alpha.1", says: or one of its release candidates}
+        - {stage: pre, ref: refs/tags/v9.9.9, says: a pre environment runs its release's tag}
+        - {stage: prod, ref: "{{ release_tag }}-rc.1", status: certified, says: runs exactly its release's tag}
+        - {stage: prod, ref: refs/heads/master, status: certified, says: runs exactly its release's tag}
+        - {stage: prod, ref: "{{ release_tag }}", status: draft, says: is draft, not certified}
+        - {stage: prod, ref: "{{ release_tag }}", status: '', says: is without a status, not certified}
+        # No stage key is prod (ADR-0027).
+        - {stage: absent, ref: refs/heads/master, status: certified, says: on stage prod. a production}
+      loop_control:
+        label: "{{ item.stage }} {{ item.ref }} {{ item.status | default('draft') }}"
+
+    # The release must be the one this checkout builds (the Dockerfile's
+    # ARG VERSION): on an existing installation the registry already holds
+    # the old release's image, so nothing else would refuse it.
+    - name: The sample's release is the one this checkout builds
+      ansible.builtin.assert:
+        that:
+          - mainbus_checkout_image_version is match('v[0-9]')
+          - mainbus_env_problems | select('search', 'is not the release this checkout builds') | list == []
+        fail_msg: "{{ mainbus_checkout_image_version }}: {{ mainbus_env_problems }}"
+        quiet: true
+
+    - name: A release the checkout does not build is refused, on every stage
+      ansible.builtin.assert:
+        that:
+          - >-
+            mainbus_env_problems | select('search', 'release ' ~ stage_env.release
+                                          ~ ' in .* is not the release this checkout builds') | list | length == 1
+        fail_msg: "{{ item }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_checkout_image_version: v9.9.9-dev
+        mainbus_env: "{{ stage_env | combine({'stage': item}) }}"
+      loop: [lab, pre, prod]
+
+    # The run's ref is judged, not only the file's: bin/mainbus passes
+    # MAINBUS_CODE_REF as mainbus_code with the ref replaced.
+    - name: A ref MAINBUS_CODE_REF gives the run is held to the same rules
+      ansible.builtin.assert:
+        that: code_problems | select('search', 'never a branch') | list | length == 1
+        fail_msg: "{{ code_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'stage': 'pre', 'code': {'ref': release_tag}}, recursive=true) }}"
+        mainbus_code: "{{ {'url': stage_env.code.url, 'ref': 'refs/heads/feature/x', 'known_hosts': []} }}"
+
+    - name: On every stage flux_sync.ref is a branch, written in full
+      ansible.builtin.assert:
+        that:
+          - code_problems | length == 1
+          - >-
+            code_problems[0] is search('flux_sync.ref in .* is ' ~ (item | regex_escape)
+                                       ~ '. the FluxInstance syncs a branch')
+        fail_msg: "{{ item }}: {{ code_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'flux_sync': {'ref': item}}, recursive=true) }}"
+      loop: [refs/tags/v0.1.0, master, refs/heads/a..b]
+
+    - name: Without a code section, code.url and code.ref are named, and the code's ref is not judged
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | select('search', 'lacks code[.]url, code[.]ref[.]') | list | length == 1
+          - code_problems | select('search', 'code.ref in ') | list == []
+        fail_msg: "{{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ no_code }}"
+
+    - name: A code section without its url or ref is named
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'lacks code.' ~ item) | list | length == 1
+        fail_msg: "{{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ no_code | combine({'code': stage_env.code | dict2items | rejectattr('key', 'eq', item) | items2dict}) }}
+      loop: [url, ref]
+
+    - name: The key code.known_hosts is a list of host key lines when present
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'code.known_hosts in ') | list | length == 1
+        fail_msg: "{{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'code': {'known_hosts': item}}, recursive=true) }}"
+      loop: ["github.com ssh-ed25519 AAAA", [], [1]]
+
+    # >>> What the second source adds (ADR-0040) >>>
+    - name: The ConfigMap publishes the code's URL and ref and the release
+      ansible.builtin.assert:
+        that:
+          - mainbus_flux_variables.mainbus_code_url == stage_env.code.url
+          - mainbus_flux_variables.mainbus_code_ref == stage_env.code.ref
+          - mainbus_flux_variables.mainbus_release == stage_env.release
+        fail_msg: "{{ mainbus_flux_variables | string }}"
+        quiet: true
+
+    - name: Two sources, each with its own key, URL, ref and host keys
+      ansible.builtin.assert:
+        that:
+          - mainbus_flux_sources | map(attribute='name') | list == ['flux-system', 'mainbus-code']
+          - mainbus_flux_sources[0].key is search('/flux-deploy-key$')
+          - mainbus_flux_sources[0].url == stage_env.flux_sync.url
+          - mainbus_flux_sources[1].key is search('/flux-code-key$')
+          - mainbus_flux_sources[1].url == stage_env.code.url and mainbus_flux_sources[1].ref == stage_env.code.ref
+          - mainbus_flux_sources[1].known_hosts == stage_env.flux_sync.known_hosts
+        fail_msg: "{{ mainbus_flux_sources | string }}"
+        quiet: true
+
+    - name: The code's known_hosts, when given, is its own
+      ansible.builtin.assert:
+        that: mainbus_code.known_hosts == ['forge.example.test ssh-ed25519 AAAA']
+        fail_msg: "{{ mainbus_code.known_hosts }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'code': {'known_hosts': ['forge.example.test ssh-ed25519 AAAA']}}, recursive=true) }}
+
+    - name: The code key's hint is a gh command only for a repository on GitHub, titled mainbus-<env>-code
+      ansible.builtin.assert:
+        that: mainbus_code.deploy_key_hint is search(item.hint)
+        fail_msg: "{{ item.url }}: {{ mainbus_code.deploy_key_hint }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'code': {'url': item.url}}, recursive=true) }}"
+      loop:
+        - url: ssh://git@github.com/hardstaq/mainbus.git
+          hint: >-
+            ^gh repo deploy-key add \S+/flux-code-key.pub -R hardstaq/mainbus
+            -t mainbus-{{ mainbus_environment }}-code$
+        - url: ssh://git@forge.example.test/ops/code.git
+          hint: ^(?!gh )\S+/flux-code-key.pub as a deploy key of ssh://git@forge.example.test/ops/code.git on
+      loop_control:
+        label: "{{ item.url }}"
+    # <<< What the second source adds <<<
+
+# The provider switch (ADR-0038): libvirt or hcloud from which
+# section environment.yml has, exactly one, and what each provider requires.
+# The lab's file is libvirt, and its Flux variables, API endpoint and node
+# addresses are what they were before the switch. An hcloud environment is
+# made here from the lab's file (no libvirt section, no VIP, no
+# LoadBalancer pool, no gateway; an hcloud section; provider.yml's
+# addresses as mainbus reserve writes them, and the nodes' private addresses,
+# as variables; documentation addresses, RFC 5737); every problem mainbus up
+# refuses has a case.
+- name: Provider judgement
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stage_env: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/environment.yml')
+          | from_yaml).all.vars.mainbus_env }}
+    hcloud_env: >-
+      {{ stage_env | dict2items | rejectattr('key', 'in', ['libvirt', 'api_vip', 'loadbalancer', 'network'])
+         | items2dict
+         | combine({'network': {'encrypt_pod_traffic': true},
+                    'firewall': {'enabled': true, 'operator_sources': ['0.0.0.0/0'],
+                                 'node_networks': ['10.0.1.0/24']},
+                    'vpn': {'endpoint': '203.0.113.20:51821'},
+                    'backup_store': {'endpoint': 'https://hel1.your-objectstorage.com',
+                                     'bucket': 'mainbustest', 'region': 'hel1'},
+                    'backups': {'db_days': 14, 'volumes': {'daily': 14, 'weekly': 4, 'concurrency': 2},
+                                'etcd': {'daily': 14, 'weekly': 4}},
+                    'hcloud': {'location': 'nbg1',
+                               'projects': {'cluster': 'mainbus-test', 'backup': 'mainbus-test-backup'},
+                               'backup_location': 'hel1',
+                               'network': {'cidr': '10.0.0.0/16', 'nodes': '10.0.1.0/24',
+                                           'loadbalancer': '10.0.2.0/24', 'loadbalancer_ip': '10.0.2.10'},
+                               'server_type': 'cpx42', 'nodes': 3}}) }}
+    hcloud_addresses: {loadbalancer: 203.0.113.10, vpn: 203.0.113.20}
+    hcloud_node_ips: {mainbus-node-1: 10.0.1.11, mainbus-node-2: 10.0.1.12, mainbus-node-3: 10.0.1.13}
+  tasks:
+    - name: The lab is libvirt, with the addresses, API endpoint and node addresses it had
+      ansible.builtin.assert:
+        that:
+          - mainbus_provider == 'libvirt'
+          - mainbus_addresses == stage_env.loadbalancer.addresses
+          - mainbus_flux_variables.ingress_ip == stage_env.loadbalancer.addresses.ingress
+          - mainbus_flux_variables.vpn_ip == stage_env.loadbalancer.addresses.vpn
+          - mainbus_flux_variables.keys() | select('match', '.*_ip$') | sort
+            == ['backup_gateway_ip', 'ingress_ip', 'traefik_vpn_ip', 'vpn_dns_ip', 'vpn_ip']
+          - mainbus_flux_variables.forgejo_ssh_host is not defined
+          - mainbus_api_endpoint == stage_env.api_vip
+          - mainbus_ingress_ip == stage_env.loadbalancer.addresses.ingress
+          - mainbus_dns_hosts | map(attribute='ip') | unique == [mainbus_traefik_vpn_ip]
+          - mainbus_node_ips == dict(groups['mainbus_nodes'] | zip(groups['mainbus_nodes']
+                                     | map('extract', hostvars, 'ansible_host')))
+          - mainbus_pod_nameservers == [stage_env.network.gateway]
+          - mainbus_env_problems == []
+          - mainbus_env_warnings == []
+        fail_msg: >-
+          provider {{ mainbus_provider }}, addresses {{ mainbus_addresses }}, API {{ mainbus_api_endpoint }},
+          nodes {{ mainbus_node_ips }}, problems {{ mainbus_env_problems }}, warnings {{ mainbus_env_warnings }}
+        quiet: true
+
+    - name: An hcloud environment passes, with the open operator sources as a warning
+      ansible.builtin.assert:
+        that:
+          - mainbus_provider == 'hcloud'
+          - mainbus_env_problems == []
+          - mainbus_env_warnings | length == 1
+          - mainbus_env_warnings[0] is search('operator_sources is open')
+          - mainbus_flux_variables.ingress_ip == '203.0.113.10'
+          - mainbus_flux_variables.forgejo_ssh_ip is not defined
+          - mainbus_flux_variables.vpn_ip == '203.0.113.20'
+          - mainbus_api_endpoint == '203.0.113.10'
+          - mainbus_ingress_ip == '203.0.113.10'
+          - mainbus_dns_hosts | map(attribute='ip') | unique == [mainbus_traefik_vpn_ip]
+          - mainbus_pod_nameservers == []
+        fail_msg: >-
+          provider {{ mainbus_provider }}, problems {{ mainbus_env_problems }}, warnings {{ mainbus_env_warnings }},
+          addresses {{ mainbus_addresses }}, API {{ mainbus_api_endpoint }}
+        quiet: true
+      vars:
+        mainbus_env: "{{ hcloud_env }}"
+        mainbus_provider_addresses: "{{ hcloud_addresses }}"
+        mainbus_node_ips: "{{ hcloud_node_ips }}"
+
+    # The bucket's Object Lock keeps every version 14 days (ADR-0038): on
+    # hcloud each backup tier keeps at least that, a weekly count times 7.
+    - name: On hcloud, a backup tier shorter than the Object Lock is refused
+      ansible.builtin.assert:
+        that: >-
+          mainbus_env_problems | select('search', 'days of Object Lock') | list | length
+          == (0 if item.passes | default(false) else 1)
+        fail_msg: "{{ item.backups | string }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ hcloud_env | combine({'backups': item.backups}, recursive=true) }}"
+        mainbus_provider_addresses: "{{ hcloud_addresses }}"
+        mainbus_node_ips: "{{ hcloud_node_ips }}"
+      loop:
+        - {backups: {db_days: 7}}
+        - {backups: {volumes: {daily: 13}}}
+        - {backups: {etcd: {daily: 7}}}
+        - {backups: {volumes: {weekly: 1}}}
+        - {backups: {etcd: {weekly: 2}}, passes: true}
+      loop_control:
+        label: "{{ item.backups | string }}"
+
+    # The backup bucket's Object Lock by stage (ADR-0038; group_vars,
+    # mainbus_backup_object_lock_required): required on hcloud stage pre and
+    # prod, and without a stage key (prod), so roles/object_store reads and
+    # sets it and the CronJob backup-object-lock runs; on hcloud lab, and on
+    # libvirt (Garage) on every stage, not required and the CronJob suspended.
+    - name: On hcloud pre and prod the Object Lock is required and its check runs
+      ansible.builtin.assert:
+        that:
+          - mainbus_backup_object_lock_required | bool
+          - mainbus_flux_variables.backup_object_lock_check_suspend == 'false'
+          - mainbus_flux_variables.backup_object_lock_retention == '14d'
+        fail_msg: >-
+          {{ item }}: required {{ mainbus_backup_object_lock_required }},
+          suspend {{ mainbus_flux_variables.backup_object_lock_check_suspend }}
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ (hcloud_env | combine({'stage': item})) if item != 'none'
+             else (hcloud_env | dict2items | rejectattr('key', 'eq', 'stage') | items2dict) }}
+        mainbus_provider_addresses: "{{ hcloud_addresses }}"
+        mainbus_node_ips: "{{ hcloud_node_ips }}"
+      loop: [pre, prod, none]
+
+    - name: On hcloud lab the Object Lock is not required and its check is suspended
+      ansible.builtin.assert:
+        that:
+          - not (mainbus_backup_object_lock_required | bool)
+          - mainbus_flux_variables.backup_object_lock_check_suspend == 'true'
+        fail_msg: >-
+          lab: required {{ mainbus_backup_object_lock_required }},
+          suspend {{ mainbus_flux_variables.backup_object_lock_check_suspend }}
+        quiet: true
+      vars:
+        mainbus_env: "{{ hcloud_env | combine({'stage': 'lab'}) }}"
+        mainbus_provider_addresses: "{{ hcloud_addresses }}"
+        mainbus_node_ips: "{{ hcloud_node_ips }}"
+
+    - name: On libvirt (Garage) the Object Lock is never required, on any stage
+      ansible.builtin.assert:
+        that:
+          - mainbus_provider == 'libvirt'
+          - not (mainbus_backup_object_lock_required | bool)
+          - mainbus_flux_variables.backup_object_lock_check_suspend == 'true'
+        fail_msg: >-
+          {{ item }}: provider {{ mainbus_provider }}, required {{ mainbus_backup_object_lock_required }},
+          suspend {{ mainbus_flux_variables.backup_object_lock_check_suspend }}
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine({'stage': item}) }}"
+      loop: [lab, pre, prod]
+
+    - name: Operator sources of single addresses pass without a warning
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems == []
+          - mainbus_env_warnings == []
+        fail_msg: "problems {{ mainbus_env_problems }}, warnings {{ mainbus_env_warnings }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ hcloud_env | combine({'firewall': {'operator_sources': ['198.51.100.7/32', '198.51.100.8/32']}},
+                                  recursive=true) }}
+        mainbus_provider_addresses: "{{ hcloud_addresses }}"
+        mainbus_node_ips: "{{ hcloud_node_ips }}"
+
+    - name: Both provider sections, or neither, are refused
+      ansible.builtin.assert:
+        that:
+          - mainbus_provider == ''
+          - mainbus_env_problems | select('search', 'exactly one provider section') | list | length == 1
+        fail_msg: "{{ item.name }}: provider '{{ mainbus_provider }}', problems {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ item.env }}"
+      loop:
+        - {name: both, env: "{{ stage_env | combine({'hcloud': hcloud_env.hcloud}) }}"}
+        - {name: neither, env: "{{ stage_env | dict2items | rejectattr('key', 'eq', 'libvirt') | items2dict }}"}
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: A missing hcloud key is named, the libvirt ones are not asked for
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | select('search', 'lacks hcloud.server_type') | list | length == 1
+          - mainbus_env_problems | select('search', 'api_vip|loadbalancer.pool|network.gateway') | list == []
+        fail_msg: "problems {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ hcloud_env | combine({'hcloud': hcloud_env.hcloud | dict2items
+                                   | rejectattr('key', 'eq', 'server_type') | items2dict}) }}
+        mainbus_provider_addresses: "{{ hcloud_addresses }}"
+        mainbus_node_ips: "{{ hcloud_node_ips }}"
+
+    - name: Pod traffic in clear on hcloud is refused, false or absent
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'encrypt_pod_traffic must be true on hcloud') | list | length == 1
+        fail_msg: "{{ item | string }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ hcloud_env | combine({'network': item}) }}"
+        mainbus_provider_addresses: "{{ hcloud_addresses }}"
+        mainbus_node_ips: "{{ hcloud_node_ips }}"
+      loop:
+        - {encrypt_pod_traffic: false}
+        - {}
+
+    - name: Without provider.yml's addresses, mainbus reserve is named
+      ansible.builtin.assert:
+        that: mainbus_env_problems | select('search', 'mainbus reserve') | list | length == 1
+        fail_msg: "{{ item | string }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ hcloud_env }}"
+        mainbus_provider_addresses: "{{ item }}"
+        mainbus_node_ips: "{{ hcloud_node_ips }}"
+      loop:
+        - {}
+        - {loadbalancer: 203.0.113.10}
+        - {loadbalancer: not-an-address, vpn: 203.0.113.20}
+
+    - name: A node without its Primary IPv4 from provider.yml names mainbus reserve
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | length == 1
+          - mainbus_env_problems[0] is search("mainbus-node-2's ansible_host.*mainbus reserve")
+        fail_msg: "problems {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ hcloud_env }}"
+        mainbus_provider_addresses: "{{ hcloud_addresses }}"
+        mainbus_node_ips: "{{ hcloud_node_ips }}"
+        mainbus_node_hosts: {mainbus-node-1: 203.0.113.11, mainbus-node-2: "", mainbus-node-3: 203.0.113.13}
+
+    # One case per problem: what changes from the passing hcloud environment
+    # (env, merged; nodes, the nodes' private addresses), and what the
+    # message, the only one, must say.
+    - name: Each hcloud problem is refused
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | length == 1
+          - mainbus_env_problems | select('search', item.search) | list | length == 1
+        fail_msg: "{{ item.name }}: problems {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ hcloud_env | combine(item.env | default({}), recursive=true) }}"
+        mainbus_provider_addresses: "{{ hcloud_addresses }}"
+        mainbus_node_ips: "{{ hcloud_node_ips | combine(item.nodes | default({})) }}"
+      loop:
+        - name: the nodes outside the node subnet
+          env: {hcloud: {network: {nodes: 10.0.9.0/24}}, firewall: {node_networks: [10.0.9.0/24]}}
+          search: mainbus-node-1 10.0.1.11, mainbus-node-2 10.0.1.12, mainbus-node-3 10.0.1.13 outside
+        - name: a node address in another network
+          nodes: {mainbus-node-2: 192.0.2.12}
+          search: mainbus-node-2 192.0.2.12 outside
+        - name: the Load Balancer outside its subnet
+          env: {hcloud: {network: {loadbalancer_ip: 10.0.3.10}}}
+          search: loadbalancer_ip 10.0.3.10 is outside
+        - name: a subnet outside the Network
+          env: {hcloud: {network: {loadbalancer: 10.1.2.0/24, loadbalancer_ip: 10.1.2.10}}}
+          search: inside hcloud.network.cidr
+        - name: the two subnets overlap
+          env: {hcloud: {network: {loadbalancer: 10.0.0.0/23, loadbalancer_ip: 10.0.0.10}}}
+          search: do not overlap
+        - name: a node on its subnet's network address
+          nodes: {mainbus-node-1: 10.0.1.0}
+          search: Hetzner reserves .*mainbus-node-1 10.0.1.0
+        - name: a node on its subnet's broadcast address
+          nodes: {mainbus-node-3: 10.0.1.255}
+          search: Hetzner reserves .*mainbus-node-3 10.0.1.255
+        - name: the Load Balancer on its subnet's broadcast address
+          env: {hcloud: {network: {loadbalancer_ip: 10.0.2.255}}}
+          search: Hetzner reserves .*loadbalancer_ip 10.0.2.255
+        - name: a node on the first address of the Network
+          env: {hcloud: {network: {nodes: 10.0.0.0/24}}, firewall: {node_networks: [10.0.0.0/24]}}
+          nodes: {mainbus-node-1: 10.0.0.1, mainbus-node-2: 10.0.0.12, mainbus-node-3: 10.0.0.13}
+          search: Hetzner reserves .*mainbus-node-1 10.0.0.1
+        - name: a node on 172.31.1.1
+          env:
+            hcloud:
+              network: {cidr: 172.31.0.0/16, nodes: 172.31.1.0/24, loadbalancer: 172.31.2.0/24,
+                        loadbalancer_ip: 172.31.2.10}
+            firewall: {node_networks: [172.31.1.0/24]}
+          nodes: {mainbus-node-1: 172.31.1.1, mainbus-node-2: 172.31.1.12, mainbus-node-3: 172.31.1.13}
+          search: Hetzner reserves .*mainbus-node-1 172.31.1.1
+        - name: two nodes on one address
+          nodes: {mainbus-node-2: 10.0.1.11}
+          search: used twice
+        - name: an operator source wider than one address
+          env: {firewall: {operator_sources: [198.51.100.0/24]}}
+          search: operator_sources .*/32
+        - name: the open source next to others
+          env: {firewall: {operator_sources: [0.0.0.0/0, 198.51.100.7/32]}}
+          search: operator_sources .*/32
+        - name: a location outside Germany and Helsinki
+          env: {hcloud: {location: ash}}
+          search: hcloud.location must be fsn1, nbg1 or hel1
+        - name: the bucket in the servers' country
+          env: {hcloud: {backup_location: fsn1}, backup_store: {region: fsn1}}
+          search: another country than the servers
+        - name: the bucket in no allowed location
+          env: {hcloud: {backup_location: ash}, backup_store: {region: ash}}
+          search: another country than the servers
+        - name: the backup store's region is not the bucket's location
+          env: {backup_store: {region: nbg1}}
+          search: backup_store.region
+        - name: a bucket with a hyphen, which Hetzner's console refuses
+          env: {backup_store: {bucket: mainbus-test}}
+          search: >-
+            backup_store.bucket on hcloud is lowercase letters and digits
+            only.*refuses a hyphen.*Found. mainbus-test$
+        - name: a bucket with an upper-case letter
+          env: {backup_store: {bucket: MainbusTest}}
+          search: backup_store.bucket on hcloud .*Found. MainbusTest$
+        - name: another number of nodes than hosts
+          env: {hcloud: {nodes: 4}}
+          search: hcloud.nodes is 4
+        - name: a VPN endpoint that is not the Floating IP on 51821
+          env: {vpn: {endpoint: 203.0.113.20:51820}}
+          search: vpn.endpoint
+        - name: the Load Balancer's subnet trusted as a node network
+          env: {firewall: {node_networks: [10.0.1.0/24, 10.0.2.0/24]}}
+          search: node_networks .*10.0.2.0/24
+        - name: the whole Network trusted as a node network
+          env: {firewall: {node_networks: [10.0.0.0/16]}}
+          search: node_networks .*10.0.0.0/16
+      loop_control:
+        label: "{{ item.name }}"
+
+    # Stage prod on hcloud
+    # (https://docs.hardstaq.com/mainbus/environments.html#stage-prod): 2
+    # Longhorn replicas pass (Hetzner keeps each Volume in 3 copies), 1 does
+    # not; the open operator sources, a warning on the lab, are refused
+    # unless firewall.open_accepted records the choice.
+    - name: A prod on hcloud with 2 replicas and the open sources accepted in the file passes
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems == []
+          - mainbus_env_warnings | length == 1
+        fail_msg: "problems {{ mainbus_env_problems }}, warnings {{ mainbus_env_warnings }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ hcloud_env | combine({'stage': 'prod', 'metrics': {'retention': '14d'}, 'storage': {'replicas': 2},
+                                   'firewall': {'open_accepted': true},
+                                   'code': {'ref': 'refs/tags/' ~ hcloud_env.release}}, recursive=true) }}
+        mainbus_provider_addresses: "{{ hcloud_addresses }}"
+        mainbus_node_ips: "{{ hcloud_node_ips }}"
+        # The lab's file selects KubeVirt; an hcloud installation runs none.
+        mainbus_vm_component: false
+        # Prod runs a certified release's tag (Code ref judgement).
+        mainbus_release_status: certified
+
+    - name: A prod on hcloud with 1 replica, or the open sources not accepted, is refused
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | length == 1
+          - mainbus_env_problems[0] is search(item.search)
+        fail_msg: "{{ item.name }}: problems {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ hcloud_env | combine({'stage': 'prod', 'metrics': {'retention': '14d'}, 'storage': {'replicas': 2},
+                                   'firewall': {'open_accepted': true},
+                                   'code': {'ref': 'refs/tags/' ~ hcloud_env.release}}, recursive=true)
+             | combine(item.env, recursive=true) }}
+        mainbus_provider_addresses: "{{ hcloud_addresses }}"
+        mainbus_node_ips: "{{ hcloud_node_ips }}"
+        mainbus_vm_component: false
+        mainbus_release_status: certified
+      loop:
+        - {name: one replica, env: {storage: {replicas: 1}}, search: "storage.replicas is 1 .* at least 2 copies"}
+        - {name: open sources not accepted, env: {firewall: {open_accepted: false}}, search: "whole internet"}
+      loop_control:
+        label: "{{ item.name }}"
+
+
+# The cluster's own networks (ADR-0026;
+# https://docs.hardstaq.com/mainbus/environments.html#cluster-networks):
+# network.service_cidr, network.pod_cidr and vpn.peer_cidr, RKE2's and
+# wg-portal's defaults when absent, and everything derived from them: the
+# pinned ClusterIPs, the operator's peer, the node firewall's pod set and
+# the Flux variables. Then every problem mainbus_network_problems refuses
+# has a case, on the lab's file and on an hcloud one (documentation
+# addresses, as above).
+- name: Cluster network judgement
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/vpn_operator_peer/defaults/main.yml
+    - ../../ansible/roles/node_firewall/defaults/main.yml
+  vars:
+    stage_env: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/environment.yml')
+          | from_yaml).all.vars.mainbus_env }}
+    # Another environment's ranges, apart from the defaults.
+    other_ranges:
+      network: {service_cidr: 10.53.0.0/16, pod_cidr: 10.52.0.0/16}
+      vpn: {peer_cidr: 10.54.0.0/24}
+  tasks:
+    - name: Without the keys, the defaults derive what every role and Flux read
+      ansible.builtin.assert:
+        that:
+          - mainbus_service_cidr == mainbus_network_defaults.service_cidr
+          - mainbus_pod_cidr == mainbus_network_defaults.pod_cidr
+          - mainbus_vpn_peer_cidr == mainbus_network_defaults.vpn_peer_cidr
+          - mainbus_cluster_dns_ip == mainbus_service_cidr | regex_replace('0/[0-9]+$', '10')
+          - mainbus_traefik_vpn_ip == mainbus_service_cidr | regex_replace('0/[0-9]+$', '44')
+          - mainbus_backup_gateway_ip == mainbus_service_cidr | regex_replace('0/[0-9]+$', '45')
+          - mainbus_vpn_dns_ip == mainbus_service_cidr | regex_replace('0/[0-9]+$', '53')
+          - mainbus_env_problems == []
+        fail_msg: >-
+          {{ mainbus_service_cidr }} {{ mainbus_pod_cidr }} {{ mainbus_vpn_peer_cidr }} {{ mainbus_cluster_dns_ip }}
+          {{ mainbus_traefik_vpn_ip }} {{ mainbus_backup_gateway_ip }} {{ mainbus_vpn_dns_ip }}:
+          {{ mainbus_env_problems }}
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'network': stage_env.network | dict2items
+                                  | rejectattr('key', 'in', ['service_cidr', 'pod_cidr']) | items2dict,
+                                  'vpn': {'endpoint': stage_env.vpn.endpoint}}) }}
+
+    - name: An environment's own ranges reach the pinned addresses, the operator's peer, the firewall and Flux
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems == []
+          - mainbus_cluster_dns_ip == '10.53.0.10'
+          - mainbus_traefik_vpn_ip == '10.53.0.44'
+          - mainbus_backup_gateway_ip == '10.53.0.45'
+          - mainbus_vpn_dns_ip == '10.53.0.53'
+          - mainbus_dns_hosts | map(attribute='ip') | unique == ['10.53.0.44']
+          - mainbus_node_hosts_block is match('10\.53\.0\.44 ')
+          - vpn_operator_peer_dns == ['10.53.0.53']
+          - vpn_operator_peer_allowed_ips == ['10.53.0.0/16']
+          - node_firewall_pod_cidrs == ['10.52.0.0/16']
+          - mainbus_flux_variables.service_cidr == '10.53.0.0/16'
+          - mainbus_flux_variables.vpn_peer_cidr == '10.54.0.0/24'
+          - mainbus_flux_variables.traefik_vpn_ip == '10.53.0.44'
+          - mainbus_flux_variables.backup_gateway_ip == '10.53.0.45'
+          - mainbus_flux_variables.vpn_dns_ip == '10.53.0.53'
+        fail_msg: >-
+          problems {{ mainbus_env_problems }}, DNS {{ vpn_operator_peer_dns }}, AllowedIPs
+          {{ vpn_operator_peer_allowed_ips }}, pods {{ node_firewall_pod_cidrs }}
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine(other_ranges, recursive=true) }}"
+
+    - name: Each problem with the ranges is refused
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | length == 1
+          - mainbus_env_problems[0] is search(item.search)
+        fail_msg: "{{ item.name }}: problems {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ stage_env | combine(other_ranges, recursive=true) | combine(item.env, recursive=true) }}"
+      loop:
+        - name: a service CIDR that is not a network address
+          env: {network: {service_cidr: 10.53.0.1/16}}
+          search: network.service_cidr .* must be a private IPv4 network
+        - name: a public pod network
+          env: {network: {pod_cidr: 100.64.0.0/16}}
+          search: network.pod_cidr .* must be a private IPv4 network
+        - name: a VPN peer network that is no network
+          env: {vpn: {peer_cidr: wg}}
+          search: vpn.peer_cidr .* must be a private IPv4 network
+        - name: a service CIDR too small for the static band
+          env: {network: {service_cidr: 10.53.0.0/21}}
+          search: network.service_cidr .* /12 to a /20
+        - name: a service CIDR larger than kube-apiserver takes
+          env: {network: {service_cidr: 10.0.0.0/11}}
+          search: network.service_cidr .* /12 to a /20
+        - name: a pod network without a /24 for every node
+          env: {network: {pod_cidr: 10.52.0.0/23}}
+          search: a /24 for each of the 3 nodes
+        - name: a VPN peer network smaller than a /29
+          env: {vpn: {peer_cidr: 10.54.0.0/30}}
+          search: vpn.peer_cidr .* /16 to a /29
+        - name: the pod network inside the service CIDR
+          env: {network: {pod_cidr: 10.53.128.0/17}}
+          search: overlap.*network.service_cidr 10.53.0.0/16 and network.pod_cidr 10.53.128.0/17
+        - name: the VPN peers inside the pod network
+          env: {vpn: {peer_cidr: 10.52.9.0/24}}
+          search: overlap.*network.pod_cidr 10.52.0.0/16 and vpn.peer_cidr 10.52.9.0/24
+        - name: a service CIDR over the nodes' network
+          env: {network: {service_cidr: 10.64.0.0/12}}
+          search: overlap.*network.service_cidr 10.64.0.0/12 and network.cidr 10.78.0.0/24
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: On hcloud, a range over the private Network is refused
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | select('search', 'overlap') | list | length == 1
+          - mainbus_env_problems | select('search', 'network.pod_cidr 10.0.0.0/14 and hcloud.network.cidr') | list
+            | length == 1
+        fail_msg: "problems {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | dict2items | rejectattr('key', 'in', ['libvirt', 'api_vip', 'loadbalancer', 'network'])
+             | items2dict
+             | combine({'network': {'encrypt_pod_traffic': true, 'pod_cidr': '10.0.0.0/14'},
+                        'hcloud': {'network': {'cidr': '10.0.0.0/16'}}}) }}
+
+# Sizing per environment (ADR-0044; ansible/filter_plugins/mainbus_sizing.py):
+# without a sizing section nothing changes (no ConfigMap key, no FluxInstance
+# patch, kube-vip as before); kube-vip and the Flux controllers, rendered by
+# Ansible, read it themselves; a Flux-applied workload's values reach the
+# ConfigMap and its CPU limit the FluxInstance (on the fixture code tree of
+# tests/sizing, whose registry mainbus_sizing_code_dir points at); each
+# refusal and warning with a case; and the closed list of top-level keys.
+- name: Sizing judgement
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stage_env: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/environment.yml')
+          | from_yaml).all.vars.mainbus_env }}
+    sizing_fixture: "{{ playbook_dir }}/../sizing/fixture"
+    rke2_server_interface: eth0
+    kube_vip_pod: >-
+      {{ lookup('ansible.builtin.template',
+                playbook_dir ~ '/../../ansible/roles/rke2_server/templates/kube-vip.yaml.j2') | from_yaml }}
+    flux_instance: >-
+      {{ lookup('ansible.builtin.template', playbook_dir ~ '/../../ansible/roles/flux/templates/flux-instance.yaml.j2')
+         | from_yaml }}
+  tasks:
+    - name: Without a sizing section, no key, no patch, no problem, kube-vip as the code measured it
+      ansible.builtin.assert:
+        that:
+          - "'sizing' not in stage_env"
+          - mainbus_sizing_overrides == {}
+          - mainbus_flux_variables.keys() | select('match', '^sizing_') | list == []
+          - "mainbus_sizing_judgement == {'problems': [], 'warnings': []}"
+          - mainbus_sizing_flux_patches == []
+          - flux_instance.spec.kustomize.patches | length == 1
+          - "kube_vip_pod.spec.containers[0].resources == {'requests': {'cpu': '5m', 'memory': '48Mi'}}"
+        fail_msg: "{{ mainbus_sizing_judgement }} {{ kube_vip_pod.spec.containers[0].resources }}"
+        quiet: true
+
+    - name: The kube-vip pod takes its requests and a CPU limit from the section, with the warning
+      ansible.builtin.assert:
+        that:
+          - >-
+            kube_vip_pod.spec.containers[0].resources
+            == {'requests': {'cpu': '20m', 'memory': '48Mi'}, 'limits': {'cpu': '200m'}}
+          - mainbus_sizing_overrides == {}
+          - mainbus_sizing_judgement.problems == []
+          - mainbus_sizing_judgement.warnings | length == 1
+          - mainbus_sizing_judgement.warnings[0] is search('sizing.kube-vip.kube-vip.limits.cpu 200m .* CFS')
+          - mainbus_env_warnings | select('search', 'CFS') | list | length == 1
+        fail_msg: "{{ kube_vip_pod.spec.containers[0].resources }} {{ mainbus_sizing_judgement }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'sizing': {'kube-vip': {'kube-vip': {'requests': {'cpu': '20m'},
+                                                                       'limits': {'cpu': '200m'}}}}}) }}
+
+    - name: A Flux controller's sizing is one more FluxInstance patch, of its Deployment
+      ansible.builtin.assert:
+        that:
+          - flux_instance.spec.kustomize.patches | length == 2
+          - >-
+            flux_instance.spec.kustomize.patches[1].target
+            == {'kind': 'Deployment', 'name': 'kustomize-controller'}
+          - >-
+            (flux_instance.spec.kustomize.patches[1].patch | from_yaml).spec.template.spec.containers
+            == [{'name': 'manager', 'resources': {'limits': {'memory': '2Gi'}}}]
+          - mainbus_sizing_overrides == {}
+          - "mainbus_sizing_judgement == {'problems': [], 'warnings': []}"
+        fail_msg: "{{ flux_instance.spec.kustomize.patches }} {{ mainbus_sizing_judgement }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ stage_env | combine({'sizing': {'flux': {'kustomize-controller': {'limits': {'memory': '2Gi'}}}}}) }}
+
+    - name: A Flux-applied workload's values reach the ConfigMap, its CPU limit the FluxInstance
+      ansible.builtin.assert:
+        that:
+          - >-
+            mainbus_sizing_overrides
+            == {'sizing_app_app_limits_memory': '1Gi', 'sizing_app_app_requests_cpu': '300m'}
+          - mainbus_flux_variables.sizing_app_app_limits_memory == '1Gi'
+          - mainbus_flux_variables.sizing_app_app_requests_cpu == '300m'
+          - mainbus_sizing_judgement.problems == []
+          - mainbus_sizing_judgement.warnings | length == 1
+          - flux_instance.spec.kustomize.patches | length == 2
+          - flux_instance.spec.kustomize.patches[1].target.name == 'flux-system'
+          - flux_instance.spec.kustomize.patches[1].patch is search('limits')
+        fail_msg: "{{ mainbus_sizing_overrides }} {{ mainbus_sizing_judgement }}"
+        quiet: true
+      vars:
+        mainbus_sizing_code_dir: "{{ sizing_fixture }}"
+        mainbus_env: >-
+          {{ stage_env | combine({'sizing': {'app': {'app': {'requests': {'cpu': '300m'},
+                                                             'limits': {'memory': '1Gi', 'cpu': 1}}}}}) }}
+
+    - name: Each problem of the section is refused, naming its fix
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | select('search', item.search) | list | length == 1
+        fail_msg: "{{ item.name }}: {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_sizing_code_dir: "{{ sizing_fixture }}"
+        mainbus_env: "{{ stage_env | combine(item.env) }}"
+      loop:
+        - name: an unknown directory
+          env: {sizing: {aap: {app: {requests: {cpu: 1}}}}}
+          search: 'sizing.aap .* no such directory \(did you mean app\?\)'
+        - name: an unknown workload
+          env: {sizing: {app: {ap: {requests: {cpu: 1}}}}}
+          search: 'sizing.app.ap .* no such workload \(did you mean app\?\)'
+        - name: a CPU limit below the request
+          env: {sizing: {app: {app: {limits: {cpu: 50m}}}}}
+          search: 'sizing.app.app.limits.cpu .* 50m is below the CPU request 100m'
+        - name: a memory limit the code has not
+          env: {sizing: {app: {proxy: {limits: {memory: 64Mi}}}}}
+          search: 'sizing.app.proxy.limits.memory .* no memory limit in the code'
+        - name: bad units
+          env: {sizing: {app: {app: {requests: {memory: 1G}}}}}
+          search: 'sizing.app.app.requests.memory .* whole number of Mi or Gi'
+        - name: a request above its limit
+          env: {sizing: {app: {app: {requests: {memory: 1Gi}}}}}
+          search: 'memory request 1Gi is above the memory limit 256Mi'
+        - name: the database's memory
+          env: {sizing: {db: {postgres: {requests: {memory: 2Gi}}}}}
+          search: 'sizing.db.postgres.requests.memory .* db.memory_mib'
+        - name: a misspelt section
+          env: {sizng: {}}
+          search: 'sizng in .* is no key of an environment \(did you mean sizing\?\)'
+        - name: the retired resources section of sizing-50
+          env: {resources: {}}
+          search: 'resources in .* is retired: use the sizing section'
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: On stage prod a request below the code's default is a warning, not a refusal
+      ansible.builtin.assert:
+        that:
+          - mainbus_sizing_judgement.problems == []
+          - mainbus_sizing_judgement.warnings | length == 1
+          - mainbus_sizing_judgement.warnings[0] is search("below the code's default 100m on stage prod")
+        fail_msg: "{{ mainbus_sizing_judgement | to_json }}"
+        quiet: true
+      vars:
+        mainbus_sizing_code_dir: "{{ sizing_fixture }}"
+        mainbus_env: >-
+          {{ stage_env | combine({'stage': 'prod', 'sizing': {'app': {'app': {'requests': {'cpu': '50m'}}}}}) }}
+
+
+# Stage prod and Object Lock on aws (ADR-0046, "Storage";
+# https://docs.hardstaq.com/mainbus/environments.html#stage-prod): AWS
+# keeps each EBS volume replicated in its Availability Zone, so 1 Longhorn
+# replica passes on every stage, prod included, and 0 does not; the backup
+# bucket needs Object Lock on pre and prod, where the backups keep every
+# tier 14 days at least, and on lab neither. An aws environment is made
+# here from the lab's file as the Provider judgement makes its hcloud one
+# (no libvirt section, no VIP, no virtualization, no sizing section; an
+# aws section; documentation addresses).
+- name: AWS stage judgement
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stage_env: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/environment.yml')
+          | from_yaml).all.vars.mainbus_env }}
+    aws_bucket: "{{ 'mainbus' ~ (mainbus_environment | replace('-', '')) }}"
+    aws_env: >-
+      {{ stage_env | dict2items
+         | rejectattr('key', 'in', ['libvirt', 'api_vip', 'loadbalancer', 'network', 'virtualization', 'sizing'])
+         | items2dict
+         | combine({'network': {'encrypt_pod_traffic': false},
+                    'storage': {'replicas': 1},
+                    'firewall': {'enabled': true, 'operator_sources': ['0.0.0.0/0'],
+                                 'node_networks': ['10.0.1.0/24']},
+                    'vpn': {'endpoint': '198.51.100.20:51821'},
+                    'backup_store': {'endpoint': 'https://s3.eu-west-1.amazonaws.com',
+                                     'bucket': aws_bucket, 'region': 'eu-west-1'},
+                    'logs': stage_env.logs | combine({'bucket': aws_bucket ~ 'logs'}),
+                    'backups': {'db_days': 14, 'volumes': {'daily': 14, 'weekly': 4, 'concurrency': 2},
+                                'etcd': {'daily': 14, 'weekly': 4}},
+                    'aws': {'account_id': '123456789012', 'region': 'eu-central-1', 'zone_id': 'euc1-az2',
+                            'backup_region': 'eu-west-1', 'instance_type': 'c6a.2xlarge', 'nodes': 3,
+                            'network': {'cidr': '10.0.0.0/16', 'nodes': '10.0.1.0/24',
+                                        'loadbalancer': '10.0.2.0/24', 'vpn_private_ip': '10.0.1.10'}}}) }}
+    aws_prod_env: >-
+      {{ aws_env | combine({'stage': 'prod', 'metrics': {'retention': '14d'},
+                            'firewall': {'open_accepted': true},
+                            'code': {'ref': 'refs/tags/' ~ stage_env.release}}, recursive=true) }}
+    aws_addresses: {loadbalancer: 198.51.100.10, vpn: 198.51.100.20}
+    aws_node_ips: {mbsample-node-1: 10.0.1.11, mbsample-node-2: 10.0.1.12, mbsample-node-3: 10.0.1.13}
+    # Prod runs a certified release's tag (Code ref judgement).
+    mainbus_release_status: certified
+  tasks:
+    - name: A prod on aws with 1 replica passes, and its bucket needs Object Lock
+      ansible.builtin.assert:
+        that:
+          - mainbus_provider == 'aws'
+          - mainbus_env_problems == []
+          - mainbus_env_warnings | length == 1
+          - mainbus_backup_object_lock_required | bool
+          - mainbus_flux_variables.backup_object_lock_check_suspend == 'false'
+          - mainbus_flux_variables.storage_replicas == '1'
+        fail_msg: "problems {{ mainbus_env_problems }}, warnings {{ mainbus_env_warnings }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ aws_prod_env }}"
+        mainbus_provider_addresses: "{{ aws_addresses }}"
+        mainbus_node_ips: "{{ aws_node_ips }}"
+
+    - name: A prod on aws with no replica is refused, and accepted for one run with its -e flag
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | length == 1
+          - mainbus_env_problems[0] is search('storage.replicas is 0 on stage prod in .* at least 1 copies .*1 on aws')
+          - mainbus_env_problems[0] is search('-e mainbus_prod_accept_storage_replicas=true')
+          - >-
+            (mainbus_env | mainbus_stage_problems(mainbus_env_file, 'prod', mainbus_provider, false,
+                                                  mainbus_prod_accepted | combine({'storage_replicas': true}))) == []
+        fail_msg: "problems {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: "{{ aws_prod_env | combine({'storage': {'replicas': 0}}, recursive=true) }}"
+        mainbus_provider_addresses: "{{ aws_addresses }}"
+        mainbus_node_ips: "{{ aws_node_ips }}"
+
+    - name: On aws pre and prod a backup tier under the Object Lock's 14 days is refused
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems | length == 1
+          - mainbus_env_problems[0] is search('Object Lock of the aws backup bucket on stage ' ~ item)
+        fail_msg: "{{ item }}: problems {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ aws_prod_env | combine({'stage': item, 'backups': {'volumes': {'daily': 7}}}, recursive=true) }}
+        mainbus_provider_addresses: "{{ aws_addresses }}"
+        mainbus_node_ips: "{{ aws_node_ips }}"
+      loop: [pre, prod]
+
+    - name: On aws lab one replica and 7 days pass, with no Object Lock and its check suspended
+      ansible.builtin.assert:
+        that:
+          - mainbus_env_problems == []
+          - not (mainbus_backup_object_lock_required | bool)
+          - mainbus_flux_variables.backup_object_lock_check_suspend == 'true'
+        fail_msg: "problems {{ mainbus_env_problems }}"
+        quiet: true
+      vars:
+        mainbus_env: >-
+          {{ aws_env | combine({'backups': {'db_days': 7, 'volumes': {'daily': 7},
+                                            'etcd': {'daily': 7}}}, recursive=true) }}
+        mainbus_provider_addresses: "{{ aws_addresses }}"
+        mainbus_node_ips: "{{ aws_node_ips }}"
+
+    - name: The least replicas on prod of hcloud and libvirt are unchanged by aws
+      ansible.builtin.assert:
+        that:
+          - >-
+            (aws_prod_env | mainbus_stage_problems(mainbus_env_file, 'prod', 'hcloud', false))[0]
+            is search('storage.replicas is 1 .* at least 2 copies')
+          - >-
+            (aws_prod_env | mainbus_stage_problems(mainbus_env_file, 'prod', 'libvirt', false))[0]
+            is search('storage.replicas is 1 .* at least 3 copies')
+        quiet: true

@@ -1,0 +1,103 @@
+---
+# Read only: both keys, decrypted in memory, then with each key the buckets
+# it sees (ListBuckets) and, on stage pre and prod, the backup bucket's
+# Object Lock (GetObjectLockConfiguration). GETs only; nothing is printed
+# that holds a key. Sets object_store_problems (filter_plugins), empty when
+# all is well, and object_store_ready, false when a key could not be read.
+
+- name: Read the two keys
+  ansible.builtin.command:
+    argv:
+      - "{{ mainbus_bin_dir }}/sops"
+      - decrypt
+      - --extract
+      - '["stringData"]'
+      - "{{ item.file }}"
+  environment:
+    SOPS_AGE_KEY_FILE: "{{ mainbus_age_key }}"
+  loop:
+    - {name: backup-store, file: "{{ object_store_backup_key_file }}"}
+    - {name: logs-store, file: "{{ object_store_logs_key_file }}"}
+  loop_control:
+    label: "{{ item.name }}"
+  register: object_store_keys_read
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+
+# Unreadable: sops failed, or the Secret lacks one of the two keys.
+- name: Say which key could not be read
+  ansible.builtin.set_fact:
+    object_store_unreadable: >-
+      {{ object_store_keys_read.results | map(attribute='item.file')
+         | difference(object_store_keys_read.results | selectattr('rc', 'eq', 0)
+                      | selectattr('stdout', 'search', '(?m)^access-key-id: ')
+                      | selectattr('stdout', 'search', '(?m)^secret-access-key: ')
+                      | map(attribute='item.file') | list) }}
+
+- name: Keep the keys in memory
+  ansible.builtin.set_fact:
+    object_store_keys: >-
+      {{ dict(object_store_keys_read.results | map(attribute='item.name')
+              | zip(object_store_keys_read.results | map(attribute='stdout') | map('from_yaml'))) }}
+  no_log: true
+  when: object_store_unreadable | length == 0
+
+- name: List the buckets each key sees
+  ansible.builtin.command:
+    argv:
+      - "{{ object_store_request }}"
+      - GET
+      - "{{ object_store_endpoint }}/"
+      - "{{ object_store_region }}"
+    stdin: "{{ object_store_key['access-key-id'] }}\n{{ object_store_key['secret-access-key'] }}"
+    stdin_add_newline: true
+  vars:
+    object_store_key: "{{ object_store_keys[item] }}"
+  loop: [backup-store, logs-store]
+  register: object_store_list
+  changed_when: false
+  check_mode: false
+  no_log: true
+  when: object_store_unreadable | length == 0
+
+- name: Read the backup bucket's Object Lock
+  ansible.builtin.command:
+    argv:
+      - "{{ object_store_request }}"
+      - GET
+      - "{{ object_store_endpoint }}/{{ object_store_backup_bucket }}?object-lock"
+      - "{{ object_store_region }}"
+    stdin: "{{ object_store_key['access-key-id'] }}\n{{ object_store_key['secret-access-key'] }}"
+    stdin_add_newline: true
+  vars:
+    object_store_key: "{{ object_store_keys['backup-store'] }}"
+  register: object_store_lock_read
+  changed_when: false
+  check_mode: false
+  no_log: true
+  when: object_store_unreadable | length == 0 and object_store_lock_required | bool
+
+- name: Judge the buckets
+  ansible.builtin.set_fact:
+    object_store_ready: "{{ object_store_unreadable | length == 0 }}"
+    object_store_seen: >-
+      {{ {'backup-store': object_store_list.results[0].stdout | object_store_bucket_names,
+          'logs-store': object_store_list.results[1].stdout | object_store_bucket_names}
+         if object_store_unreadable | length == 0 else {} }}
+    object_store_lock_state: >-
+      {{ object_store_lock_read.stdout | object_store_lock
+         if object_store_lock_read.stdout is defined else {} }}
+    object_store_problems: >-
+      {{ (['Cannot read ' ~ object_store_unreadable | join(' and ') ~ ' with ' ~ mainbus_age_key
+           ~ ' (sops decrypt, or no access-key-id in it): the preflight checks the buckets with these keys.'
+           ~ ' Type each with mainbus secret-set -e ' ~ mainbus_environment ~ ' --file <file>'
+           ~ ' (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets).']
+          if object_store_unreadable | length > 0
+          else (object_store_list.results[0].stdout
+                | object_store_problems(object_store_list.results[1].stdout,
+                                        object_store_lock_read.stdout | default('') | object_store_lock,
+                                        object_store_endpoint, object_store_backup_bucket,
+                                        object_store_logs_bucket, mainbus_environment,
+                                        object_store_lock_required | bool, object_store_lock_days))) }}

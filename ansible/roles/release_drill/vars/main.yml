@@ -1,0 +1,371 @@
+---
+# The judgements of the release drills (https://docs.hardstaq.com/mainbus/drills.html). Each problems list
+# is empty when the drill's check passed. tests/release_drill/judgements.yml
+# feeds them fixtures shaped like the real outputs.
+
+# The stages each drill runs on (ADR-0027; bin/mainbus says the same, mainbus
+# test checks they agree): etcd-restore and all stop the control plane, lab
+# and pre only; health only reads, every stage; pitr writes only a scratch
+# database and a copy next to the platform database, so prod too, there
+# only with release_drill_prod_confirmed, which bin/mainbus sets after its
+# typed code (defaults/main.yml).
+release_drill_stages:
+  pitr: [lab, pre, prod]
+  etcd-restore: [lab, pre]
+  all: [lab, pre]
+  health: [lab, pre, prod]
+release_drill_names: "{{ release_drill_stages.keys() | list }}"
+release_drill_run_pitr: "{{ mainbus_drill | default('') in ['pitr', 'all'] }}"
+release_drill_run_etcd: "{{ mainbus_drill | default('') in ['etcd-restore', 'all'] }}"
+# health: no drill, only the checks (drill.yml's "Health check only").
+release_drill_run_health: "{{ mainbus_drill | default('') == 'health' }}"
+release_drill_guard_problems: >-
+  {{ (['mainbus drill ' ~ mainbus_drill ~ ' runs only on stage '
+       ~ release_drill_stages[mainbus_drill] | join(', ') ~ ' (ADR-0027); ' ~ mainbus_environment ~ ' is '
+       ~ mainbus_stage ~ '.']
+      if mainbus_drill | default('') in release_drill_names
+         and mainbus_stage not in release_drill_stages[mainbus_drill] else [])
+     + (['mainbus drill pitr on ' ~ mainbus_environment ~ ', stage prod, runs only after the typed code of'
+         ~ ' bin/mainbus (mainbus drill --drill pitr -e ' ~ mainbus_environment ~ '), which sets'
+         ~ ' release_drill_prod_confirmed.']
+        if mainbus_drill | default('') == 'pitr' and mainbus_stage == 'prod'
+           and not release_drill_prod_confirmed | bool else [])
+     + (['unknown drill ' ~ mainbus_drill | default('') | string ~ ': pitr, etcd-restore, all or health']
+        if mainbus_drill | default('') not in release_drill_names else []) }}
+
+# The ref of a reading in messages.
+release_drill_cnpg_ref: CloudNativePG cluster {{ release_drill_cnpg_namespace }}/{{ release_drill_cnpg_name }}
+
+# >>> pitr >>>
+# The archive's server name of this cluster (platform/db/backup,
+# cluster-archive.yaml): platform-<backup_cluster_id>.
+release_drill_pitr_server: "{{ release_drill_cnpg_name }}-{{ release_drill_cluster_id_cmd.stdout | trim }}"
+release_drill_cluster_id_problems: >-
+  {{ [] if (release_drill_cluster_id_cmd.stdout | default('') | trim) is match('^[0-9a-f]{8}$') else
+     ['flux-system/mainbus-environment has no backup_cluster_id of eight hex characters ('
+      ~ release_drill_cluster_id_cmd.stdout | default('') | trim ~ '): the flux role publishes it at mainbus up'] }}
+
+# The platform database before the drill writes into it: Ready, archiving, and a primary
+# to write through.
+release_drill_cnpg: "{{ release_drill_cnpg_cmd.stdout | default('{}', true) | from_json }}"
+release_drill_cnpg_primary: "{{ (release_drill_cnpg.status | default({})).currentPrimary | default('') }}"
+release_drill_cnpg_condition_true: >-
+  {{ (release_drill_cnpg.status | default({})).conditions | default([])
+     | selectattr('status', 'equalto', 'True') | map(attribute='type') | list }}
+release_drill_pitr_source_problems: >-
+  {{ (['could not read ' ~ release_drill_cnpg_ref] if release_drill_cnpg_cmd.rc | default(1) != 0 else
+      ([release_drill_cnpg_ref ~ ' is not Ready'] if 'Ready' not in release_drill_cnpg_condition_true else [])
+      + ([release_drill_cnpg_ref ~ ' is not archiving WAL (ContinuousArchiving is not True)']
+         if 'ContinuousArchiving' not in release_drill_cnpg_condition_true else [])
+      + ([release_drill_cnpg_ref ~ ' has no current primary'] if not release_drill_cnpg_primary else [])) }}
+
+# The ObjectStore's recovery window for this cluster's server name: a base
+# backup completed before the target time is what recovery starts from
+# ("the closest backup that was completed before that target", CloudNativePG
+# 1.30, Recovery). Without one, the drill takes one first.
+release_drill_objectstore: "{{ release_drill_objectstore_cmd.stdout | default('{}', true) | from_json }}"
+release_drill_pitr_last_backup: >-
+  {{ (((release_drill_objectstore.status | default({})).serverRecoveryWindow | default({}))
+      [release_drill_pitr_server] | default({})).lastSuccessfulBackupTime | default('') }}
+release_drill_pitr_needs_backup: "{{ release_drill_pitr_last_backup | length == 0 }}"
+
+# The marker session's statements, in order, each its own transaction (one
+# psql -c each): the table, rows 1..N, a pause, T from the database
+# server's clock, a pause, rows 101..100+N, and the segment closed.
+release_drill_pitr_mark_sql: >-
+  {{ ['create table drill_marker (seq int primary key, phase text not null,'
+      ~ ' written_at timestamptz not null default clock_timestamp())']
+     + release_drill_pitr_before_seqs | map('string')
+       | map('regex_replace', '^', 'insert into drill_marker (seq, phase) values (')
+       | map('regex_replace', '$', ", 'before')") | list
+     + ['select pg_sleep(' ~ release_drill_pitr_gap ~ ')',
+        "select 'T=' || to_char(clock_timestamp() at time zone 'UTC', 'YYYY-MM-DD" ~ '"T"' ~ 'HH24:MI:SS.US'
+        ~ '"Z"' ~ "')",
+        'select pg_sleep(' ~ release_drill_pitr_gap ~ ')']
+     + release_drill_pitr_after_seqs | map('string')
+       | map('regex_replace', '^', 'insert into drill_marker (seq, phase) values (')
+       | map('regex_replace', '$', ", 'after')") | list
+     + ["select 'WAL=' || pg_walfile_name(pg_switch_wal())"] }}
+release_drill_pitr_mark_args: "{{ ['-c'] | product(release_drill_pitr_mark_sql) | map('list') | flatten(levels=1) }}"
+
+# What the marker psql session printed: T=<target time>, WAL=<the segment
+# pg_switch_wal closed>.
+release_drill_pitr_mark_lines: "{{ release_drill_pitr_mark_cmd.stdout_lines | default([]) | map('trim') | list }}"
+release_drill_pitr_target_time: >-
+  {{ release_drill_pitr_mark_lines | select('match', '^T=') | map('regex_replace', '^T=', '') | first | default('') }}
+release_drill_pitr_switched_wal: >-
+  {{ release_drill_pitr_mark_lines | select('match', '^WAL=') | map('regex_replace', '^WAL=', '')
+     | first | default('') }}
+release_drill_pitr_mark_problems: >-
+  {{ (['the marker session failed: ' ~ release_drill_pitr_mark_cmd.stderr | default('') | trim | truncate(300)]
+      if release_drill_pitr_mark_cmd.rc | default(1) != 0 else [])
+     + (['no target time T=<RFC 3339> in the marker session output']
+        if release_drill_pitr_target_time is not match('^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$') else [])
+     + (['no WAL=<segment> in the marker session output']
+        if release_drill_pitr_switched_wal is not match('^[0-9A-F]{24}$') else []) }}
+
+# pg_stat_archiver.last_archived_wal: archived once it is the switched
+# segment or a later one. Names of one timeline sort in WAL order; a
+# .history or .partial file is not a segment and does not count.
+release_drill_pitr_archived_wal: "{{ release_drill_pitr_archiver_cmd.stdout | default('') | trim }}"
+release_drill_pitr_archived: >-
+  {{ release_drill_pitr_archived_wal is match('^[0-9A-F]{24}$')
+     and release_drill_pitr_switched_wal is match('^[0-9A-F]{24}$')
+     and release_drill_pitr_archived_wal >= release_drill_pitr_switched_wal }}
+
+# The rows of the recovered copy, one seq per line: every row written
+# before T is there, none written after it.
+release_drill_pitr_before_seqs: "{{ range(1, release_drill_pitr_rows | int + 1) | list }}"
+release_drill_pitr_after_seqs: "{{ range(101, 101 + release_drill_pitr_rows | int) | list }}"
+release_drill_pitr_restored_seqs: >-
+  {{ release_drill_pitr_rows_cmd.stdout_lines | default([]) | map('trim') | select('match', '^[0-9]+$')
+     | map('int') | list }}
+release_drill_pitr_problems_text: >-
+  {%- set got = release_drill_pitr_restored_seqs -%}
+  {%- set missing = release_drill_pitr_before_seqs | reject('in', got) | list -%}
+  {%- set leaked = release_drill_pitr_after_seqs | select('in', got) | list -%}
+  {%- set other = got | reject('in', release_drill_pitr_before_seqs + release_drill_pitr_after_seqs) | list -%}
+  {%- if release_drill_pitr_rows_cmd.rc | default(1) != 0 -%}
+  could not read the rows of the recovered copy: {{ release_drill_pitr_rows_cmd.stderr | default('')
+     | trim | replace(';', ',') | truncate(300) }};
+  {%- else -%}
+  {%- if missing -%}
+  rows written before the target time are missing from the recovered copy: {{ missing | join(', ') }};
+  {%- endif -%}
+  {%- if leaked -%}
+  rows written after the target time are in the recovered copy: {{ leaked | join(', ') }};
+  {%- endif -%}
+  {%- if other -%}
+  rows the drill never wrote are in the recovered copy: {{ other | join(', ') }};
+  {%- endif -%}
+  {%- endif -%}
+release_drill_pitr_problems: >-
+  {{ release_drill_pitr_problems_text | default('', true) | split(';') | map('trim') | select | list }}
+# <<< pitr <<<
+
+# >>> etcd-restore >>>
+# Lines of files/fingerprint.sh: what a restored etcd would carry back older
+# than the running system. Read before the snapshot and again right before
+# the servers stop; any difference means something moved in between (a
+# Longhorn replica rebuilt or an engine moved, a CloudNativePG failover, a
+# claim bound), and the restore would put that state back behind the
+# volumes' and the database's backs. Then the drill does not restore.
+release_drill_etcd_window_problems_text: >-
+  {%- set before = release_drill_etcd_before_cmd.stdout_lines | default([]) -%}
+  {%- set now = release_drill_etcd_window_cmd.stdout_lines | default([]) -%}
+  {%- if release_drill_etcd_before_cmd.rc | default(1) != 0 or not before -%}
+  could not read the state before the snapshot;
+  {%- elif release_drill_etcd_window_cmd.rc | default(1) != 0 or not now -%}
+  could not read the state after the snapshot;
+  {%- else -%}
+  {%- for l in before if l not in now -%}
+  gone since the snapshot: {{ l }};
+  {%- endfor -%}
+  {%- for l in now if l not in before -%}
+  new since the snapshot: {{ l }};
+  {%- endfor -%}
+  {%- endif -%}
+release_drill_etcd_window_problems: >-
+  {{ release_drill_etcd_window_problems_text | default('', true) | split(';') | map('trim') | select | list }}
+
+# The snapshot file `rke2 etcd-snapshot save --name <name>` wrote: the
+# newest in the snapshot directory whose name starts with <name>-
+# (`ls -1t`, newest first).
+release_drill_etcd_snapshot_name: >-
+  {{ release_drill_etcd_snapshot_prefix }}-{{ release_drill_id }}
+release_drill_etcd_snapshot_file: >-
+  {{ release_drill_etcd_ls_cmd.stdout_lines | default([]) | map('trim')
+     | select('match', '^' ~ (release_drill_etcd_snapshot_name | regex_escape) ~ '-') | first | default('') }}
+
+# `rke2 server --cluster-reset` says this once the reset is done
+# (docs.rke2.io, "Backup and Restore"); its exit code alone is not trusted.
+release_drill_etcd_reset_message: Managed etcd cluster membership has been reset
+release_drill_etcd_reset_ok: >-
+  {{ release_drill_etcd_reset_message in (release_drill_etcd_reset_cmd.stdout | default('')
+                                          ~ release_drill_etcd_reset_cmd.stderr | default('')) }}
+
+# The marker's value when the snapshot is taken; the drill changes it after.
+release_drill_etcd_marker_value: before-{{ release_drill_id }}
+
+# The marker after the restore: the ConfigMap with the value noted before
+# the snapshot, and the one created after the snapshot gone.
+release_drill_etcd_marker_items: >-
+  {{ (release_drill_etcd_marker_cmd.stdout | default('{"items": []}', true) | from_json)['items'] }}
+release_drill_etcd_marker_problems_text: >-
+  {%- set names = release_drill_etcd_marker_items | map(attribute='metadata.name') | list -%}
+  {%- set marker = release_drill_etcd_marker_items | selectattr('metadata.name', 'equalto', release_drill_etcd_marker)
+        | list -%}
+  {%- if release_drill_etcd_marker_cmd.rc | default(1) != 0 -%}
+  could not read the marker namespace {{ release_drill_etcd_namespace }};
+  {%- elif not marker -%}
+  the marker ConfigMap {{ release_drill_etcd_namespace }}/{{ release_drill_etcd_marker }} is not back;
+  {%- elif (marker[0].data | default({})).value | default('') != release_drill_etcd_marker_value -%}
+  the marker holds {{ (marker[0].data | default({})).value | default('nothing') }}, not the value
+  {{ release_drill_etcd_marker_value }} noted before the snapshot;
+  {%- endif -%}
+  {%- if release_drill_etcd_after in names -%}
+  {{ release_drill_etcd_namespace }}/{{ release_drill_etcd_after }}, created after the snapshot, is still there;
+  {%- endif -%}
+release_drill_etcd_marker_problems: >-
+  {{ release_drill_etcd_marker_problems_text | default('', true) | split(';') | map('trim') | select | list }}
+
+# The first server's clock right before the stop (tasks/etcd_stop.yml).
+release_drill_etcd_stopped_at: >-
+  {{ hostvars[groups['rke2_servers'] | first].release_drill_etcd_stop_clock.stdout | default('') | trim }}
+
+# Every node reported since the servers stopped (its Ready condition's
+# lastHeartbeatTime, which a starting kubelet posts): before that, the Ready
+# a node shows may be the one the snapshot held. release_drill_etcd_stopped_at
+# is the first server's clock right before the stop.
+release_drill_etcd_nodes: >-
+  {{ (release_drill_etcd_nodes_cmd.stdout | default('{"items": []}', true) | from_json)['items'] }}
+release_drill_etcd_nodes_problems_text: >-
+  {%- if release_drill_etcd_stopped_at is not match('^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') -%}
+  no time noted before the servers stopped ({{ release_drill_etcd_stopped_at }});
+  {%- elif release_drill_etcd_nodes_cmd.rc | default(1) != 0 -%}
+  could not read the nodes;
+  {%- elif not release_drill_etcd_nodes -%}
+  no nodes;
+  {%- endif -%}
+  {%- for n in release_drill_etcd_nodes -%}
+  {%- set ready = (n.status | default({})).conditions | default([]) | selectattr('type', 'equalto', 'Ready') | list -%}
+  {%- if not ready or ready[0].lastHeartbeatTime | default('') < release_drill_etcd_stopped_at -%}
+  node {{ n.metadata.name }} has not reported since the restore;
+  {%- endif -%}
+  {%- endfor -%}
+release_drill_etcd_nodes_problems: >-
+  {{ release_drill_etcd_nodes_problems_text | default('', true) | split(';') | map('trim') | select | list }}
+
+# Flux after the restore: every Kustomization handled the reconcile the
+# drill requested (reconcile.fluxcd.io/requestedAt, what `flux reconcile`
+# sets; status.lastHandledReconcileAt echoes it) and is Ready. A Ready read
+# without that may be the snapshot's.
+release_drill_flux_token: drill-{{ release_drill_id }}
+release_drill_flux_items: >-
+  {{ (release_drill_flux_cmd.stdout | default('{"items": []}', true) | from_json)['items'] }}
+release_drill_flux_problems_text: >-
+  {%- if release_drill_flux_cmd.rc | default(1) != 0 -%}
+  could not read the Flux Kustomizations;
+  {%- elif not release_drill_flux_items -%}
+  no Flux Kustomization at all;
+  {%- endif -%}
+  {%- for k in release_drill_flux_items -%}
+  {%- set ref = k.metadata.namespace ~ '/' ~ k.metadata.name -%}
+  {%- set st = k.status | default({}) -%}
+  {%- set ready = st.conditions | default([]) | selectattr('type', 'equalto', 'Ready') | list -%}
+  {%- if (k.spec | default({})).suspend | default(false) -%}
+  Flux Kustomization {{ ref }} is suspended;
+  {%- elif st.lastHandledReconcileAt | default('') != release_drill_flux_token -%}
+  Flux Kustomization {{ ref }} has not reconciled since the restore;
+  {%- elif not ready or ready[0].status != 'True' -%}
+  Flux Kustomization {{ ref }} is not Ready: {{ (ready[0].message | default('no message') if ready
+     else 'no Ready condition') | replace(';', ',') | regex_replace('\s+', ' ') | truncate(200) }};
+  {%- endif -%}
+  {%- endfor -%}
+release_drill_flux_problems: >-
+  {{ release_drill_flux_problems_text | default('', true) | split(';') | map('trim') | select | list }}
+
+# The platform database answering after the restore, asked on its primary, not read from
+# a status the snapshot may hold: "<in recovery>|<streaming replicas>", the first
+# "false" or "true" (psql prints the text cast; "f" and "t" are accepted too).
+release_drill_sql_fields: "{{ (release_drill_sql_cmd.stdout | default('') | trim).split('|') }}"
+release_drill_sql_problems: >-
+  {{ (['could not ask ' ~ release_drill_cnpg_ref ~ "'s primary: "
+       ~ release_drill_sql_cmd.stderr | default('') | trim | truncate(200)]
+      if release_drill_sql_cmd.rc | default(1) != 0 or release_drill_sql_fields | length != 2 else
+      ([release_drill_cnpg_ref ~ "'s primary " ~ release_drill_cnpg_primary ~ ' is in recovery']
+       if release_drill_sql_fields[0] not in ['f', 'false'] else [])
+      + ([release_drill_cnpg_ref ~ ' has ' ~ release_drill_sql_fields[1] ~ ' streaming replicas, expected '
+          ~ ((release_drill_cnpg.spec | default({})).instances | default(1) | int - 1)]
+         if release_drill_sql_fields[1] is not match('^[0-9]+$')
+            or release_drill_sql_fields[1] | int
+               < (release_drill_cnpg.spec | default({})).instances | default(1) | int - 1
+         else [])) }}
+
+# Every kubelet's cgroup driver (tasks/etcd_kubelets.yml): `get nodes -o
+# name` lines, then one configz reading per node, each
+# {"kubeletconfig": {"cgroupDriver": ...}}.
+release_drill_kubelet_nodes: >-
+  {{ release_drill_kubelet_nodes_cmd.stdout_lines | default([]) | map('trim')
+     | select('match', '^node/.') | map('regex_replace', '^node/', '') | list }}
+release_drill_kubelet_problems_text: >-
+  {%- if release_drill_kubelet_nodes_cmd.rc | default(1) != 0 or not release_drill_kubelet_nodes -%}
+  could not read the nodes;
+  {%- endif -%}
+  {%- for r in release_drill_kubelet_configz_cmd.results | default([]) -%}
+  {%- if r.rc | default(1) != 0 or (r.stdout | default('') | trim) is not match('^\{') -%}
+  could not read the kubelet configuration of {{ r.item }};
+  {%- else -%}
+  {%- set driver = ((r.stdout | from_json).kubeletconfig | default({})).cgroupDriver | default('') -%}
+  {%- if driver != release_drill_etcd_cgroup_driver -%}
+  the kubelet on {{ r.item }} uses the {{ driver or 'unknown' }} cgroup driver, not
+  {{ release_drill_etcd_cgroup_driver }}: its pods get killed and recreated;
+  {%- endif -%}
+  {%- endif -%}
+  {%- endfor -%}
+release_drill_kubelet_problems: >-
+  {{ release_drill_kubelet_problems_text | default('', true) | split(';') | map('trim') | select | list }}
+
+# No etcd on the other servers before the reset and before the first
+# server starts (tasks/etcd_peers_gone.yml): `pgrep -a -x etcd` delegated
+# to each, rc 1 when none runs.
+release_drill_etcd_peers_problems_text: >-
+  {%- for r in release_drill_etcd_peers_cmd.results | default([]) -%}
+  {%- if r.rc | default(2) == 0 -%}
+  etcd still runs on {{ r.item }}: {{ r.stdout_lines | default([]) | join(', ') | replace(';', ',') | truncate(200) }};
+  {%- elif r.rc | default(2) != 1 -%}
+  could not look for etcd on {{ r.item }} (rc {{ r.rc | default('none') }});
+  {%- endif -%}
+  {%- endfor -%}
+release_drill_etcd_peers_problems: >-
+  {{ release_drill_etcd_peers_problems_text | default('', true) | split(';') | map('trim') | select | list }}
+
+# etcd's members on the first server (files/etcd-members.sh, `etcdctl
+# member list -w json`; IDs in decimal, etcdctl member remove takes hex).
+# RKE2 names a member <node name>-<8 hex digits>.
+release_drill_etcd_first: "{{ groups['rke2_servers'] | first }}"
+release_drill_etcd_members_read: >-
+  {{ release_drill_etcd_members_cmd.rc | default(1) == 0
+     and (release_drill_etcd_members_cmd.stdout | default('') | trim) is match('^\{') }}
+release_drill_etcd_members: >-
+  {{ (release_drill_etcd_members_cmd.stdout | from_json).members | default([])
+     if release_drill_etcd_members_read | bool else [] }}
+release_drill_etcd_members_text: >-
+  {{ release_drill_etcd_members
+     | map(attribute='name') | map('default', '(unnamed)') | join(', ') }}
+release_drill_etcd_members_unread: >-
+  could not read etcd's members on {{ release_drill_etcd_first }}:
+  {{ release_drill_etcd_members_cmd.stderr | default('') | trim | replace(';', ',') | truncate(200) or 'no output' }}
+
+# After the cluster reset (tasks/etcd_reset.yml): one member, the first
+# server's own. More is the old cluster, still run by another server's
+# etcd, having taken the restored member back.
+release_drill_etcd_reset_members_problems: >-
+  {{ [release_drill_etcd_members_unread] if not release_drill_etcd_members_read | bool else
+     ([] if release_drill_etcd_members | length == 1
+           and release_drill_etcd_members[0].name | default('')
+               is match('^' ~ (release_drill_etcd_first | regex_escape) ~ '-[0-9a-f]{8}$') else
+      ['etcd on ' ~ release_drill_etcd_first ~ ' lists ' ~ release_drill_etcd_members | length
+       ~ ' members after the reset (' ~ release_drill_etcd_members_text ~ '), expected only its own:'
+       ~ ' an etcd of the old cluster still ran on another server and took the restored member back']) }}
+
+# Before a server rejoins (tasks/etcd_rejoin.yml): no member of it is left
+# on the first server, or RKE2 refuses the join ("duplicate node name
+# found").
+release_drill_etcd_rejoin_host: "{{ inventory_hostname }}"
+release_drill_etcd_rejoin_stale: >-
+  {{ release_drill_etcd_members
+     | selectattr('name', 'defined')
+     | selectattr('name', 'match', '^' ~ (release_drill_etcd_rejoin_host | regex_escape) ~ '-[0-9a-f]{8}$') | list }}
+release_drill_etcd_rejoin_problems: >-
+  {%- if not release_drill_etcd_members_read | bool -%}
+  {{ [release_drill_etcd_members_unread] }}
+  {%- else -%}
+  {%- set out = [] -%}
+  {%- for m in release_drill_etcd_rejoin_stale -%}
+  {%- set _ = out.append('etcd on ' ~ release_drill_etcd_first ~ ' still lists ' ~ m.name ~ ' (ID '
+        ~ '%x' | format(m.ID | int) ~ ') of ' ~ release_drill_etcd_rejoin_host ~ ': the restore did not take') -%}
+  {%- endfor -%}
+  {{ out }}
+  {%- endif -%}
+# <<< etcd-restore <<<

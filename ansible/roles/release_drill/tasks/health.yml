@@ -1,0 +1,44 @@
+---
+# Waits until the cluster is healthy as `mainbus start` judges it: env_power's
+# tasks/wake.yml, which waits for the API, wakes the platform database only if it is
+# hibernated (a drill never leaves it so), uncordons the nodes a `mainbus stop`
+# cordoned (env_power's tasks/quiesce.yml; the preflight refuses them, so
+# normally none), deletes the pods a node's graceful shutdown left Failed
+# (normally none either), then polls files/start-state.sh
+# until nodes, Longhorn volumes, the platform database, every Flux Kustomization and every
+# pod are fine. Then etcd as `mainbus maintain` judges it: node_maintenance's
+# tasks/cluster_state.yml reads the members and their health on the first
+# server. On the workstation; the play loads both roles' judgements.
+# release_drill_health_timeout: seconds, release_drill_health_why: when.
+
+# node_maintenance_*_cmd as include parameters: they must outrank what
+# cluster_state.yml below registers under the same names, or the next wait
+# would judge that older reading instead of its own.
+- name: Wait until the cluster is healthy, as mainbus start judges it
+  ansible.builtin.include_role:
+    name: env_power
+    tasks_from: wake
+  vars:
+    env_power_healthy_timeout: "{{ release_drill_health_timeout }}"
+    env_power_poll_delay: "{{ release_drill_etcd_poll_delay }}"
+    node_maintenance_node: "{{ env_power_node }}"  # noqa: var-naming[no-role-prefix]
+    node_maintenance_nodes_cmd: {stdout: "{{ env_power_nodes_json }}"}  # noqa: var-naming[no-role-prefix]
+    node_maintenance_volumes_cmd: {stdout: "{{ env_power_volumes_json }}"}  # noqa: var-naming[no-role-prefix]
+    env_power_start_timeout_message: >-
+      The cluster is not healthy {{ release_drill_health_why }} after {{ release_drill_health_timeout }} s.
+      Still missing: {{ env_power_start_problems | join('; ') }}.
+
+# Read once, not polled: the caller asks for it once etcd should have
+# settled (release_drill_health_etcd false skips it).
+- name: Read etcd's members and their health, as mainbus maintain does
+  ansible.builtin.include_role:
+    name: node_maintenance
+    tasks_from: cluster_state
+  when: release_drill_health_etcd | default(true) | bool
+
+- name: Check that etcd is healthy with every member
+  when: release_drill_health_etcd | default(true) | bool
+  ansible.builtin.assert:
+    that: node_maintenance_etcd_problems | length == 0
+    fail_msg: "etcd is not healthy {{ release_drill_health_why }}: {{ node_maintenance_etcd_problems | join('; ') }}"
+    success_msg: "etcd healthy {{ release_drill_health_why }}, {{ groups['rke2_servers'] | length }} voting members."

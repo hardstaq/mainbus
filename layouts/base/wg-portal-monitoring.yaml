@@ -1,0 +1,29 @@
+---
+# Alloy scrapes wg-portal (platform/wg-portal/monitoring): the PodMonitor,
+# after monitoring-metrics has installed its CRD and wg-portal its namespace.
+# Its own Kustomization so that the VPN never waits for the monitoring stack.
+# Nothing depends on it. wg-portal.yaml is the provider's (layouts/libvirt,
+# layouts/hcloud), but both name it wg-portal.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: wg-portal-monitoring
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: wg-portal
+    - name: monitoring-metrics
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/wg-portal/monitoring
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

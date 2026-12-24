@@ -1,0 +1,255 @@
+---
+# The platform database: the one shared PostgreSQL cluster of the platform (ADR-0010).
+# Components reach it at platform-rw.mainbus-db.svc:5432, each with its own
+# database and its own role. How to add one: README.md in this directory.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: platform
+  namespace: mainbus-db
+  annotations:
+    # Deleting the Cluster deletes its volumes. Flux never prunes it, even if
+    # this file disappears from Git; removing it is a deliberate kubectl delete.
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  description: MainBus platform database (ADR-0010)
+
+  # Highly available from the start (ADR-0010): one primary, two streaming
+  # replicas, one per node.
+  instances: 3
+
+  # Must match releases/<version>.yaml (db.postgresql.image); mainbus test
+  # checks it. The "standard" flavour: no in-tree Barman Cloud tools (backups
+  # go through the Barman Cloud plugin), with locales and pgaudit.
+  # yamllint disable-line rule:line-length
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie@sha256:642f8994614f9cd395c59d29092d2c4b6e8d36694b27c76f16a3a5fecfb0343d
+
+  # Minor upgrades and configuration changes roll replicas first, then
+  # switch the primary over to an updated replica instead of restarting it
+  # in place: a few seconds of read-write unavailability, not a restart.
+  primaryUpdateStrategy: unsupervised
+  primaryUpdateMethod: switchover
+
+  # Shutdown of an instance whose pod is deleted (hibernation by `mainbus
+  # stop`, a primary restarted in place): CHECKPOINT, then a smart shutdown
+  # that waits up to smartShutdownTimeout for clients to disconnect, then a
+  # fast one. Every client is one of our own apps (authentik, Forgejo,
+  # Vaultwarden, wg-portal) holding pooled connections that it reopens on
+  # its own, so they never disconnect and the upstream 180 s were always
+  # spent in full: 187 s of a 284 s `mainbus stop` on the lab (README.md,
+  # "Shutdown timing"). A fast shutdown is still a clean, checkpointed
+  # shutdown (no crash recovery at the next start); it only ends sessions,
+  # rolling back their open transactions, which the apps retry. 15 s lets a
+  # request in flight finish. stopDelay stays at its default 1800 s (the
+  # pod's grace period): it must stay above smartShutdownTimeout, or the
+  # smart step is skipped, and leaves the fast shutdown time to wait for
+  # WAL archiving. A switchover (drains, updates) is a fast shutdown
+  # bounded by switchoverDelay and does not use this. At CloudNativePG
+  # 1.30.1 and 1.30.2 a deleted former primary can hang after PostgreSQL has stopped
+  # cleanly and is then killed only at stopDelay, after 30 minutes
+  # (upstream cloudnative-pg 11982; MainBusDatabasePodStuckTerminating
+  # watches it). Shortening stopDelay is not the way out: it also
+  # bounds every legitimate shutdown.
+  smartShutdownTimeout: 15
+
+  # A primary that fails its liveness probe is killed in bounded time. The
+  # kubelet's liveness restart sends SIGTERM and then waits the pod's grace
+  # period, which is stopDelay (1800 s) unless the probe sets its own. When
+  # a primary thrashing at its memory limit fails
+  # liveness, the operator starts the failover at once but
+  # waits for every replica's WAL receiver to be down, and the replicas
+  # stay connected to the old primary's walsenders while it shuts
+  # down: 10 min measured (its smart step, 15 s on paper, took 6.5 min
+  # under the thrash) without a new primary. With 30 s the kubelet kills it after
+  # the smart step and 15 s of fast shutdown: about 30 s of failed probes,
+  # 30 s of grace and the promotion, about 75 s in all (README.md, "Node
+  # loss and failover"). Only liveness kills use it: a deleted pod, a drain
+  # or hibernation keep stopDelay. The cost is the same as a node lost
+  # outright: WAL the old primary had not archived yet may be missing from
+  # the archive, so a fresh base backup follows (README.md).
+  probes:
+    liveness:
+      terminationGracePeriodSeconds: 30
+
+  # No network login as the postgres superuser. The superuser is reached
+  # only from inside an instance pod (kubectl cnpg psql, or kubectl exec),
+  # which needs cluster admin. See "Break-glass" in README.md.
+  enableSuperuserAccess: false
+
+  bootstrap:
+    # CloudNativePG always creates one application database at bootstrap.
+    # "app" is not for any component; each component gets its own database
+    # and role below (ADR-0010). A restore applies a recovery stanza instead,
+    # once (https://docs.hardstaq.com/mainbus/backups.html#restore).
+    initdb:
+      database: app
+      owner: app
+      dataChecksums: true
+
+  postgresql:
+    parameters:
+      # A quarter of the memory limit below, derived from db.memory_mib
+      # (ansible/inventory/group_vars/all.yml; 256MB in the lab, 768MB at
+      # 3072).
+      shared_buffers: ${db_shared_buffers}
+      # The planner's guess of shared_buffers plus the page cache it can
+      # count on: half of the memory limit, derived like shared_buffers
+      # (512MB in the lab, 1536MB at 3072). PostgreSQL's default 4GB was
+      # more than the whole container. A hint only: it allocates nothing.
+      effective_cache_size: ${db_effective_cache_size}
+      # Per sort or hash in a running query (a hash may take twice this,
+      # hash_mem_multiplier 2). PostgreSQL's default, written down because
+      # the memory is sized on it: every one of max_connections busy at
+      # once, each 3 MB plus this, has to fit in db.memory_mib with
+      # shared_buffers, autovacuum and the instance manager (README.md,
+      # "Memory per connection"). Raising it raises that sum by 170 times
+      # the step.
+      work_mem: "4MB"
+      # The connection budget (README.md, "Connection budget"): mainbus test
+      # sums every client's bound against it (161 of 170, 5 free required).
+      # More than PostgreSQL's 100: authentik's direct
+      # connections (one channel layer pool and LISTEN per web worker
+      # process, the broker's per worker process, one pod of each extra in a
+      # rolling update) and the pooler's auth_query pool do not fit in 100,
+      # and neither do Grafana's 22
+      # (two replicas on this database, ADR-0032).
+      # An open slot costs nothing until used; a backend about 3 MB idle,
+      # plus work_mem per sort or hash while it runs (README.md, "Memory
+      # per connection"). Changing it restarts every instance, the primary
+      # last by switchover. 3 of them are superuser_reserved_connections
+      # (the default, for the operator and break-glass psql).
+      max_connections: "170"
+      # A session that opened a transaction and then sent nothing for a
+      # minute is ended. Behind the transaction pooler such a client holds
+      # one of authentik's 20 server connections for as long as it sits
+      # there; for everyone else it holds locks and a slot. The slowest
+      # transaction seen under load was 11.5 s. Applied
+      # by a reload, no restart.
+      idle_in_transaction_session_timeout: "60s"
+
+  # The environment's db.memory_mib (environment.yml; 1Gi in the 36 GiB,
+  # 12 vCPU local lab, see README.md). Memory requests equal limits so the
+  # kernel never reclaims below what PostgreSQL was promised; no CPU limit,
+  # to avoid throttling. CPU for the average load of 50 people: the load tests'
+  # estimate for 50 people is 330m to 360m; the
+  # primary used up to 1.7 cores under 300 people.
+  # CloudNativePG gives every instance the same resources, so the request
+  # does not tell the scheduler which node holds the primary: authentik's
+  # server keeps off it by a preferred anti-affinity
+  # (platform/authentik/helmrelease.yaml).
+  resources:
+    requests:
+      cpu: ${sizing_db_postgres_requests_cpu:=350m}
+      memory: ${db_memory}
+    limits:
+      memory: ${db_memory}
+
+  # Data and WAL on separate Longhorn volumes, so a WAL build-up (a stalled
+  # archive, a slow replica) cannot fill the data volume. Both can grow
+  # online later: Longhorn supports expansion and CloudNativePG resizes PVCs
+  # in use. Sizes are the environment's db.volume_gib and db.wal_gib
+  # (environment.yml; 5 and 2 GiB in the lab, see README.md), and never
+  # shrink. Not backed up by
+  # Longhorn (longhorn-nobackup): the Barman Cloud plugin archives the WAL
+  # and takes base backups (ADR-0031), and a Longhorn backup of a running
+  # PostgreSQL's volumes, data and WAL taken apart, would not be consistent.
+  storage:
+    storageClass: longhorn-nobackup
+    size: ${db_volume}
+    resizeInUseVolumes: true
+  walStorage:
+    storageClass: longhorn-nobackup
+    size: ${db_wal_volume}
+    resizeInUseVolumes: true
+
+  # Never two instances on one node: losing a node loses at most one
+  # instance. "required" means a fourth instance, or a replacement while a
+  # node is down, stays Pending until a node is free; with three nodes and
+  # three instances that is the intent.
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+
+  # Monitoring (ADR-0012) is not a dependency. The metrics endpoint (port
+  # 9187, "metrics") runs on every instance regardless; scraping it is
+  # switched on by listing podmonitor.yaml in kustomization.yaml (README.md).
+  # The Cluster's own enablePodMonitor is deprecated upstream and stays off.
+
+  # Backups: archiving to the backup store goes through the Barman Cloud
+  # plugin, added by the Kustomize component in backup/ (README.md,
+  # ADR-0031).
+
+  # Per-component roles (ADR-0010). One entry per component, added together
+  # with its Database (db-<name>.yaml) and its password Secret
+  # db-<name>, which is per environment and generated by
+  # `mainbus secrets-init`; see README.md.
+  managed:
+    roles:
+      # Forgejo (ADR-0006).
+      - name: forgejo
+        ensure: present
+        login: true
+        inherit: true
+        # The connection budget (README.md): Forgejo's MAX_OPEN_CONNS 10
+        # (platform/forgejo/helmrelease.yaml) plus 2 for the init
+        # containers' and admin commands' own processes.
+        connectionLimit: 12
+        passwordSecret:
+          name: db-forgejo
+      # >>> Vaultwarden (ADR-0007) >>>
+      - name: vaultwarden
+        ensure: present
+        login: true
+        inherit: true
+        # The connection budget (README.md): Vaultwarden's
+        # DATABASE_MAX_CONNS 10 (platform/vaultwarden/deployment.yaml) plus 1.
+        connectionLimit: 11
+        passwordSecret:
+          name: db-vaultwarden
+      # <<< Vaultwarden <<<
+      # >>> authentik (ADR-0008) >>>
+      - name: authentik
+        ensure: present
+        login: true
+        inherit: true
+        # The connection budget (README.md, "authentik's bound"): the
+        # Pooler's 20 server connections (pooler-authentik.yaml), 30 direct
+        # ones at rest (postgresql.direct, 10 per server pod: per web worker
+        # process a channel layer pool of up to 4 and its LISTEN; 5 per
+        # worker pod: the broker's LISTEN and lock connections, its consumer
+        # thread and one per worker thread), 17 for a rolling update (one
+        # extra server and one extra worker pod, each with its migration
+        # lock) and 10 for request threads that write to the channel layer
+        # (a sign-out), which nothing upstream bounds: 77, rounded up.
+        # mainbus test derives it from the HelmRelease.
+        connectionLimit: 80
+        passwordSecret:
+          name: db-authentik
+      # <<< authentik <<<
+      # >>> VPN (wg-portal, ADR-0026) >>>
+      - name: wgportal
+        ensure: present
+        login: true
+        inherit: true
+        # The connection budget (README.md): wg-portal 2.3.1 has no pool
+        # setting for PostgreSQL (it never calls SetMaxOpenConns), so this
+        # is its only bound. It uses 2.
+        connectionLimit: 5
+        passwordSecret:
+          name: db-wgportal
+      # <<< VPN <<<
+      # >>> Grafana (ADR-0012, ADR-0032) >>>
+      - name: grafana
+        ensure: present
+        login: true
+        inherit: true
+        # The connection budget (README.md, "Grafana's bound"): two pools
+        # per pod, each max_open_conn 5 (the main store and unified
+        # storage, which opens its own from the same [database] section),
+        # 2 pods and no surge pod in a rollout (maxSurge 0), plus 2 for a
+        # hand-run grafana cli in a pod (its own pool): 22.
+        connectionLimit: 22
+        passwordSecret:
+          name: db-grafana
+      # <<< Grafana <<<

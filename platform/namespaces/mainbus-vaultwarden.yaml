@@ -1,0 +1,10 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mainbus-vaultwarden
+  annotations:
+    # Holds the attachments' volume (Longhorn reclaims with Delete): deleting
+    # the namespace would delete them. Flux never prunes it; removing it is a
+    # deliberate kubectl delete.
+    kustomize.toolkit.fluxcd.io/prune: disabled

@@ -1,0 +1,26 @@
+---
+# The preflight's read of one bucket (aws_buckets_item, tasks/check.yml):
+# tasks/read.yml with one try per call, its problems added to
+# aws_buckets_check_problems.
+- name: Read the bucket for the preflight, {{ aws_buckets_item.what }}
+  module_defaults:
+    mainbus_aws:
+      region: "{{ aws_buckets_region }}"
+      endpoint_override: "{{ aws_buckets_endpoint_override }}"
+      expected_bucket_owner: "{{ aws_buckets_account }}"
+      retries: 1
+  block:
+    - name: Read the bucket, {{ aws_buckets_item.what }}
+      ansible.builtin.include_tasks: read.yml
+
+    - name: Keep what is wrong with the bucket, {{ aws_buckets_item.what }}
+      ansible.builtin.set_fact:
+        aws_buckets_check_problems: "{{ aws_buckets_check_problems + aws_buckets_problems }}"
+  rescue:
+    - name: Keep that S3 did not answer for the bucket, {{ aws_buckets_item.what }}
+      ansible.builtin.set_fact:
+        aws_buckets_check_problems: >-
+          {{ aws_buckets_check_problems
+             + ['S3 did not answer the preflight for the ' ~ aws_buckets_item.what ~ ' bucket '
+                ~ aws_buckets_item.bucket ~ ' with the ' ~ aws_buckets_item.kind ~ ' key: '
+                ~ (ansible_failed_result.msg | default('no answer') | trim)] }}

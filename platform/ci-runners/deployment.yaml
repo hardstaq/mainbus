@@ -1,0 +1,182 @@
+---
+# The spawner (README.md, "The spawner"; rust/src/ci): one pod, always on,
+# that starts a Job per waiting Forgejo Actions job of the label mainbus.
+# Its image is MainBus's own (Dockerfile, releases/<version>.yaml mainbus),
+# pulled from the installation's own Forgejo registry by digest.
+#
+# The init container trades the account mainbus-ci's password
+# (runner-spawner-forgejo, ci-runners-secrets) for a token with the scopes
+# write:organization and read:user, into a volume in memory; the spawner's
+# own container never sees the password.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: runner-spawner
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/name: runner-spawner
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  # One spawner at a time: two would start two pods for one job attempt.
+  # Recreate stops the old pod before the new one starts (a single
+  # replica; a drain stops it for the seconds a new pod takes, and
+  # waiting jobs wait).
+  replicas: 1
+  revisionHistoryLimit: 3
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: runner-spawner
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: runner-spawner
+        app.kubernetes.io/part-of: ci-runners
+    spec:
+      serviceAccountName: runner-spawner
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      # Below the platform, as every pod of mainbus-ci (README.md).
+      priorityClassName: mainbus-customer
+      securityContext:
+        runAsNonRoot: true
+        # distroless's nonroot user.
+        runAsUser: 65532
+        runAsGroup: 65532
+        # The password's files are 0440: readable through the group.
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: token
+          image: ${mainbus_image}
+          command: [/runner-spawner, token]
+          args:
+            - -forgejo-url=https://${forgejo_host}
+            - -user-file=/run/secrets/forgejo/username
+            - -password-file=/run/secrets/forgejo/password
+            - -out=/run/forgejo-token/token
+          env:
+            # git.<domain> is signed by mainbus-ca (the ca.crt of
+            # ci-runners-tls).
+            - name: SSL_CERT_DIR
+              value: /etc/ssl/certs:/run/mainbus-ca
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: ${sizing_ci_runners_token_requests_cpu:=10m}
+              memory: ${sizing_ci_runners_token_requests_memory:=16Mi}
+              ephemeral-storage: 16Mi
+            limits:
+              memory: ${sizing_ci_runners_token_limits_memory:=32Mi}
+              ephemeral-storage: 64Mi
+          volumeMounts:
+            - name: forgejo
+              mountPath: /run/secrets/forgejo
+              readOnly: true
+            - name: token
+              mountPath: /run/forgejo-token
+            - name: mainbus-ca
+              mountPath: /run/mainbus-ca
+              readOnly: true
+      containers:
+        - name: runner-spawner
+          # git.<domain>/mainbus-operator/mainbus:<version>@sha256:..., from
+          # releases/<version>.yaml (mainbus) through the Flux variable;
+          # pushed there by `mainbus up` (platform/mainbus-ui/README.md,
+          # "Image"). mainbus test checks it.
+          image: ${mainbus_image}
+          command: [/runner-spawner]
+          args:
+            - -forgejo-url=https://${forgejo_host}
+            - -token-file=/run/forgejo-token/token
+            - -namespace=mainbus-ci
+            - -label=mainbus
+            # The environment's cap (environment.yml ci_runners.jobs, 2 by
+            # default; README.md, "Sizing").
+            - -max-jobs=${ci_jobs}
+            - -interval=10
+            # The job image (platform/ci-runners/job-image), pushed with
+            # MainBus's own by `mainbus up`; releases/<version>.yaml
+            # ci_runners.job_image.
+            - -job-image=${ci_job_image}
+            # Rootless BuildKit, the release's toolchain.buildkit version
+            # (the CI seccomp profile is made for it); mainbus test checks
+            # it against releases/<version>.yaml ci_runners.buildkit_image.
+            # yamllint disable-line rule:line-length
+            - -buildkit-image=docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
+            # Each job pod's two containers: about 1 CPU and 2 GiB requested
+            # per job, estimates to set from your own jobs. The quota
+            # (quota.yaml) follows them.
+            - -job-cpu=${sizing_ci_runners_job_requests_cpu:=500m}
+            - -job-memory=${sizing_ci_runners_job_requests_memory:=1Gi}
+            - -job-memory-limit=${sizing_ci_runners_job_limits_memory:=2Gi}
+            - -buildkit-cpu=${sizing_ci_runners_buildkit_requests_cpu:=500m}
+            - -buildkit-memory=${sizing_ci_runners_buildkit_requests_memory:=1Gi}
+            - -buildkit-memory-limit=${sizing_ci_runners_buildkit_limits_memory:=3Gi}
+          ports:
+            - name: ops
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: SSL_CERT_DIR
+              value: /etc/ssl/certs:/run/mainbus-ca
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # Estimated at design (10m and 32 MiB, README.md, "Footprint"); a pass every
+          # 10 s is a few small API calls. No CPU limit, as elsewhere.
+          resources:
+            requests:
+              cpu: ${sizing_ci_runners_runner_spawner_requests_cpu:=10m}
+              memory: ${sizing_ci_runners_runner_spawner_requests_memory:=32Mi}
+              ephemeral-storage: 16Mi
+            limits:
+              memory: ${sizing_ci_runners_runner_spawner_limits_memory:=64Mi}
+              ephemeral-storage: 64Mi
+          # Fails when no pass got through for 30 intervals (5 minutes):
+          # Forgejo or the API server unreachable that long restarts this
+          # container. A restart keeps the token (the init container runs
+          # again only in a new pod): a token deleted in Forgejo needs the
+          # pod deleted (README.md, "The spawner's credential").
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: ops
+            periodSeconds: 30
+            failureThreshold: 3
+          volumeMounts:
+            - name: token
+              mountPath: /run/forgejo-token
+              readOnly: true
+            - name: mainbus-ca
+              mountPath: /run/mainbus-ca
+              readOnly: true
+      volumes:
+        # The account mainbus-ci (generated, clusters/<env>/secrets/ci-runners).
+        - name: forgejo
+          secret:
+            secretName: runner-spawner-forgejo
+            defaultMode: 288  # 0440
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        - name: token
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: mainbus-ca
+          secret:
+            secretName: ci-runners-tls
+            items:
+              - key: ca.crt
+                path: ca.crt

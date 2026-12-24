@@ -1,0 +1,11 @@
+---
+# The Loki chart moved from grafana/helm-charts to grafana-community in 2026;
+# the old location stops at Loki 3.6.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: grafana-community
+  namespace: mainbus-monitoring
+spec:
+  url: https://grafana-community.github.io/helm-charts
+  interval: 12h

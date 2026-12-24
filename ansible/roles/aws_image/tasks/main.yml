@@ -1,0 +1,148 @@
+---
+# mainbus node-image on aws (ADR-0046, "Node OS image"; https://docs.hardstaq.com/mainbus/aws.html#mainbus-node-image).
+# Every call goes through mainbus_aws with the
+# cluster_write key, which the module reads from MAINBUS_AWS_CLUSTER_WRITE_*:
+# no task carries it. Safe to run again at any point: an AMI being
+# registered is waited for, a usable one is kept, and one that is not
+# usable is replaced only once the new one is available.
+- name: Stop when the environment or its release cannot give a node image
+  ansible.builtin.assert:
+    that: aws_image_env_problems | length == 0
+    fail_msg: "{{ aws_image_env_problems | join(' ') }} Nothing was called."
+    quiet: true
+
+- name: Stop in check mode
+  ansible.builtin.assert:
+    that: not ansible_check_mode
+    fail_msg: mainbus node-image has no check mode; mainbus drift does not run it.
+    quiet: true
+
+- name: The key is the environment's
+  ansible.builtin.include_role:
+    name: aws_reserve
+    tasks_from: identity
+  vars:
+    aws_reserve_identity_kind: cluster_write
+
+- name: The node image, every call on the environment's region
+  module_defaults:
+    mainbus_aws:
+      region: "{{ mainbus_aws_region }}"
+      endpoint_override: "{{ mainbus_aws_endpoint_override }}"
+  block:
+    - name: Look up the AMIs of this release's OS
+      ansible.builtin.include_tasks: lookup.yml
+
+    # An earlier run stopped while AWS registered its AMI: it becomes
+    # available (or fails) on its own; judge again once it has.
+    - name: Wait for an AMI an earlier run registered
+      mainbus_aws:
+        kind: cluster_write
+        service: ec2
+        action: DescribeImages
+        params:
+          ImageId: "{{ aws_image_judged.pending }}"
+      register: aws_image_waited
+      until: >-
+        aws_image_waited.result | aws_image_items | selectattr('imageState', 'eq', 'pending') | list | length == 0
+      retries: "{{ aws_image_poll_retries }}"
+      delay: "{{ aws_image_poll_delay }}"
+      when: aws_image_judged.action == 'wait'
+      # Judged below, after a fresh look, with a message that says what to do.
+      ignore_errors: true
+
+    - name: Look up again after the wait
+      ansible.builtin.include_tasks: lookup.yml
+      when: aws_image_judged.action == 'wait'
+
+    - name: Stop when an AMI is still being registered
+      ansible.builtin.assert:
+        that: aws_image_judged.action != 'wait'
+        fail_msg: >-
+          AMI {{ aws_image_judged.pending | join(', ') }} is still being registered. Run mainbus node-image -e
+          {{ aws_image_env }} again later.
+        quiet: true
+
+    # Fixed here: the judgement's input is looked up again below.
+    - name: The decision
+      ansible.builtin.set_fact:
+        aws_image_do: "{{ aws_image_judged.action }}"
+        aws_image_replace: "{{ aws_image_judged.stale }}"
+        aws_image_replace_snapshots: "{{ aws_image_judged.stale_snapshots }}"
+
+    - name: What mainbus node-image does
+      ansible.builtin.debug:
+        msg: >-
+          {{ aws_image_do }}: {{ aws_image_tags | dictsort | map('join', '=') | join(',') }}
+          {{ ('kept: ' ~ aws_image_judged.usable | join(', ')) if aws_image_do == 'keep'
+             else ('built from ' ~ aws_image_raw.url ~ ' through the EBS direct APIs'
+                   ~ (', then replacing ' ~ aws_image_replace | join(', ') if aws_image_do == 'replace' else '')) }}
+
+    - name: Build the AMI
+      ansible.builtin.include_tasks: build.yml
+      when: aws_image_do in ['build', 'replace']
+
+    # Only once the new one is available (build.yml waited for it).
+    - name: Deregister the AMIs it replaces
+      mainbus_aws:
+        kind: cluster_write
+        service: ec2
+        action: DeregisterImage
+        params:
+          ImageId: "{{ item }}"
+        allow_errors: [InvalidAMIID.NotFound, InvalidAMIID.Unavailable]
+      loop: "{{ aws_image_replace }}"
+      when: aws_image_do == 'replace'
+
+    # Each snapshot checked again: only one tagged for this environment.
+    - name: Look up the snapshots of the AMIs it replaced
+      mainbus_aws:
+        kind: cluster_write
+        service: ec2
+        action: DescribeSnapshots
+        params:
+          Owner: [self]
+          SnapshotId: "{{ aws_image_replace_snapshots }}"
+          Filter: [{Name: "tag:mainbus/env", Value: ["{{ aws_image_env }}"]}]
+        allow_errors: [InvalidSnapshot.NotFound]
+      register: aws_image_old_snapshots
+      when: aws_image_do == 'replace' and aws_image_replace_snapshots | length > 0
+
+    - name: Delete the snapshots of the AMIs it replaced
+      mainbus_aws:
+        kind: cluster_write
+        service: ec2
+        action: DeleteSnapshot
+        params:
+          SnapshotId: "{{ item }}"
+        allow_errors: [InvalidSnapshot.NotFound]
+      loop: >-
+        {{ aws_image_old_snapshots.result | default({}) | aws_image_items('snapshotSet')
+           | map(attribute='snapshotId') | list }}
+      when: aws_image_do == 'replace' and aws_image_replace_snapshots | length > 0
+
+    - name: Look up the AMIs again
+      ansible.builtin.include_tasks: lookup.yml
+
+    - name: Stop unless a usable AMI is there and the replaced ones are gone
+      vars:
+        final: >-
+          {{ aws_image_found.result | default({}) | aws_image_judge(aws_image_tags, aws_image_root_gb, false) }}
+      ansible.builtin.assert:
+        that:
+          - final.usable | length >= 1
+          - final.pending | length == 0
+          - final.matching | intersect(aws_image_replace) | length == 0
+        fail_msg: >-
+          After the run EC2 lists {{ final.matching }} for this release's OS, usable {{ final.usable }}, replaced
+          {{ aws_image_replace }}.
+        quiet: true
+
+    - name: The node image
+      vars:
+        final: >-
+          {{ aws_image_found.result | default({}) | aws_image_judge(aws_image_tags, aws_image_root_gb, false) }}
+      ansible.builtin.debug:
+        msg: >-
+          AMI {{ final.usable | join(', ') }}, tagged {{ aws_image_tags | dictsort | map('join', '=') | join(',') }}:
+          mainbus up creates the nodes from it.

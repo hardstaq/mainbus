@@ -1,0 +1,521 @@
+---
+# Runs mainbus stop's new steps and mainbus start's refusal with stubs, as
+# hibernate_run.yml does for the hibernation
+# (https://docs.hardstaq.com/mainbus/local-environment.html#a-vm-that-does-not-power-off:
+# a node hung in its shutdown, stop said "Still shutting down after 60s" and
+# exited 0, start waited 1200 s for it):
+# - tasks/quiesce.yml on a stub kubectl: cordons only nodes not cordoned
+#   yet, with the mark; deletes only the running, scheduled, owned pods
+#   that mount a claim, never a CloudNativePG instance; waits until the
+#   Longhorn volumes are detached, but not for those of the pods it left
+#   running; warns and goes on when they are not, when the API does not
+#   answer, or when there is no Longhorn;
+# - tasks/shutdown.yml on a stub virsh: sends nothing when every VM is off;
+#   marks and shuts down only the running VMs, one of which powers off
+#   before its ACPI shutdown, waits for all of them, passes when all are
+#   off, fails naming the one that hangs and the paused one it never asked;
+# - tasks/unfinished.yml: refuses the VM still running with the mark, and
+#   passes once it was destroyed;
+# - tasks/store_shutdown.yml, the backup store after the nodes: sends
+#   nothing when it is off, shuts down only the store when it runs and
+#   waits until it is off, fails naming it when it hangs.
+# The stub virsh behaves as libvirt does where it matters: live metadata
+# is gone once the domain stops, and reading it fails on a domain that does
+# not run or has none. Run by `mainbus test` with the libvirt sample's inventory; needs
+# no cluster and no libvirt.
+- name: Stop and the start refusal with stubs
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    stub: "{{ stub_dir }}/kubectl"
+    virsh: "{{ stub_dir }}/virsh"
+    calls: "{{ stub_dir }}/calls"
+    vcalls: "{{ stub_dir }}/virsh-calls"
+    # A play variable, so the summary read after the include sees it too.
+    env_power_detach_timeout: 2
+    nodes: [mainbus-node-1, mainbus-node-2, mainbus-node-3]
+    store: mainbus-backup-store
+    # As env_teardown's targets task selects them in tasks/main.yml.
+    env_teardown_targets: "{{ nodes }}"
+    owned_by_sts: [{apiVersion: apps/v1, kind: StatefulSet, name: forgejo, controller: true}]
+    owned_by_rs: [{apiVersion: apps/v1, kind: ReplicaSet, name: redis-7c9d, controller: true}]
+    owned_by_cnpg: [{apiVersion: postgresql.cnpg.io/v1, kind: Cluster, name: platform, controller: true}]
+    claim: [{name: data, persistentVolumeClaim: {claimName: data}}]
+    # Shapes as kubectl get -o json prints them, trimmed.
+    fixtures:
+      nodes:
+        items:
+          - {metadata: {name: mainbus-node-1}, spec: {}}
+          - {metadata: {name: mainbus-node-2}, spec: {unschedulable: true}}
+          - {metadata: {name: mainbus-node-3}, spec: {unschedulable: false}}
+      pods:
+        items:
+          - metadata: {namespace: mainbus-forgejo, name: forgejo-0, ownerReferences: "{{ owned_by_sts }}"}
+            spec: {nodeName: mainbus-node-1, volumes: "{{ claim }}"}
+            status: {phase: Running}
+          # A generic ephemeral volume is a claim too.
+          - metadata: {namespace: mainbus-authentik, name: redis-7c9d-x2v4q, ownerReferences: "{{ owned_by_rs }}"}
+            spec:
+              nodeName: mainbus-node-3
+              volumes: [{name: tmp, emptyDir: {}}, {name: scratch, ephemeral: {volumeClaimTemplate: {spec: {}}}}]
+            status: {phase: Running}
+          # No controller: it would not come back.
+          - metadata: {namespace: default, name: debug-shell}
+            spec: {nodeName: mainbus-node-1, volumes: "{{ claim }}"}
+            status: {phase: Running}
+          # A CloudNativePG instance the hibernation did not stop: owned,
+          # but left to the hibernation.
+          - metadata:
+              namespace: mainbus-db
+              name: platform-1
+              labels: {cnpg.io/cluster: platform, cnpg.io/podRole: instance}
+              ownerReferences: "{{ owned_by_cnpg }}"
+            spec: {nodeName: mainbus-node-2, volumes: [{name: pgdata, persistentVolumeClaim: {claimName: platform-1}}]}
+            status: {phase: Running}
+          # No claim.
+          - metadata:
+              {namespace: mainbus-authentik, name: authentik-server-7c9d-x2v4q, ownerReferences: "{{ owned_by_rs }}"}
+            spec: {nodeName: mainbus-node-1, volumes: [{name: tmp, emptyDir: {}}]}
+            status: {phase: Running}
+          # Finished, terminating already, not scheduled: nothing mounted
+          # for long.
+          - metadata: {namespace: mainbus-forgejo, name: backup-29384-abcde, ownerReferences: "{{ owned_by_rs }}"}
+            spec: {nodeName: mainbus-node-1, volumes: "{{ claim }}"}
+            status: {phase: Succeeded}
+          - metadata:
+              namespace: mainbus-forgejo
+              name: forgejo-1
+              ownerReferences: "{{ owned_by_sts }}"
+              deletionTimestamp: "2026-11-13T12:54:20Z"
+            spec: {nodeName: mainbus-node-3, volumes: "{{ claim }}"}
+            status: {phase: Running}
+          - metadata: {namespace: mainbus-forgejo, name: forgejo-2, ownerReferences: "{{ owned_by_sts }}"}
+            spec: {volumes: "{{ claim }}"}
+            status: {phase: Pending}
+      attached:
+        items:
+          - metadata: {namespace: longhorn-system, name: pvc-a}
+            status: {state: attached, kubernetesStatus: {namespace: mainbus-forgejo, pvcName: data-forgejo-0}}
+          - metadata: {namespace: longhorn-system, name: pvc-b}
+            status: {state: detached}
+      detached:
+        items:
+          - metadata: {namespace: longhorn-system, name: pvc-a}
+            status: {state: detached, kubernetesStatus: {namespace: mainbus-forgejo, pvcName: data-forgejo-0}}
+          - metadata: {namespace: longhorn-system, name: pvc-b}
+            status: {state: detached}
+    # The volumes of the two pods quiesce leaves running, attached
+    # throughout (mode kept).
+    kept_volumes:
+      - metadata: {namespace: longhorn-system, name: pvc-c}
+        status: {state: attached, kubernetesStatus: {namespace: default, pvcName: data}}
+      - metadata: {namespace: longhorn-system, name: pvc-d}
+        status: {state: attached, kubernetesStatus: {namespace: mainbus-db, pvcName: platform-1}}
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-stop-test-
+      register: stub_tmp
+
+    - name: Write the fixtures
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/{{ item.key }}.json"
+        content: "{{ item.value | to_json }}"
+        mode: "0600"
+      loop: "{{ fixtures | dict2items }}"
+
+    - name: Write the fixtures with the kept pods' volumes
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/{{ item }}-kept.json"
+        content: "{{ {'items': fixtures[item]['items'] + kept_volumes} | to_json }}"
+        mode: "0600"
+      loop: [attached, detached]
+
+    # Modes: up (the volume detaches after its first read), kept (so does
+    # it, the volumes of the pods left running never do), stuck (it never
+    # does), down (the API does not answer), nolonghorn (no Longhorn CRD).
+    - name: Write the stub kubectl
+      ansible.builtin.copy:
+        dest: "{{ stub }}"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          D="{{ stub_dir }}"
+          echo "$*" >> "{{ calls }}"
+          MODE=$(cat "$D/mode")
+          case "$MODE:$*" in
+            down:*) echo "Unable to connect to the server: dial tcp 10.77.0.10:6443: no route to host" >&2; exit 1 ;;
+            *"get nodes"*) cat "$D/nodes.json" ;;
+            *"patch node"*) echo "node/patched" ;;
+            *"get pods"*) cat "$D/pods.json" ;;
+            *"delete pod"*) echo "pod deleted" ;;
+            nolonghorn:*"get volumes"*)
+              echo 'error: the server doesn'"'"'t have a resource type "volumes"' >&2; exit 1 ;;
+            stuck:*"get volumes"*) cat "$D/attached.json" ;;
+            kept:*"get volumes"*)
+              n=$(grep -c "get volumes" "{{ calls }}")
+              if [ "$n" -le 1 ]; then cat "$D/attached-kept.json"; else cat "$D/detached-kept.json"; fi ;;
+            *"get volumes"*)
+              n=$(grep -c "get volumes" "{{ calls }}")
+              if [ "$n" -le 1 ]; then cat "$D/attached.json"; else cat "$D/detached.json"; fi ;;
+            *) echo "stub kubectl: unexpected $*" >&2; exit 9 ;;
+          esac
+
+    - name: Run quiesce.yml per mode
+      ansible.builtin.include_tasks: quiesce_case.yml
+      loop: [up, kept, stuck, down, nolonghorn]
+      loop_control:
+        loop_var: mode
+
+    # One file per domain with its state; a running domain that was asked
+    # to shut down powers off after its second state read, unless it is
+    # listed in hang. One listed in race powers off just before its ACPI
+    # shutdown, which then fails as libvirt's does. Live metadata in mark/,
+    # removed when it stops.
+    - name: Write the stub virsh
+      ansible.builtin.copy:
+        dest: "{{ virsh }}"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          D="{{ stub_dir }}"
+          echo "$*" >> "{{ vcalls }}"
+          S="$D/state" M="$D/mark"
+          cmd=$1; shift
+          case "$cmd" in
+            domstate)
+              d=$1
+              [ -f "$S/$d" ] || { echo "error: failed to get domain '$d'" >&2; exit 1; }
+              if [ -f "$S/$d.left" ]; then
+                n=$(( $(cat "$S/$d.left") - 1 ))
+                if [ "$n" -le 0 ]; then echo "shut off" > "$S/$d"; rm -f "$S/$d.left" "$M/$d"
+                else echo "$n" > "$S/$d.left"; fi
+              fi
+              cat "$S/$d"; echo ;;
+            shutdown)
+              d=$1
+              if grep -qx "$d" "$D/race" 2>/dev/null; then echo "shut off" > "$S/$d"; rm -f "${M:?}/${d:?}"; fi
+              grep -qx running "$S/$d" \
+                || { echo "error: Requested operation is not valid: domain is not running" >&2; exit 1; }
+              grep -qx "$d" "$D/hang" 2>/dev/null || echo 2 > "$S/$d.left"
+              echo "Domain '$d' is being shutdown" ;;
+            metadata)
+              d="" set=""
+              while [ $# -gt 0 ]; do
+                case $1 in
+                  --domain) d=$2; shift 2 ;;
+                  --set) set=$2; shift 2 ;;
+                  --uri|--key) shift 2 ;;
+                  *) shift ;;
+                esac
+              done
+              grep -qx running "$S/$d" 2>/dev/null \
+                || { echo "error: Requested operation is not valid: domain is not running" >&2; exit 1; }
+              if [ -n "$set" ]; then printf '%s\n' "$set" > "$M/$d"; echo "Metadata modified"
+              elif [ -f "$M/$d" ]; then cat "$M/$d"
+              else echo "error: metadata not found: Requested metadata element is not present" >&2; exit 1; fi ;;
+            *) echo "stub virsh: unexpected $cmd" >&2; exit 2 ;;
+          esac
+
+    - name: Create the stub's state directories
+      ansible.builtin.file:
+        path: "{{ stub_dir }}/{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: [state, mark]
+
+    # Case 0: every VM is off already (a second mainbus stop): nothing sent.
+    - name: Set the domains' states (all off already)
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/state/{{ item }}"
+        content: "shut off\n"
+        mode: "0600"
+      loop: "{{ nodes }}"
+
+    - name: Shut down (all off already)
+      ansible.builtin.include_role:
+        name: env_power
+        tasks_from: shutdown
+      vars:
+        env_power_virsh: "{{ virsh }}"
+        env_power_shutdown_timeout: 10
+        env_power_shutdown_poll: 1
+
+    - name: Read the virsh calls (all off already)
+      ansible.builtin.slurp:
+        src: "{{ vcalls }}"
+      register: vcalls_file
+
+    - name: Nothing was marked or shut down
+      ansible.builtin.assert:
+        that:
+          - vcalls_file.content | b64decode | regex_findall('^(shutdown|metadata) ', multiline=true) == []
+          - env_power_asked == []
+        fail_msg: "{{ vcalls_file.content | b64decode }}"
+        quiet: true
+
+    - name: Forget earlier virsh calls (all power off)
+      ansible.builtin.file:
+        path: "{{ vcalls }}"
+        state: absent
+
+    # Case 1: node-1 and node-2 power off; node-3 powers off between the
+    # reading and its ACPI shutdown.
+    - name: Set the domains' states (all power off)
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/state/{{ item }}"
+        content: "running\n"
+        mode: "0600"
+      loop: "{{ nodes }}"
+
+    - name: Let node-3 power off first
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/race"
+        content: "mainbus-node-3\n"
+        mode: "0600"
+
+    - name: Shut down (all power off)
+      ansible.builtin.include_role:
+        name: env_power
+        tasks_from: shutdown
+      vars:
+        env_power_virsh: "{{ virsh }}"
+        env_power_shutdown_timeout: 10
+        env_power_shutdown_poll: 1
+
+    - name: Read the virsh calls (all power off)
+      ansible.builtin.slurp:
+        src: "{{ vcalls }}"
+      register: vcalls_file
+
+    - name: Every running VM was marked and shut down, the mark is gone with them
+      vars:
+        log: "{{ vcalls_file.content | b64decode }}"
+      ansible.builtin.assert:
+        that:
+          - log | regex_findall('^shutdown (.*)$', multiline=true) == nodes
+          - log | regex_findall('^metadata --domain ([^ ]+) .*--live --set <stop since="[0-9]+"/>$', multiline=true)
+            == nodes
+          - env_power_acpi.results | map(attribute='rc') | list == [0, 0, 1]
+          - lookup('ansible.builtin.fileglob', stub_dir ~ '/mark/*', wantlist=true) == []
+        fail_msg: "{{ log }}"
+        quiet: true
+
+    # Case 2: node-2 hangs in its shutdown, as on the lab; node-3 is
+    # paused, so never asked.
+    - name: Forget earlier virsh calls and the race (one hangs)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: ["{{ vcalls }}", "{{ stub_dir }}/race"]
+
+    - name: Set the domains' states (one hangs)
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/state/{{ item.0 }}"
+        content: "{{ item.1 }}\n"
+        mode: "0600"
+      loop: "{{ nodes | zip(['running', 'running', 'paused']) | list }}"
+
+    - name: Let node-2 hang
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/hang"
+        content: "mainbus-node-2\n"
+        mode: "0600"
+
+    - name: Shut down (one hangs)
+      block:
+        - name: Run shutdown.yml (one hangs)
+          ansible.builtin.include_role:
+            name: env_power
+            tasks_from: shutdown
+          vars:
+            env_power_virsh: "{{ virsh }}"
+            env_power_shutdown_timeout: 3
+            env_power_shutdown_poll: 1
+      rescue:
+        - name: Remember how it failed (one hangs)
+          ansible.builtin.set_fact:
+            stop_failed_task: "{{ ansible_failed_task.name }}"
+            stop_failed_msg: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Stop failed naming node-2 and the next step, and node-3 as never asked
+      ansible.builtin.assert:
+        that:
+          - stop_failed_task | default('') == 'Check that every VM is off'
+          - stop_failed_msg is search('^mainbus-node-2 did not power off within 3 s of the ACPI shutdown '
+                                      ~ '\(mainbus-node-2 running\), so mainbus stop has not finished[.] '
+                                      ~ 'mainbus start refuses mainbus-node-2 until off[.] A known cause')
+          - stop_failed_msg is search('mainbus-node-3 was not running when mainbus stop read the VMs '
+                                      ~ '\(mainbus-node-3 paused\), so no ACPI shutdown was sent')
+          - "'mainbus-node-1' not in stop_failed_msg"
+          - "'destroy <name> is the next step' in stop_failed_msg"
+          - "'still shutting down: do not destroy it yet' in stop_failed_msg"
+          - "'platform database was NOT confirmed hibernated' in stop_failed_msg"
+          - env_power_mark.results | map(attribute='item') | list == ['mainbus-node-1', 'mainbus-node-2']
+        fail_msg: "{{ stop_failed_task | default('it did not fail') }}: {{ stop_failed_msg | default('') }}"
+        quiet: true
+
+    # Then mainbus start: node-2 still runs with the mark.
+    - name: Start (node-2 never finished)
+      block:
+        - name: Run unfinished.yml (node-2 never finished)
+          ansible.builtin.include_role:
+            name: env_power
+            tasks_from: unfinished
+          vars:
+            env_power_virsh: "{{ virsh }}"
+      rescue:
+        - name: Remember how it failed (node-2 never finished)
+          ansible.builtin.set_fact:
+            start_failed_task: "{{ ansible_failed_task.name }}"
+            start_failed_msg: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Start refused node-2 at once, naming when stop asked
+      ansible.builtin.assert:
+        that:
+          - start_failed_task | default('') == 'Refuse a VM that never finished its shutdown'
+          - start_failed_msg is search('^mainbus-node-2 \(asked at 20[0-9-]+T[0-9:]+Z, 0 min ago\) never finished')
+          - "'mainbus-node-1' not in start_failed_msg and 'mainbus-node-3' not in start_failed_msg"
+          - "'Nothing was started.' in start_failed_msg"
+        fail_msg: "{{ start_failed_task | default('it did not fail') }}: {{ start_failed_msg | default('') }}"
+        quiet: true
+
+    # After `virsh destroy` the live metadata is gone: start goes on.
+    - name: Destroy node-2
+      ansible.builtin.file:
+        path: "{{ stub_dir }}/mark/mainbus-node-2"
+        state: absent
+
+    - name: Set node-2 shut off
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/state/mainbus-node-2"
+        content: "shut off\n"
+        mode: "0600"
+
+    - name: Run unfinished.yml (after the destroy)
+      ansible.builtin.include_role:
+        name: env_power
+        tasks_from: unfinished
+      vars:
+        env_power_virsh: "{{ virsh }}"
+
+    # The backup store, stop's last step (tasks/store_shutdown.yml). The
+    # nodes are off by now; only the store's state is read.
+    - name: Forget earlier virsh calls and the hang (store off already)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: ["{{ vcalls }}", "{{ stub_dir }}/hang"]
+
+    - name: Set the store off (store off already)
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/state/{{ store }}"
+        content: "shut off\n"
+        mode: "0600"
+
+    - name: Shut the store down (store off already)
+      ansible.builtin.include_role:
+        name: env_power
+        tasks_from: store_shutdown
+      vars:
+        env_power_virsh: "{{ virsh }}"
+        env_power_store: ["{{ store }}"]
+        env_power_shutdown_timeout: 10
+        env_power_shutdown_poll: 1
+
+    - name: Read the virsh calls (store off already)
+      ansible.builtin.slurp:
+        src: "{{ vcalls }}"
+      register: vcalls_file
+
+    - name: Nothing was shut down, no node was read
+      vars:
+        log: "{{ vcalls_file.content | b64decode }}"
+      ansible.builtin.assert:
+        that:
+          - log | regex_findall('^shutdown ', multiline=true) == []
+          - log | regex_findall('^domstate (.*)$', multiline=true) | unique == [store]
+        fail_msg: "{{ log }}"
+        quiet: true
+
+    - name: Forget earlier virsh calls (store powers off)
+      ansible.builtin.file:
+        path: "{{ vcalls }}"
+        state: absent
+
+    - name: Set the store running (store powers off)
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/state/{{ store }}"
+        content: "running\n"
+        mode: "0600"
+
+    - name: Shut the store down (store powers off)
+      ansible.builtin.include_role:
+        name: env_power
+        tasks_from: store_shutdown
+      vars:
+        env_power_virsh: "{{ virsh }}"
+        env_power_store: ["{{ store }}"]
+        env_power_shutdown_timeout: 10
+        env_power_shutdown_poll: 1
+
+    - name: Read the virsh calls (store powers off)
+      ansible.builtin.slurp:
+        src: "{{ vcalls }}"
+      register: vcalls_file
+
+    - name: Only the store was shut down, and it is off
+      vars:
+        log: "{{ vcalls_file.content | b64decode }}"
+      ansible.builtin.assert:
+        that:
+          - log | regex_findall('^shutdown (.*)$', multiline=true) == [store]
+          - log | regex_findall('^metadata ', multiline=true) == []
+          - lookup('ansible.builtin.file', stub_dir ~ '/state/' ~ store) == 'shut off'
+        fail_msg: "{{ log }}"
+        quiet: true
+
+    - name: Set the store running and let it hang (store hangs)
+      ansible.builtin.copy:
+        dest: "{{ item.dest }}"
+        content: "{{ item.content }}\n"
+        mode: "0600"
+      loop:
+        - {dest: "{{ stub_dir }}/state/{{ store }}", content: running}
+        - {dest: "{{ stub_dir }}/hang", content: "{{ store }}"}
+
+    - name: Shut the store down (store hangs)
+      block:
+        - name: Run store_shutdown.yml (store hangs)
+          ansible.builtin.include_role:
+            name: env_power
+            tasks_from: store_shutdown
+          vars:
+            env_power_virsh: "{{ virsh }}"
+            env_power_store: ["{{ store }}"]
+            env_power_shutdown_timeout: 3
+            env_power_shutdown_poll: 1
+      rescue:
+        - name: Remember how it failed (store hangs)
+          ansible.builtin.set_fact:
+            store_failed_task: "{{ ansible_failed_task.name }}"
+            store_failed_msg: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Stop failed naming the store, with the nodes off
+      ansible.builtin.assert:
+        that:
+          - store_failed_task | default('') == 'Check that the backup store is off'
+          - store_failed_msg is search('^' ~ store ~ ' did not power off within 3 s of the ACPI shutdown '
+                                      ~ '\(' ~ store ~ ' running\)[.] The nodes are off')
+          - "'mainbus stop has not finished' in store_failed_msg"
+          - "('destroy ' ~ store ~ ' is the next step') in store_failed_msg"
+          - "'mainbus-node-' not in store_failed_msg"
+        fail_msg: "{{ store_failed_task | default('it did not fail') }}: {{ store_failed_msg | default('') }}"
+        quiet: true
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

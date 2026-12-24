@@ -1,0 +1,22 @@
+---
+# The domains MainBus created for this environment: env_teardown_targets.
+# Used by teardown (main.yml) and by env_power (tasks_from: targets), and
+# nothing here changes a domain.
+- name: List domains
+  community.libvirt.virt:
+    uri: "{{ mainbus_libvirt_uri }}"
+    command: list_vms
+  register: env_teardown_vms
+
+- name: Read the XML of domains with the environment prefix
+  ansible.builtin.command:
+    cmd: virsh --connect {{ mainbus_libvirt_uri }} dumpxml {{ item }}
+  loop: "{{ env_teardown_vms.list_vms | select('match', '^' ~ mainbus_vm_prefix) | list }}"
+  register: env_teardown_xml
+  changed_when: false
+
+# The selection is env_teardown_targets in vars/main.yml (both conditions,
+# on purpose). Fixed here, under the task name the output has always shown.
+- name: Select the domains MainBus created for this environment
+  ansible.builtin.set_fact:
+    env_teardown_targets: "{{ env_teardown_targets }}"

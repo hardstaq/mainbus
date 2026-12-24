@@ -1,0 +1,30 @@
+---
+# What happens to the base volume, from the registered base_image_present
+# (vol-info), base_image_volume_hash (files/volume-sha256.sh) and
+# base_image_pool_volumes (vol-list); tests/base_image/judgements.yml checks
+# them on fixtures. An interrupted vol-upload leaves a volume that exists
+# with partial content, so existing is not enough: the content must be the
+# release image.
+#   upload   no volume yet
+#   keep     the release image
+#   replace  another image, and no node disk of this environment on it
+#   stop     another image with node disks on it: deleting it would break them
+# The hash is trimmed: ansible.builtin.script does not strip its stdout the
+# way command does (on the lab it registers "\n<hash>\n").
+base_image_node_volumes: >-
+  {{ base_image_pool_volumes.stdout_lines | map('trim') | select('match', '^' ~ mainbus_vm_prefix)
+     | map('split') | map('first') | reject('equalto', mainbus_base_volume) | list }}
+base_image_action: >-
+  {{ 'upload' if base_image_present.rc != 0
+     else 'keep' if base_image_volume_hash.stdout | trim == release.nodes.os.sha256
+     else 'replace' if base_image_node_volumes | length == 0
+     else 'stop' }}
+base_image_stop_msg: >-
+  Base volume {{ mainbus_base_volume }} is not the release image
+  (sha256 {{ base_image_volume_hash.stdout | trim }}, expected {{ release.nodes.os.sha256 }})
+  and node disks are built on it ({{ base_image_node_volumes | join(', ') }}); run mainbus down first.
+# After every upload. Empty: the pool holds the release image.
+base_image_upload_problems: >-
+  {{ [] if base_image_uploaded_hash.stdout | trim == release.nodes.os.sha256
+     else ['Uploaded base volume ' ~ mainbus_base_volume ~ ' has sha256 ' ~ base_image_uploaded_hash.stdout | trim
+           ~ ', expected ' ~ release.nodes.os.sha256] }}

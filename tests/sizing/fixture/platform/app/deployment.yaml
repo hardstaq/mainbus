@@ -1,0 +1,53 @@
+---
+# A plain workload: two containers and an init container, each sized by
+# its own variables (the sizing suite's fixture, tests/sizing/test_sizing.py).
+# app is the second container, so a CPU limit on it must keep it there.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+  namespace: fixture
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: wait
+          resources:
+            requests:
+              cpu: ${sizing_app_wait_requests_cpu:=5m}
+              memory: ${sizing_app_wait_requests_memory:=16Mi}
+      containers:
+        - name: proxy
+          resources:
+            requests:
+              cpu: ${sizing_app_proxy_requests_cpu:=10m}
+              memory: ${sizing_app_proxy_requests_memory:=32Mi}
+        - name: app
+          resources:
+            # Measured on the fixture.
+            requests:
+              cpu: ${sizing_app_app_requests_cpu:=100m}
+              memory: ${sizing_app_app_requests_memory:=128Mi}
+            limits:
+              memory: ${sizing_app_app_limits_memory:=256Mi}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: tidy
+  namespace: fixture
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: tidy
+              resources:
+                requests:
+                  cpu: ${sizing_app_tidy_requests_cpu:=5m}
+                  memory: ${sizing_app_tidy_requests_memory:=16Mi}
+                limits:
+                  memory: ${sizing_app_tidy_limits_memory:=64Mi}

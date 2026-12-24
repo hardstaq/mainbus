@@ -1,0 +1,114 @@
+---
+# Release drills (`mainbus drill <environment> <drill>`, https://docs.hardstaq.com/mainbus/drills.html):
+# the restores a release must have shown working on a fresh lab install
+# before it is published. Each on the stages vars/main.yml lists
+# (release_drill_stages, ADR-0027). Which drill, mainbus_drill (pitr,
+# etcd-restore or all, or health: no drill, only the checks), bin/mainbus
+# passes.
+
+# pitr on stage prod: bin/mainbus sets it true once its typed code was
+# typed back, and only then does the guard let the drill run there.
+release_drill_prod_confirmed: false
+
+# A failed PITR drill leaves its recovered copy for a look (mainbus drill
+# --keep); the next PITR drill removes it first.
+release_drill_keep: false
+
+# The workstation's view of the cluster, as env_power's: the pinned kubectl
+# with the environment's admin kubeconfig, through the VIP.
+release_drill_kubectl: >-
+  {{ mainbus_bin_dir }}/kubectl --kubeconfig {{ mainbus_kubeconfig }} --request-timeout=30s
+
+# Every object a drill creates carries this label, and a drill deletes
+# leftovers of an earlier run only by it: never an object of the platform.
+release_drill_label: mainbus.hardstaq.com/drill
+# The field manager of what a drill applies or annotates. Not kubectl's own
+# (kustomize-controller takes over fields of managers named kubectl*).
+release_drill_field_manager: mainbus-drill
+
+# >>> pitr: point in time recovery of the platform database
+# (https://docs.hardstaq.com/mainbus/drills.html#pitr-the-platform-database-to-a-point-in-time) >>>
+# the platform database, which the drill only reads and writes marker rows into.
+release_drill_cnpg_namespace: mainbus-db
+release_drill_cnpg_name: platform
+# The scratch database on the platform database: the Database object (reclaim policy
+# delete, so removing it drops the database) and the database's name.
+release_drill_pitr_database_object: drill-pitr
+release_drill_pitr_database: drillpitr
+# The recovered copy: a separate Cluster, one instance, that never archives.
+# Never the live cluster's name (the tasks and the script refuse it).
+release_drill_pitr_cluster: drill-pitr
+# Marker rows: seq 1..N written before the target time, 101..100+N after.
+release_drill_pitr_rows: 3
+# Seconds between the last row before and the target time, and between the
+# target time and the first row after.
+release_drill_pitr_gap: 2
+# Seconds. The WAL segment with the last marker in the archive; a base
+# backup when the archive has none yet; the recovered copy Ready (a day of
+# WAL to replay after the 01:00 base backup); the cleanup.
+release_drill_pitr_archive_timeout: 300
+release_drill_pitr_backup_timeout: 900
+release_drill_pitr_ready_timeout: 1800
+release_drill_pitr_cleanup_timeout: 600
+# <<< pitr <<<
+
+# >>> etcd-restore: RKE2 cluster reset restore
+# (https://docs.hardstaq.com/mainbus/drills.html#etcd-rke2-cluster-reset-restore) >>>
+# The marker: a namespace outside Git and the customer layer, with a
+# ConfigMap noted before the snapshot and changed after it.
+release_drill_etcd_namespace: mainbus-drill
+release_drill_etcd_marker: marker
+release_drill_etcd_after: after-snapshot
+# The on-demand snapshot, `rke2 etcd-snapshot save --name`; RKE2 adds the
+# node name and a timestamp (docs.rke2.io, "Backup and Restore").
+release_drill_etcd_snapshot_prefix: mainbus-drill
+release_drill_etcd_snapshot_dir: /var/lib/rancher/rke2/server/db/snapshots
+release_drill_etcd_db_dir: /var/lib/rancher/rke2/server/db
+# Seconds. The cluster reset itself; one server's start (a join returns only
+# once it is a member, Type=notify); the cluster healthy afterwards.
+release_drill_etcd_reset_timeout: 1200
+release_drill_etcd_start_timeout: 1200
+release_drill_etcd_healthy_timeout: 1500
+release_drill_etcd_poll_delay: 15
+# The transient service the cluster reset runs as (tasks/etcd_reset.yml),
+# so that RKE2 picks the systemd cgroup driver as under rke2-server.
+release_drill_etcd_reset_unit: mainbus-drill-cluster-reset
+# Five second polls until no containerd or kubelet runs on a stopped server.
+release_drill_etcd_runtime_retries: 12
+# The cgroup driver every kubelet must use before and after the restore
+# (configz). RKE2 under systemd picks systemd; cgroupfs on a node means a
+# kubelet started outside it, and pods on that node get recreated.
+release_drill_etcd_cgroup_driver: systemd
+# Seconds the cluster must stay healthy after the first healthy reading,
+# read again then: a status read once right after the restore may be one
+# the snapshot held.
+release_drill_etcd_settle: 60
+# <<< etcd-restore <<<
+
+# Seconds the health check (mainbus drill <env> health) waits for the
+# cluster healthy, as long as mainbus start waits (env_power_healthy_timeout).
+release_drill_health_check_timeout: 1200
+
+# mainbus smoke (scripts/smoke.sh) after the drills: the script (a stub in
+# tests/release_drill/health_run.yml), attempts and the seconds between
+# them, since a just restored cluster can still be settling.
+release_drill_smoke_cmd: "{{ playbook_dir }}/../../scripts/smoke.sh"
+release_drill_smoke_retries: 5
+release_drill_smoke_delay: 30
+
+# Before that smoke, after a drill: re-runs once each platform CronJob whose
+# latest run failed since the drill started (tasks/finish.yml; a stub in
+# tests/release_drill/health_run.yml).
+release_drill_rerun_cmd: "{{ playbook_dir }}/../../scripts/rerun-cronjobs.sh"
+
+# Where a passed drill leaves its record (one YAML file per run).
+release_drill_record_dir: >-
+  {{ lookup('ansible.builtin.env', 'XDG_STATE_HOME')
+     | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/state', true) }}/mainbus/drills
+
+# Pods deleted right after an etcd restore, so they list again instead of
+# serving caches from after the snapshot (tasks/etcd_verify.yml). Each a
+# DaemonSet, waited for by its rollout.
+release_drill_etcd_restart_after:
+  - {namespace: longhorn-system, daemonset: longhorn-manager, selector: app=longhorn-manager}
+  - {namespace: kube-system, daemonset: rke2-traefik, selector: app.kubernetes.io/name=rke2-traefik}

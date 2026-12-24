@@ -1,0 +1,23 @@
+---
+# Run by mainbus purge --logs-bucket before the typed code
+# (https://docs.hardstaq.com/mainbus/hcloud.html#mainbus-down-and-mainbus-purge):
+# the facts about the environment's own logs
+# bucket (its name, how many objects, how many bytes), and every refusal that
+# can be made without the Hetzner token: not hcloud, stage prod, stage pre
+# without --logs-bucket-pre, the backup bucket's name, a logs key that sees
+# the backup bucket. Reads only: nothing is created, changed or deleted. It
+# decrypts the logs-store key only, in memory. It cannot delete, whatever
+# variable is passed: the deletion is playbooks/down.yml's, after the code.
+- name: The logs bucket's facts
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # The key reaches logs_bucket.py on a pipe; with pipelining no module's
+    # payload lands in a file under ~/.ansible/tmp either (the local
+    # connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  tasks:
+    - name: Read the logs bucket
+      ansible.builtin.include_role:
+        name: object_store
+        tasks_from: logs_bucket_facts

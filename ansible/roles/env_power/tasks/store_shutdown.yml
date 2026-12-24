@@ -1,0 +1,38 @@
+---
+# `stop`'s last step, from tasks/main.yml once tasks/shutdown.yml found
+# every node off: the backup store's ACPI shutdown (env_power_store), so it
+# does not hold 2 vCPU and 4 GiB while the cluster is stopped. After the
+# nodes, never with them: the hibernation's last WAL and anything else a
+# node still sent while it shut down reach it first. Graceful, like the
+# nodes': Garage stops with its service. No mark for `start` to refuse:
+# `start` boots the store first and a store still running is not booted
+# again, so a hang is reported here, by name, and nowhere else.
+- name: Read the state of the backup store
+  ansible.builtin.script:
+    cmd: domain-states.sh {{ env_power_store | join(',') }} {{ env_power_virsh }}
+  register: env_power_store_states_cmd
+  changed_when: false
+
+- name: Send ACPI shutdown to the backup store
+  ansible.builtin.command:
+    cmd: "{{ env_power_virsh }} shutdown {{ item }}"
+  loop: "{{ env_power_store_running }}"
+  register: env_power_store_acpi
+  changed_when: env_power_store_acpi.rc == 0
+  failed_when: env_power_store_acpi.rc != 0 and env_power_store_acpi.stderr is not search('domain is not running')
+
+- name: Wait until the backup store is off
+  ansible.builtin.script:
+    cmd: domain-states.sh {{ env_power_store | join(',') }} {{ env_power_virsh }}
+  register: env_power_store_states_cmd
+  until: env_power_store_not_off | length == 0
+  retries: "{{ (env_power_shutdown_timeout | int / env_power_shutdown_poll | int) | round(0, 'ceil') | int }}"
+  delay: "{{ env_power_shutdown_poll }}"
+  changed_when: false
+  failed_when: false
+
+- name: Check that the backup store is off
+  ansible.builtin.assert:
+    that: env_power_store_not_off | length == 0
+    fail_msg: "{{ env_power_store_stuck_message }}"
+    success_msg: "The backup store is off: {{ env_power_store | join(', ') }}."

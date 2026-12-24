@@ -1,0 +1,40 @@
+---
+# The VPN leavers job (platform/vpn-leavers): a CronJob in mainbus-vpn. Needs
+# its authentik token, wg-portal (its admin Secret, its certificate's ca.crt and
+# its API), authentik (the token is created by authentik's blueprint) and the
+# registry account (forgejo-customer-objects).
+#
+# Its image comes from the installation's own Forgejo registry, pushed by
+# `mainbus up` after Forgejo (platform/mainbus-ui/README.md, "Image"); a run
+# before that fails to pull and the next hour's run tries again. Nothing
+# depends on it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: vpn-leavers
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: vpn-leavers-secrets
+    - name: wg-portal
+    - name: authentik
+    # Its image is in Forgejo's registry, owned by the organisation
+    # mainbus-operator and pulled as the account mainbus-images, both made
+    # by that Job; `mainbus up` pushes the image once they exist.
+    - name: forgejo-customer-objects
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/vpn-leavers
+  prune: true
+  # A CronJob has no readiness; applied is enough.
+  wait: false
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

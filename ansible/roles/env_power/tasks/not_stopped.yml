@@ -1,0 +1,31 @@
+---
+# Part of the preflight (roles/preflight) of `up`, `rebuild` and `maintain`:
+# refuse a stopped environment. `up` would boot the VMs `stop` shut down, but not
+# wake the platform database, which `stop` hibernated, so authentik, Forgejo and
+# Vaultwarden would wait for their database forever. A stopped environment
+# is a deliberate state: `mainbus start` ends it
+# (https://docs.hardstaq.com/mainbus/local-environment.html#stop-and-start).
+# Only libvirt is read; there is no API while the VMs are
+# off. Domains that do not exist yet (a fresh install) pass.
+- name: Select the domains MainBus created for this environment
+  ansible.builtin.import_role:
+    name: env_teardown
+    tasks_from: targets
+
+# With the reason ("shut off (shutdown)" after `mainbus stop`'s ACPI shutdown),
+# so the refusal shows how each VM went down.
+- name: Read the state of each domain
+  ansible.builtin.command:
+    cmd: virsh --connect {{ mainbus_libvirt_uri }} domstate --reason {{ item }}
+  loop: "{{ env_teardown_targets }}"
+  register: env_power_up_domstate
+  changed_when: false
+  failed_when: false
+
+# Not a failure here: the preflight reports it with every other problem.
+# Also whether `up` would start the first server as a new cluster
+# (vars/main.yml, env_power_up_first_server_refusal).
+- name: Judge whether the environment is stopped
+  ansible.builtin.set_fact:
+    env_power_up_problem: >-
+      {{ [env_power_up_refusal, env_power_up_first_server_refusal] | map('trim') | select | join(' ') }}

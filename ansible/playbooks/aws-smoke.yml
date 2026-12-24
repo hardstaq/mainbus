@@ -1,0 +1,26 @@
+---
+# `mainbus aws-smoke -e <env>` (ADR-0046; https://docs.hardstaq.com/mainbus/aws.html#mainbus-aws-smoke):
+# every stored key proven without creating anything: each kind's identity
+# (its account and IAM user), then EC2 DryRun probes and bucket reads its
+# policy must allow or refuse. One line per key; fails on any surprise. Run
+# by bin/mainbus with the four keys; it takes no lock.
+- name: AWS, every key and its least privilege
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  tasks:
+    - name: Stop unless the environment is on AWS
+      ansible.builtin.assert:
+        that: mainbus_provider == 'aws'
+        fail_msg: >-
+          aws-smoke.yml is for an environment on AWS, and {{ mainbus_env_file }} is on
+          {{ mainbus_provider or 'no single provider' }} (ADR-0046). Nothing was called.
+        quiet: true
+
+    - name: The smoke test
+      ansible.builtin.include_role:
+        name: aws_ops
+        tasks_from: smoke

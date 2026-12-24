@@ -1,0 +1,18 @@
+---
+# The nodes on AWS (ADR-0046, "Servers, image and first boot"; https://docs.hardstaq.com/mainbus/aws.html#the-nodes):
+# the missing instances, each launched from mainbus
+# node-image's AMI with its seed and booted once with Combustion; the
+# others converged. After mainbus reserve (05-aws-reserve.yml) and mainbus
+# node-image (07-aws-node-image.yml); mainbus up runs it on aws where
+# 10-vms.yml runs on libvirt and 10-hcloud-nodes.yml on hcloud. Run by
+# bin/mainbus, which holds the environment's lock and hands the
+# cluster_write key to this process only (MAINBUS_AWS_CLUSTER_WRITE_*).
+- name: AWS, the nodes
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  roles:
+    - aws_nodes

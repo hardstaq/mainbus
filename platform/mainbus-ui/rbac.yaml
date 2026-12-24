@@ -1,0 +1,86 @@
+---
+# The UI's identity in the Kubernetes API (README.md, "Namespaces" and
+# "Backups"). Two read-only grants, nothing else: no write, no
+# watch, no Secret, no ClusterRole, no customer namespace.
+# - flux-system: get on the one Flux Kustomization customer-objects that
+#   applies the customer repository, to show its Ready condition, message,
+#   last applied commit and inventory. Creating a namespace is a commit to
+#   Git, never an API call.
+# - longhorn-system: get and list on Longhorn's Volume and Backup objects,
+#   for the backups pages' last nightly backup of a claim. Customers cannot
+#   read them; the UI shows a volume only next to a claim the person's own
+#   token listed. Everything the backups pages write is the person's, with
+#   the person's token, never this account's.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mainbus-ui
+  namespace: mainbus-ui
+  labels:
+    app.kubernetes.io/name: mainbus-ui
+    app.kubernetes.io/part-of: mainbus-ui
+# Mounted by the pod spec only (deployment.yaml).
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mainbus-ui-customer-objects
+  namespace: flux-system
+  labels:
+    app.kubernetes.io/part-of: mainbus-ui
+rules:
+  - apiGroups: [kustomize.toolkit.fluxcd.io]
+    resources: [kustomizations]
+    resourceNames: [customer-objects]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mainbus-ui-customer-objects
+  namespace: flux-system
+  labels:
+    app.kubernetes.io/part-of: mainbus-ui
+subjects:
+  - kind: ServiceAccount
+    name: mainbus-ui
+    namespace: mainbus-ui
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mainbus-ui-customer-objects
+---
+# The backups pages' read of Longhorn (README.md, "The nightly column"):
+# one list of volumes, then one list of a volume's backups by label. get
+# and list on these two resources only: no settings, no backup targets, no
+# Secret, no write. longhorn-system exists before this applies: the
+# Kustomization mainbus-ui waits for authentik, which waits for db, which
+# waits for longhorn.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mainbus-ui-longhorn-backups
+  namespace: longhorn-system
+  labels:
+    app.kubernetes.io/part-of: mainbus-ui
+rules:
+  - apiGroups: [longhorn.io]
+    resources: [volumes, backups]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mainbus-ui-longhorn-backups
+  namespace: longhorn-system
+  labels:
+    app.kubernetes.io/part-of: mainbus-ui
+subjects:
+  - kind: ServiceAccount
+    name: mainbus-ui
+    namespace: mainbus-ui
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mainbus-ui-longhorn-backups

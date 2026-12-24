@@ -1,0 +1,33 @@
+---
+# authentik's tenant settings (platform/authentik/README.md "Tenant settings"): a
+# Job that sets, through authentik's API, the support links on the login
+# page (ADR-0025), impersonation off (ADR-0024) and authentik's base URL. After
+# authentik, which
+# is Ready once the HelmRelease is (the Job still waits for it). wait: Ready
+# once the Job has completed; a failed Job leaves this Kustomization failed.
+# Its own Kustomization so a failed Job does not mark authentik itself as failed.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: authentik-support
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: authentik
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/authentik/support
+  prune: true
+  wait: true
+  # Longer than the Job's activeDeadlineSeconds (14 minutes).
+  timeout: 15m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html):
+    # forgejo_host and authentik_host, for the Forgejo link and authentik's base
+    # URL in the Job.
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

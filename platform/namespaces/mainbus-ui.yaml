@@ -1,0 +1,11 @@
+---
+# The MainBus UI (platform/mainbus-ui). Stateless and holds no volume, so the
+# namespace can be pruned. Its one pod meets Pod Security restricted, so the
+# namespace enforces it. Traefik's vpn entrypoint admits the UI's pods
+# (platform/traefik/networkpolicy.yaml), which call authentik as auth.<domain>.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mainbus-ui
+  labels:
+    pod-security.kubernetes.io/enforce: restricted

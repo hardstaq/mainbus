@@ -1,0 +1,22 @@
+---
+# An rclone that talks to the gateway as its clients do (S3, the gateway's
+# key), for the operator inside the gateway's pod: listing archives,
+# removing one, during a restore (https://docs.hardstaq.com/mainbus/backups.html). It sees what the
+# clients see, decrypted; the object store is never reached around the
+# gateway. Usage:
+#   kubectl -n mainbus-backup exec deploy/backup-gateway -- gateway lsd gateway:db
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backup-gateway-tools
+  namespace: mainbus-backup
+data:
+  gateway: |
+    #!/bin/sh
+    export HOME=/tmp
+    export RCLONE_CONFIG_GATEWAY_TYPE=s3
+    export RCLONE_CONFIG_GATEWAY_PROVIDER=Rclone
+    export RCLONE_CONFIG_GATEWAY_ENDPOINT=http://127.0.0.1:8080
+    export RCLONE_CONFIG_GATEWAY_ACCESS_KEY_ID="$GATEWAY_ACCESS_KEY_ID"
+    export RCLONE_CONFIG_GATEWAY_SECRET_ACCESS_KEY="$GATEWAY_SECRET_ACCESS_KEY"
+    exec rclone "$@"

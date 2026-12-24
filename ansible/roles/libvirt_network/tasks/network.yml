@@ -1,0 +1,38 @@
+---
+# Defines the network from the template, or replaces an existing definition
+# that differs from it, and starts it. The comparison is libvirt's own:
+# the template is defined again (with the existing uuid and mac) and the
+# persistent definition read before and after; libvirt formats a definition
+# the same way every time, so they differ only when something MainBus sets
+# changed. Needs env_teardown_targets (tasks/main.yml selects them). A
+# network that is not this environment's is refused before anything, by
+# tasks/owner.yml.
+- name: Read the network and check it is this environment's
+  ansible.builtin.include_tasks: owner.yml
+
+# The rendered template goes in on stdin, so no file is left to clean up and
+# a run that changes nothing reports nothing.
+- name: Define the network {{ mainbus_network.name }}
+  ansible.builtin.command:
+    cmd: >-
+      sh -c '{{ libvirt_network_virsh }} net-define /dev/stdin >/dev/null
+      && {{ libvirt_network_virsh }} net-dumpxml --inactive {{ mainbus_network.name }}'
+    stdin: "{{ lookup('ansible.builtin.template', 'network.xml.j2') }}"
+  register: libvirt_network_defined
+  changed_when: libvirt_network_defined.stdout != libvirt_network_existing.stdout
+
+- name: Restart the network if it runs an older definition
+  ansible.builtin.include_tasks: pending.yml
+
+- name: Start the network {{ mainbus_network.name }}
+  when: not (libvirt_network_active | bool) or libvirt_network_stopped is changed
+  ansible.builtin.command:
+    cmd: "{{ libvirt_network_virsh }} net-start {{ mainbus_network.name }}"
+  changed_when: true
+
+# Not autostarted: the lab comes up when `mainbus up` runs, not at boot.
+- name: Keep the network off autostart
+  when: libvirt_network_autostart | bool
+  ansible.builtin.command:
+    cmd: "{{ libvirt_network_virsh }} net-autostart --disable {{ mainbus_network.name }}"
+  changed_when: true

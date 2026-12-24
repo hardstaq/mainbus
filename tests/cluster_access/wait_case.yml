@@ -1,0 +1,28 @@
+---
+# One case (case) of stub_run.yml's wait: its metrics, and what the server ran
+# before this run (had: "" no file, empty the configuration without
+# authenticators, real the real one). Records ok, warned or failed.
+- name: Metrics of {{ case.name }}
+  ansible.builtin.copy:
+    content: "{{ case.metrics ~ '\n' if case.metrics else '' }}"
+    dest: "{{ stub_dir }}/metrics"
+    mode: "0644"
+
+- name: Wait in case {{ case.name }}
+  block:
+    - name: Wait for the API server in case {{ case.name }}
+      ansible.builtin.include_role:
+        name: cluster_access
+        tasks_from: applied
+        apply: {environment: "{{ stub_env }}"}
+      vars:
+        cluster_access_previous: "{{ previous[case.had] }}"
+
+    - name: Record the verdict of {{ case.name }}
+      ansible.builtin.set_fact:
+        wait_verdicts: >-
+          {{ wait_verdicts | default({}) | combine({case.name: 'ok' if cluster_access_applied.rc == 0 else 'warned'}) }}
+  rescue:
+    - name: Record the failure of {{ case.name }}
+      ansible.builtin.set_fact:
+        wait_verdicts: "{{ wait_verdicts | default({}) | combine({case.name: 'failed'}) }}"

@@ -1,0 +1,208 @@
+---
+# `mainbus drill <environment> pitr|etcd-restore|all` (mainbus drill
+# --drill ...): the release drills (https://docs.hardstaq.com/mainbus/drills.html). Before a version is
+# published they run on a fresh lab install and must pass, so a restore
+# that does not work is found here, not by a customer. etcd-restore and all
+# only on stage lab or pre, pitr and health on prod too (ADR-0027;
+# release_drill_stages): bin/mainbus refuses any other, and the guard below
+# again. bin/mainbus holds the environment's lock and, for etcd-restore,
+# all and pitr on prod, asks for the typed code.
+#
+#   pitr          marker rows in a scratch database on the platform database, a target
+#                 time between them, a NEW cluster recovered to it from the
+#                 backups; the rows before it are there, the rows after
+#                 are not. The live the platform database is only written to through SQL.
+#   etcd-restore  an RKE2 snapshot, a marker changed after it, RKE2's
+#                 documented cluster reset restore on all three servers;
+#                 the marker is as it was and the cluster healthy, Flux,
+#                 Longhorn and the platform database included. The API is down for
+#                 minutes, and what changed after the snapshot is lost.
+#   all           pitr, then etcd-restore.
+#   health        no drill: only the checks a drill ends with, the cluster
+#                 healthy as mainbus start judges it, etcd healthy with every
+#                 member as mainbus maintain judges it, and the smoke. Changes
+#                 nothing (the preflight refuses a hibernated platform
+#                 database, and the wait is told never to wake it) and writes no
+#                 record; mainbus test-full's recovery check after a failed
+#                 drill. No typed code.
+#
+# Every play stops the whole run at the first failure; https://docs.hardstaq.com/mainbus/drills.html says
+# how to recover from each step. PITR first: its copy must be gone before
+# the snapshot, or the restore would bring it back.
+- name: Preflight
+  ansible.builtin.import_playbook: preflight.yml
+  vars:
+    preflight_command: drill
+    preflight_checks: [workstation, environment, running, kubeconfig, cluster]
+    preflight_cluster_required: true
+
+- name: Check the stage and the drill
+  hosts: hypervisor
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Guard the drill
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: guard
+
+- name: PITR drill
+  hosts: hypervisor
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Recover the platform database to a point in time, into a new cluster
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: pitr
+      when: release_drill_pitr_run | bool
+
+# The plays below load mainbus start's and mainbus maintain's judgements
+# (env_power, node_maintenance), which the drill's health checks reuse.
+- name: Etcd drill, before the snapshot
+  hosts: hypervisor
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: &judgements
+    - ../roles/node_maintenance/vars/main.yml
+    - ../roles/env_power/defaults/main.yml
+    - ../roles/env_power/vars/main.yml
+  tasks:
+    - name: Check health, create the marker, read the state
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: etcd_prepare
+      when: release_drill_etcd_run | bool
+
+- name: Etcd drill, the snapshot
+  hosts: rke2_servers[0]
+  gather_facts: false
+  any_errors_fatal: true
+  vars: &from_workstation
+    release_drill_id: "{{ hostvars[groups['hypervisor'] | first].release_drill_id }}"
+    release_drill_started: "{{ hostvars[groups['hypervisor'] | first].release_drill_started }}"
+    release_drill_etcd_run: "{{ hostvars[groups['hypervisor'] | first].release_drill_etcd_run }}"
+  tasks:
+    - name: Take the snapshot on the first server
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: etcd_snapshot
+      when: release_drill_etcd_run | bool
+
+- name: Etcd drill, after the snapshot
+  hosts: hypervisor
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: *judgements
+  tasks:
+    - name: Change the marker, stop if the cluster moved
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: etcd_window
+      when: release_drill_etcd_run | bool
+
+- name: Etcd drill, stop RKE2 on every server
+  hosts: rke2_servers
+  gather_facts: false
+  any_errors_fatal: true
+  max_fail_percentage: 0
+  vars: *from_workstation
+  tasks:
+    - name: Stop rke2-server
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: etcd_stop
+      when: release_drill_etcd_run | bool
+
+- name: Etcd drill, cluster reset restore on the first server
+  hosts: rke2_servers[0]
+  gather_facts: false
+  any_errors_fatal: true
+  vars: *from_workstation
+  tasks:
+    - name: Restore the snapshot and start the first server
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: etcd_reset
+      when: release_drill_etcd_run | bool
+
+- name: Etcd drill, the other servers rejoin
+  hosts: rke2_servers[1:]
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  max_fail_percentage: 0
+  vars: *from_workstation
+  tasks:
+    - name: Move the old database aside and rejoin
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: etcd_rejoin
+      when: release_drill_etcd_run | bool
+
+- name: Etcd drill, check the restored cluster
+  hosts: hypervisor
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: *judgements
+  tasks:
+    - name: Check health, Flux, the platform database and the marker
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: etcd_verify
+      when: release_drill_etcd_run | bool
+
+    - name: Remove the marker and the snapshot
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: etcd_cleanup
+      when: release_drill_etcd_run | bool
+
+- name: Etcd drill, remove what the restore moved aside
+  hosts: rke2_servers
+  gather_facts: false
+  any_errors_fatal: true
+  vars: *from_workstation
+  tasks:
+    - name: Tidy the server
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: etcd_tidy
+      when: release_drill_etcd_run | bool
+
+# A Ready read on a running cluster may be an old one: after an etcd
+# restore every status comes from the snapshot until the controllers and
+# kubelets write again, and a dead node is NotReady only after
+# node-monitor-grace. The caller waits that out first (mainbus test-full's
+# TEST_FULL_RECOVERY_SETTLE); etcd's members are read from etcd itself.
+- name: Health check only
+  hosts: hypervisor
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: *judgements
+  tasks:
+    - name: Wait until the cluster is healthy, then check etcd
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: health
+      vars:
+        release_drill_health_why: in the health check
+        release_drill_health_timeout: "{{ release_drill_health_check_timeout }}"
+        # Never wake: should the preflight's hibernation read have failed
+        # (it does not stop the run), a hibernated database fails the wait
+        # (start-state's judgement) instead of being annotated awake.
+        env_power_cnpg_hibernated: false  # noqa: var-naming[no-role-prefix]
+        # Nor uncordon: nodes a mainbus stop cordoned (which the preflight
+        # refuses when it can read them) fail the wait, naming each.
+        env_power_uncordon: []  # noqa: var-naming[no-role-prefix]
+      when: release_drill_health_run | bool
+
+- name: Smoke test and record
+  hosts: hypervisor
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Smoke test, then write the record
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: finish

@@ -1,0 +1,33 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# Graceful node shutdown (https://docs.hardstaq.com/mainbus/local-environment.html#graceful-node-shutdown).
+# When systemd-logind is asked to power off or reboot (the ACPI
+# power key, `systemctl poweroff`, a hypervisor or provider shutting the
+# machine down), the kubelet's delay lock holds the shutdown back while it
+# stops the pods in groups, lowest priority first, each group given up to
+# its seconds and waited for until its volumes are unmounted (Kubernetes
+# 1.32 and later), before systemd stops anything:
+{% for g in rke2_server_shutdown_grace_by_priority %}
+#   {{ g.priority }} and up: {{ g.seconds }} s, {{ g.who }}
+{% endfor %}
+# So Longhorn's instance-manager, the iSCSI target of the v1 engine, and
+# its CSI plugin stop only after every workload has stopped and unmounted
+# its volumes, and the CNI last. RKE2's control plane (etcd, the API
+# server and the other static pods) and kube-vip stop in the first group:
+# a static pod has no spec.priority, which the kubelet reads as 0. A pod's
+# own shorter terminationGracePeriodSeconds is kept.
+#
+# A KubeletConfiguration drop-in in RKE2's kubelet.conf.d (RKE2 1.32 and
+# later merge it over 00-rke2-defaults.conf, in name order). RKE2 reads it
+# when the kubelet starts; on a running server the rke2_server role restarts
+# RKE2 when the running kubelet has another table (tasks/main.yml). The
+# kubelet's two-phase settings (shutdownGracePeriod,
+# shutdownGracePeriodCriticalPods) would stop Longhorn together with the
+# workloads: they count only priority 2000000000 and up as critical.
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+shutdownGracePeriodByPodPriority:
+{% for g in rke2_server_shutdown_grace_by_priority %}
+  - priority: {{ g.priority }}
+    shutdownGracePeriodSeconds: {{ g.seconds }}
+{% endfor %}

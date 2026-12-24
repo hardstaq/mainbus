@@ -1,0 +1,21 @@
+---
+# The backup store VM (ADR-0031, https://docs.hardstaq.com/mainbus/backups.html), from
+# environment.yml's libvirt.backup_store and the inventory group backup_store.
+backup_store_vm_name: "{{ groups['backup_store'] | first }}"
+backup_store_vm_address: "{{ hostvars[backup_store_vm_name].ansible_host }}"
+backup_store_vm_pool: "{{ mainbus_backup_store_vm.pool }}"
+# Its own volumes, in its own pool: a root disk copied from the nodes' base
+# image (a full copy: purge deletes the base image) and the data disk.
+backup_store_vm_root_volume: "{{ backup_store_vm_name }}-root.qcow2"
+backup_store_vm_root_disk_gib: 20
+backup_store_vm_data_volume: "{{ backup_store_vm_name }}-data.qcow2"
+# The data disk's serial: /dev/disk/by-id/virtio-<serial> in the guest
+# (backup_store_garage), within the 20 bytes virtio-blk keeps.
+backup_store_vm_data_serial: backup-store-data
+# Marks the domain as the backup store's, never as a node: a namespace and an
+# element of its own, so env_teardown and env_power (which select domains by
+# mainbus_vm_namespace and <mainbus:environment>) never pick it up, and
+# `mainbus down` and `mainbus purge` leave the backups alone. `mainbus stop` shuts
+# it down after the nodes and `mainbus start` boots it before them
+# (env_power_store), never as a node.
+backup_store_vm_namespace: "{{ mainbus_backup_store_vm_namespace }}"

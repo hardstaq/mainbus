@@ -1,0 +1,22 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# The API server's authentication configuration until cluster access is set
+# up: no authenticator. The rke2_server role writes it before RKE2's first
+# start, and only when no configuration exists (cluster_access's
+# tasks/first_start.yml), so the API server runs with
+# --authentication-config from its first boot. 45-cluster-access.yml then
+# replaces this file with the real one, which the API server reloads without
+# a restart. Kubernetes allows zero authenticators for exactly this
+# (ValidateAuthenticationConfiguration, v1.36.5).
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+jwt: []
+{% if cluster_access_anonymous_readyz | bool %}
+# Anonymous requests on /readyz only, for the Load Balancer's health check
+# (cluster_access vars/main.yml). The same as in the real configuration: the
+# API server refuses a reload that changes it.
+anonymous:
+  enabled: true
+  conditions:
+    - path: /readyz
+{% endif %}

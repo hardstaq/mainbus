@@ -1,0 +1,244 @@
+---
+# Creates and starts the backup store VM (ADR-0031). Like the
+# nodes, an existing domain is never modified: its disks hold the backups.
+# Removing it is a deliberate, manual step (https://docs.hardstaq.com/mainbus/backups.html).
+
+- name: Refuse a name outside the environment prefix ({{ backup_store_vm_name }})
+  ansible.builtin.assert:
+    that: backup_store_vm_name.startswith(mainbus_vm_prefix)
+    fail_msg: "{{ backup_store_vm_name }} does not start with {{ mainbus_vm_prefix }}; refusing to manage it."
+    quiet: true
+
+- name: List existing domains
+  community.libvirt.virt:
+    uri: "{{ mainbus_libvirt_uri }}"
+    command: list_vms
+  register: backup_store_vm_existing
+
+- name: Read the XML of the other domains with the environment prefix
+  ansible.builtin.command:
+    cmd: virsh --connect {{ mainbus_libvirt_uri }} dumpxml --inactive {{ item }}
+  loop: >-
+    {{ backup_store_vm_existing.list_vms | select('match', '^' ~ mainbus_vm_prefix)
+       | reject('equalto', backup_store_vm_name) | list }}
+  register: backup_store_vm_others_xml
+  changed_when: false
+
+- name: Refuse a second backup store
+  ansible.builtin.assert:
+    that: backup_store_vm_others | length == 0
+    fail_msg: >-
+      {{ backup_store_vm_others | join(', ') }} is a backup store too (the MAC
+      {{ mainbus_backup_store_vm.mac }} or a store's metadata), and this role
+      would define {{ backup_store_vm_name }} next to it with the same MAC and
+      address and an empty data disk. If it is the store before ADR-0037's
+      cut, rename it by hand first: the domain, its pool, its disks and their
+      names in its definition. This role changed nothing.
+    quiet: true
+
+# A domain of the store's name that is not this environment's store (another
+# environment's, or a VM made by hand) is never started as this one's.
+- name: Read the XML of {{ backup_store_vm_name }}
+  when: backup_store_vm_name in backup_store_vm_existing.list_vms
+  ansible.builtin.command:
+    cmd: virsh --connect {{ mainbus_libvirt_uri }} dumpxml --inactive {{ backup_store_vm_name }}
+  register: backup_store_vm_own_xml
+  changed_when: false
+
+- name: Check the backup store metadata of {{ backup_store_vm_name }}
+  when: backup_store_vm_name in backup_store_vm_existing.list_vms
+  ansible.builtin.assert:
+    that:
+      - backup_store_vm_own_xml.stdout is search(backup_store_vm_namespace | regex_escape)
+      - backup_store_vm_own_xml.stdout is search(mainbus_backup_store_vm_installation)
+    fail_msg: >-
+      Domain {{ backup_store_vm_name }} at {{ mainbus_libvirt_uri }} has no backup store metadata for
+      environment {{ mainbus_environment }} (<backup:installation>); refusing to start it as its backup
+      store. This role changed nothing.
+    quiet: true
+
+# Its pool by its directory, as the nodes' (libvirt_pool's owner.yml).
+- name: Check that this environment owns the pool {{ backup_store_vm_pool.name }}
+  ansible.builtin.include_role:
+    name: libvirt_pool
+    tasks_from: owner
+  vars:
+    libvirt_pool_check: "{{ backup_store_vm_pool }}"
+    libvirt_pool_check_key: libvirt.backup_store.pool
+
+- name: Define the pool {{ backup_store_vm_pool.name }}
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ backup_store_vm_pool.name }}"
+    command: define
+    xml: "{{ lookup('ansible.builtin.template', 'pool.xml.j2') }}"
+
+- name: Read the state of the pool
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ backup_store_vm_pool.name }}"
+    command: status
+  register: backup_store_vm_pool_status
+  changed_when: false
+
+# As libvirt_pool: build only while inactive (libvirt refuses an active one).
+- name: Build the pool directory
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ backup_store_vm_pool.name }}"
+    command: build
+  when: backup_store_vm_pool_status.status != 'active'
+  changed_when: false
+
+- name: Start the pool
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ backup_store_vm_pool.name }}"
+    state: active
+
+- name: Create the VM's volumes
+  when: backup_store_vm_name not in backup_store_vm_existing.list_vms
+  block:
+    - name: Check for the root volume
+      ansible.builtin.command:
+        cmd: >-
+          virsh --connect {{ mainbus_libvirt_uri }}
+          vol-info --pool {{ backup_store_vm_pool.name }} {{ backup_store_vm_root_volume }}
+      register: backup_store_vm_root_info
+      changed_when: false
+      failed_when: false
+
+    - name: Create a scratch directory for the volume definition
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-backup-store-
+      register: backup_store_vm_tmp
+      changed_when: false
+      when: backup_store_vm_root_info.rc != 0
+
+    - name: Write the root volume's definition
+      ansible.builtin.template:
+        src: root-volume.xml.j2
+        dest: "{{ backup_store_vm_tmp.path }}/root-volume.xml"
+        mode: "0600"
+      changed_when: false
+      when: backup_store_vm_root_info.rc != 0
+
+    # A full copy of the nodes' base image, resized, not a thin volume backed
+    # by it: `mainbus purge` deletes the base image.
+    - name: Copy the base image into the root volume
+      ansible.builtin.command:
+        cmd: >-
+          virsh --connect {{ mainbus_libvirt_uri }}
+          vol-create-from --pool {{ backup_store_vm_pool.name }}
+          {{ backup_store_vm_tmp.path }}/root-volume.xml
+          --inputpool {{ mainbus_pool.name }} {{ mainbus_base_volume }}
+      when: backup_store_vm_root_info.rc != 0
+      changed_when: true
+
+    - name: Remove the scratch directory
+      ansible.builtin.file:
+        path: "{{ backup_store_vm_tmp.path }}"
+        state: absent
+      changed_when: false
+      when: backup_store_vm_tmp.path is defined
+
+    - name: Check for the data volume
+      ansible.builtin.command:
+        cmd: >-
+          virsh --connect {{ mainbus_libvirt_uri }}
+          vol-info --pool {{ backup_store_vm_pool.name }} {{ backup_store_vm_data_volume }}
+      register: backup_store_vm_data_info
+      changed_when: false
+      failed_when: false
+
+    - name: Create the data volume
+      ansible.builtin.command:
+        cmd: >-
+          virsh --connect {{ mainbus_libvirt_uri }}
+          vol-create-as {{ backup_store_vm_pool.name }} {{ backup_store_vm_data_volume }}
+          {{ mainbus_backup_store_vm.data_disk_gib }}G --format qcow2
+      when: backup_store_vm_data_info.rc != 0
+      changed_when: true
+
+# Rendered first, then embedded as base64 (libvirt_vm's domain.xml.j2 says
+# why the fw_cfg text must stay free of commas, quotes and angle brackets).
+- name: Render the first-boot script
+  ansible.builtin.set_fact:
+    backup_store_vm_combustion_payload: "{{ lookup('ansible.builtin.template', 'combustion.sh.j2') }}"
+
+- name: Wrap the first-boot script for fw_cfg
+  ansible.builtin.set_fact:
+    backup_store_vm_combustion: "{{ lookup('ansible.builtin.template', 'combustion-fwcfg.sh.j2') }}"
+
+# Its DHCP reservation, in the running network. libvirt_network writes it
+# into the network's definition (00-hypervisor.yml, before this), but a
+# running network takes a new definition only when it restarts, which would
+# cut the running nodes off it (libvirt_network, pending.yml): so it is
+# added live, --live only (with --config too, libvirt refuses an entry the
+# definition already has).
+- name: Read the running network's reservations
+  ansible.builtin.command:
+    cmd: "virsh --connect {{ mainbus_libvirt_uri }} net-dumpxml {{ mainbus_network.name }}"
+  register: backup_store_vm_network
+  changed_when: false
+
+- name: Reserve its address in the network, {{ backup_store_vm_address }}
+  ansible.builtin.command:
+    argv:
+      - virsh
+      - --connect
+      - "{{ mainbus_libvirt_uri }}"
+      - net-update
+      - "{{ mainbus_network.name }}"
+      - add-last
+      - ip-dhcp-host
+      - >-
+        <host mac='{{ mainbus_backup_store_vm.mac }}' name='{{ backup_store_vm_name }}'
+        ip='{{ backup_store_vm_address }}'/>
+      - --live
+  when: (mainbus_backup_store_vm.mac | lower) not in (backup_store_vm_network.stdout | lower)
+  changed_when: true
+
+- name: Define {{ backup_store_vm_name }}
+  community.libvirt.virt:
+    uri: "{{ mainbus_libvirt_uri }}"
+    command: define
+    xml: "{{ lookup('ansible.builtin.template', 'domain.xml.j2') }}"
+  when: backup_store_vm_name not in backup_store_vm_existing.list_vms
+
+# A new VM has a new host key; the nodes' are left alone.
+- name: Forget the address's old host key
+  ansible.builtin.known_hosts:
+    path: "{{ mainbus_known_hosts }}"
+    name: "{{ backup_store_vm_address }}"
+    state: absent
+  when: backup_store_vm_name not in backup_store_vm_existing.list_vms
+
+- name: Start {{ backup_store_vm_name }}
+  community.libvirt.virt:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ backup_store_vm_name }}"
+    state: running
+
+# A `mainbus purge` removes the network under a running VM, and a `mainbus up`
+# after `mainbus down` restarts it for a new definition (libvirt_network,
+# pending.yml, counts no store on `up`): libvirt does not put the VM back
+# on the network started again, and SSH never answers.
+- name: Wait for SSH on {{ backup_store_vm_name }}
+  block:
+    - name: Wait for SSH on {{ backup_store_vm_address }}
+      ansible.builtin.wait_for:
+        host: "{{ backup_store_vm_address }}"
+        port: 22
+        timeout: 600
+        search_regex: OpenSSH
+  rescue:
+    - name: Stop, saying what to do
+      ansible.builtin.fail:
+        msg: >-
+          {{ backup_store_vm_name }} runs but does not answer on
+          {{ backup_store_vm_address }}:22. After `mainbus purge`, or a `mainbus up`
+          that restarted the network for a new definition, its network was
+          started again under it: `virsh --connect {{ mainbus_libvirt_uri }}
+          reboot {{ backup_store_vm_name }}`, then `mainbus up` again.

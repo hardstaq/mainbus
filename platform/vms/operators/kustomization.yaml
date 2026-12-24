@@ -1,0 +1,21 @@
+---
+# Virtual machines (KubeVirt): the two operators, the CRDs of their own
+# custom resources, KubeVirt and CDI, and their namespaces. Applied by the
+# Flux Kustomization vms-operators; the custom resources that make them
+# install everything else are in ../instance (vms). The ServiceAccount
+# monitor-account is KubeVirt's monitorAccount, here so that it exists before
+# the KubeVirt resource (monitor-account.yaml). See ../README.md.
+#
+# The namespaces kubevirt and cdi are here, not in platform/namespaces: they
+# hold no secrets, so nothing else needs them first, and an environment
+# without the VM component (Hetzner Cloud, ADR-0038) gets neither. Each
+# replaces the one the release's manifest declares, which kubevirt/ and
+# cdi/ delete.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace-kubevirt.yaml
+  - namespace-cdi.yaml
+  - kubevirt
+  - cdi
+  - monitor-account.yaml

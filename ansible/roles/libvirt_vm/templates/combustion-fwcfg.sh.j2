@@ -1,0 +1,9 @@
+#!/bin/bash
+# combustion: network
+# MainBus first boot for {{ libvirt_vm_node }}: runs combustion.sh.j2 from base64.
+# This text must stay free of commas and quotes and ampersands and angle
+# brackets: see domain.xml.j2.
+set -euo pipefail
+script=$(mktemp)
+echo {{ libvirt_vm_combustion_payload | b64encode }} | base64 -d | dd of=$script status=none
+exec bash $script

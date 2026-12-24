@@ -1,0 +1,55 @@
+---
+# Calico's three policy tiers (written for Calico v3.32.2, the one RKE2
+# v1.36.5's rke2-canal shipped). calico-node creates them at its start
+# (libcalico-go clientv3 EnsureInitialized), but in rke2-canal
+# v3.32.2-build2026090900 its ClusterRole may not create tiers ("Unauthorized
+# to create tier default", seen on a kind cluster with that chart), and
+# kube-controllers, which may, is off in Canal. From
+# rke2-canal 3.33.108-build20261130 (Calico v3.33.1, RKE2 v1.36.7) the
+# ClusterRole lets calico-node create tiers, so it writes them itself; these
+# stay, with the same values (the orders are unchanged in v3.33.1's
+# tier.go), for an installation still on the older chart. Without
+# them Felix keeps every tier "invalid": it ranks them by name, so
+# Kubernetes NetworkPolicies (tier default) would run before the boundary
+# (tier kube-admin), and the end of an invalid tier denies, so every
+# customer pod would lose all its traffic but what the boundary passes.
+#
+# These are exactly the objects calico-node would write: same names, orders
+# and default actions (api/pkg/apis/projectcalico/v3/tier.go; the CRD's own
+# rules require Pass for kube-admin and kube-baseline, Deny for default).
+# If a later chart lets calico-node create them, it finds them and leaves
+# them as they are. Never pruned: deleting kube-admin while the boundary
+# exists cuts every customer pod off. ../README.md, "Network boundary".
+apiVersion: crd.projectcalico.org/v1
+kind: Tier
+metadata:
+  name: kube-admin
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  # ClusterNetworkPolicies of tier Admin; before Kubernetes NetworkPolicies.
+  order: 1000
+  defaultAction: Pass
+---
+apiVersion: crd.projectcalico.org/v1
+kind: Tier
+metadata:
+  name: default
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  # Kubernetes NetworkPolicies: what is not allowed for a selected pod is
+  # denied, as NetworkPolicy defines.
+  order: 1000000
+  defaultAction: Deny
+---
+apiVersion: crd.projectcalico.org/v1
+kind: Tier
+metadata:
+  name: kube-baseline
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  # ClusterNetworkPolicies of tier Baseline (none yet); last.
+  order: 10000000
+  defaultAction: Pass

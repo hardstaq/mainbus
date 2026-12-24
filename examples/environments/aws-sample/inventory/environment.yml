@@ -1,0 +1,248 @@
+---
+# A sample environment on Amazon Web Services (ADR-0046), for mainbus test
+# only: it renders and validates what an aws environment gets (the provider
+# switch, the Flux variables, the judgements), so a change to the shared
+# code is checked against all three providers. Nothing creates it and no
+# mainbus command but mainbus test reads it. A real one (environments/alab)
+# starts as a copy of this file; its provider.yml comes from mainbus
+# reserve.
+#
+# Its public addresses are documentation addresses (198.51.100.0/24, RFC
+# 5737), its account AWS's documentation account, its domain under .test.
+# Comments here say only what differs from the hcloud sample; that file and
+# the libvirt sample explain every shared key.
+all:
+  vars:
+    mainbus_env:
+      release: v0.2.0
+      stage: lab
+
+      operator:
+        usernames:
+          - sample-operator
+
+      domain: aws-sample.mainbus.test
+
+      # No cidr or gateway on aws: the VPC is in the aws section. Pod
+      # traffic between the nodes may stay in clear only on an instance
+      # family whose traffic Nitro encrypts in hardware (c6a here; ADR-0046,
+      # "Pod traffic encryption"); on any other mainbus up refuses false.
+      network:
+        encrypt_pod_traffic: false
+        # Off RKE2's defaults only so that mainbus test renders one more
+        # environment apart from the others (Services 10.73, pods 10.72,
+        # VPN peers 10.74 below).
+        service_cidr: 10.73.0.0/16
+        pod_cidr: 10.72.0.0/16
+
+      # One Longhorn replica: AWS keeps each EBS volume replicated in its
+      # Availability Zone, so a second replica would only replicate twice
+      # (ADR-0046, "Storage"). Accepted on every stage on aws.
+      storage:
+        replicas: 1
+
+      # No virtualization section: no node runs KubeVirt on aws (ADR-0046).
+
+      metrics:
+        retention: 3d
+        volume_gib: 10
+
+      forgejo:
+        volume_gib: 10
+        quota_gib: 2
+        lfs_max_file_mib: 512
+
+      # Loki's bucket, in aws.backup_region next to the backup bucket,
+      # without Object Lock, created by mainbus up with the cluster_write
+      # key (https://docs.hardstaq.com/mainbus/aws.html#the-buckets).
+      logs:
+        retention: 7d
+        volume_gib: 10
+        bucket: mainbusawssamplelogs
+
+      db:
+        volume_gib: 5
+        wal_gib: 2
+        memory_mib: 3072
+
+      vaultwarden:
+        volume_gib: 1
+
+      # On stage pre and prod the bucket keeps every version 14 days under
+      # Object Lock: mainbus test refuses less there, so the daily tiers keep
+      # 14 as hcloud's.
+      backups:
+        db_days: 14
+        volumes:
+          daily: 14
+          weekly: 4
+          concurrency: 2
+        etcd:
+          daily: 14
+          weekly: 4
+
+      customer_namespaces:
+        quota:
+          cpu: "2"
+          memory: 4Gi
+          storage: 20Gi
+        max_quota:
+          cpu: "4"
+          memory: 8Gi
+          storage: 50Gi
+        container:
+          cpu: 50m
+          memory: 128Mi
+
+      kubelet:
+        system_reserved:
+          cpu: 100m
+          memory: 512Mi
+        kube_reserved:
+          cpu: 200m
+          memory: 1Gi
+        eviction:
+          hard_memory: 500Mi
+          soft_memory: 1Gi
+          soft_grace_seconds: 90
+          max_pod_grace_seconds: 60
+
+      mail:
+        upstream:
+          host: smtp.example.com
+          port: 587
+        from: mainbus-aws-sample@example.com
+        from_name: MainBus (aws sample)
+        reply_to: mainbus-aws-sample@example.com
+        sender_domain: example.com
+
+      support:
+        email: support@example.com
+
+      alerting:
+        webhook:
+          url: http://198.51.100.30:9095/alertmanager
+          cidrs:
+            - 198.51.100.30/32
+          port: 9095
+
+      exposure:
+        authentik: vpn          # authentik. Never public.
+        forgejo: vpn            # Forgejo: Git hosting, CI, registry (git.<domain>)
+        headlamp: vpn           # Cluster UI (console.<domain>)
+        monitoring_metrics: vpn # Grafana (grafana.<domain>)
+        vaultwarden: vpn        # Vaultwarden (pass.<domain>)
+        wg_portal: vpn          # The VPN's own portal (vpn.<domain>)
+        mainbus_ui: vpn         # The MainBus UI (ui.<domain>)
+
+      # The VPN's Elastic IP (provider.yml) on its public port 51821, never
+      # flannel's 51820 (ADR-0046, "VPN address"). mainbus up refuses another.
+      vpn:
+        endpoint: 198.51.100.20:51821
+        peer_cidr: 10.74.0.0/24
+
+      # S3 in aws.backup_region, another country than the cluster's
+      # (ADR-0046, "The buckets"): its regional endpoint, the bucket
+      # mainbus<env> without the hyphens, created by mainbus up with the
+      # backup_write key, Object Lock on stage pre and prod. Its key in the
+      # cluster is the typed Secret backup-store (typed_secrets.yml), the
+      # IAM user mainbus-<env>-backup-store.
+      backup_store:
+        endpoint: https://s3.eu-west-1.amazonaws.com
+        bucket: mainbusawssample
+        region: eu-west-1
+
+      # Open; narrow it to your own addresses. mainbus up accepts exactly [0.0.0.0/0], with
+      # a warning on every run, or single /32 addresses, which become
+      # security group rules for SSH and the API at the load balancer.
+      # node_networks: exactly the node subnet.
+      firewall:
+        enabled: true
+        operator_sources:
+          - 0.0.0.0/0
+        node_networks:
+          - 10.0.1.0/24
+
+      maintenance:
+        window:
+          day: 2nd tue
+          start: "22:00"
+          hours: 6
+          timezone: Europe/Berlin
+
+      # A sample's environment repository: none exists.
+      flux_sync:
+        url: ssh://git@github.com/example/mainbus-env-sample.git
+        ref: refs/heads/master
+        known_hosts:
+          - github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+          # yamllint disable-line rule:line-length
+          - github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+
+      code:
+        url: ssh://git@github.com/hardstaq/mainbus.git
+        ref: refs/heads/master
+
+      # >>> aws: Amazon Web Services only (ADR-0046; https://docs.hardstaq.com/mainbus/aws.html has each key) >>>
+      aws:
+        # The account's id, 12 digits, quoted (a string). AWS's documentation
+        # account here.
+        account_id: "123456789012"
+        # An EU region; the cluster in ONE Availability Zone, named by its
+        # AZ ID (the same in every account; AZ names are not).
+        region: eu-central-1
+        zone_id: euc1-az2
+        # Both buckets, in another country than region.
+        backup_region: eu-west-1
+        # x86_64 only. c6a.2xlarge: 8 vCPU and 16 GiB, and a
+        # family whose node-to-node traffic Nitro encrypts.
+        instance_type: c6a.2xlarge
+        nodes: 3
+        network:
+          cidr: 10.0.0.0/16
+          # The nodes' subnet: their fixed addresses (mainbus_node_ip) and
+          # the VPN's floating secondary address; AWS keeps .0 to .3 and the
+          # last.
+          nodes: 10.0.1.0/24
+          # The Network Load Balancer's subnet, nothing else in it: the
+          # only source Traefik trusts PROXY protocol from.
+          loadbalancer: 10.0.2.0/24
+          vpn_private_ip: 10.0.1.10
+        # Optional, shown with their defaults: each node's gp3 volumes in
+        # GiB (never shrunk), the data volume's IOPS and MiB/s (3,000 and
+        # 125 are included in gp3's price).
+        # volumes:
+        #   root_gb: 40
+        #   data_gb: 100
+        #   images_gb: 40
+        #   data_iops: 3000
+        #   data_throughput: 125
+        # Optional: an AWS Budgets alert in the bootstrap stack, at 80 % of
+        # the month's amount and at a forecast above it.
+        budget:
+          monthly_usd: 900
+          email: ops@example.com
+      # <<< aws <<<
+
+  children:
+    # The workstation, Ansible's controller: it calls the AWS APIs.
+    hypervisor:
+      hosts:
+        localhost:
+    # Each node's private address is mainbus_node_ip, the fixed primary
+    # address of its network interface (.11 to .13, like the lab); its
+    # public one, ansible_host, the node's Elastic IP SSH uses, is in
+    # provider.yml.
+    mainbus_nodes:
+      vars:
+        ansible_user: root
+      hosts:
+        mainbus-node-1:
+          mainbus_node_ip: 10.0.1.11
+        mainbus-node-2:
+          mainbus_node_ip: 10.0.1.12
+        mainbus-node-3:
+          mainbus_node_ip: 10.0.1.13
+    rke2_servers:
+      children:
+        mainbus_nodes:

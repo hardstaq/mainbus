@@ -1,0 +1,71 @@
+---
+# The device code flow (OAuth 2.0 device authorization grant, RFC 8628) for
+# mainbus kubeconfig (https://docs.hardstaq.com/mainbus/cluster-access.html): the CLI
+# shows a URL and a code, the person signs in from any browser on any device,
+# and the CLI receives the person's own ID token of the application
+# "kubernetes-device" (kubernetes.yaml, the one provider that lists the
+# grant).
+#
+# What authentik 2026.11.0 needs for it, read in its source
+# (providers/oauth2/views/device_backchannel.py, device_init.py,
+# device_finish.py, token.py):
+# - the provider lists the grant urn:ietf:params:oauth:grant-type:device_code
+#   (kubernetes.yaml), else the device endpoint answers invalid_client;
+# - the brand has a device code flow (flow_device_code), else the
+#   verification page https://auth.<domain>/device answers 404. Nothing in
+#   authentik's default blueprints makes one: this file does;
+# - the flow needs no stage: authentik appends its own code entry stage, then
+#   plans the provider's authorization flow and its finish stage, after the
+#   application's policies, as for a browser sign-in.
+#
+# The consent is the provider's authorization flow's, never this flow's: a
+# link with the code in it (https://auth.<domain>/device?code=...) skips this
+# flow altogether and goes straight to the provider's authorization flow
+# (device_init.py, DeviceEntryView), so a stage here would not be shown to
+# the person who matters. That flow is mainbus-cluster-authorization
+# (kubernetes.yaml), whose consent stage asks every time (always_require):
+# until the person clicks, the device code stays authorization_pending.
+#
+# authentication: require_authenticated: the verification page is
+# login_required (providers/oauth2/urls_root.py), so a person who is not
+# signed in yet is sent to the sign-in flow first and comes back to it with
+# the code; the flow itself is never run for anyone not signed in. Proved on
+# the pinned image, with the code typed and with the complete URL:
+# tests/cluster_access/device_code_live.py.
+#
+# The brand is the default brand that Default - Brand creates (recovery.yaml
+# owns its branding and applies Default - Brand); this file applies MainBus -
+# Recovery first, so the brand exists, and changes only flow_device_code (an
+# existing object is updated partially).
+version: 1
+metadata:
+  name: MainBus - Device code
+  labels:
+    blueprints.goauthentik.io/description: >-
+      The device code flow of the default brand, for mainbus kubeconfig's
+      sign-in from another device. Managed in Git
+      (platform/authentik/blueprints); changes made in the UI are reverted.
+entries:
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: MainBus - Recovery
+      required: true
+
+  - model: authentik_flows.flow
+    id: flow
+    state: present
+    identifiers:
+      slug: mainbus-device-code
+    attrs:
+      name: MainBus device code
+      title: Sign in a device
+      designation: stage_configuration
+      authentication: require_authenticated
+
+  - model: authentik_brands.brand
+    state: present
+    identifiers:
+      domain: authentik-default
+    attrs:
+      flow_device_code: !KeyOf flow

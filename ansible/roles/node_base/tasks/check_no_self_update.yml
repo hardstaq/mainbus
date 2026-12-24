@@ -1,0 +1,23 @@
+---
+# Stops the run loudly if this node could update or reboot by itself
+# (ADR-0014): transactional-update.timer or rebootmgr enabled or running, an
+# update running, or REBOOT_METHOD other than none. Run after every reboot
+# into a new snapshot (node_base, rke2_server, node_maintenance), because
+# each snapshot carries its own /etc (https://docs.hardstaq.com/mainbus/maintenance.html#unattended-updates).
+# Included by other roles with tasks_from.
+
+- name: Read whether the node can update or reboot by itself
+  ansible.builtin.script:
+    cmd: self-update-state.sh
+  register: node_base_self_update_cmd
+  changed_when: false
+
+- name: Check that the node cannot update or reboot by itself
+  ansible.builtin.assert:
+    that: node_base_self_update_problems | length == 0
+    fail_msg: >-
+      {{ inventory_hostname }} can update or reboot by itself, against ADR-0014:
+      {{ node_base_self_update_problems | join('; ') }}. Every snapshot it boots
+      must carry the settings from node_base; see "Unattended updates" in
+      https://docs.hardstaq.com/mainbus/maintenance.html.
+    quiet: true

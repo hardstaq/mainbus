@@ -1,0 +1,492 @@
+---
+# Offline checks of the judgements after a node reboots: that the node cannot
+# update or reboot by itself (node_base, check_no_self_update.yml, on the
+# JSON of files/self-update-state.sh) and that the same node came back
+# (node_reboot); the root filesystem and the disk for container images
+# (vars/main.yml), a node created before that disk included, and the
+# preflight's warning about such nodes. Fixtures shaped like the real
+# outputs in, the expected verdict out. Run by `mainbus test`; needs no node.
+- name: Judgements after a node reboot, and of its disks
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/node_base/defaults/main.yml
+    - ../../ansible/roles/node_base/vars/main.yml
+    - ../../ansible/roles/node_reboot/vars/main.yml
+  vars:
+    # Read on a node prepared by node_base (Leap Micro 6.2).
+    prepared:
+      timer_enabled: disabled
+      timer_active: inactive
+      update_active: inactive
+      rebootmgr_enabled: disabled
+      rebootmgr_active: inactive
+      reboot_method: none
+    # The image as it boots for the first time, before node_base.
+    image_defaults:
+      timer_enabled: enabled
+      timer_active: active
+      update_active: inactive
+      rebootmgr_enabled: enabled
+      rebootmgr_active: active
+      reboot_method: auto
+    stub_dir: "{{ stub.path }}"
+    # The images disk as a node sees it: the by-id link (lnk_source is what
+    # it resolves to), its mount and xfs_info's geometry line.
+    disk_there: {stat: {exists: true, islnk: true, lnk_source: /dev/vdc}}
+    root_mount: {mount: /, device: /dev/vda3, fstype: btrfs, size_total: "{{ 40 * 1024 ** 3 }}",
+                 size_available: "{{ 30 * 1024 ** 3 }}"}
+    # What lsblk prints for the device mounted there (tasks/main.yml).
+    node_base_images_mount_label: {stdout: "rke2-images\n"}
+    images_mount: {mount: /var/lib/rancher/rke2/agent/containerd, device: /dev/vdc, fstype: xfs,
+                   size_total: "{{ 60 * 1024 ** 3 }}", size_available: "{{ 59 * 1024 ** 3 }}"}
+    xfs_info:
+      stdout: |-
+        meta-data=/dev/vdc               isize=512    agcount=4, agsize=3932160 blks
+        naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+  tasks:
+    - name: A prepared node cannot update or reboot by itself
+      ansible.builtin.assert:
+        that:
+          - node_base_self_update_problems | length == 0
+        fail_msg: "{{ node_base_self_update_problems }}"
+        quiet: true
+      vars:
+        node_base_self_update_cmd: {stdout: "{{ prepared | to_json }}"}
+
+    - name: Masked units and no rebootmgr installed are fine too
+      ansible.builtin.assert:
+        that:
+          - node_base_self_update_problems | length == 0
+        fail_msg: "{{ node_base_self_update_problems }}"
+        quiet: true
+      vars:
+        node_base_self_update_cmd:
+          stdout: >-
+            {{ prepared | combine({'timer_enabled': 'masked', 'rebootmgr_enabled': '',
+               'rebootmgr_active': 'inactive'}) | to_json }}
+
+    - name: The image defaults stop the run, every one named
+      ansible.builtin.assert:
+        that:
+          - node_base_self_update_problems == expected
+        fail_msg: "{{ node_base_self_update_problems }}"
+        quiet: true
+      vars:
+        node_base_self_update_cmd: {stdout: "{{ image_defaults | to_json }}"}
+        expected:
+          - transactional-update.timer is enabled
+          - transactional-update.timer is active
+          - rebootmgr.service is enabled
+          - rebootmgr.service is active
+          - REBOOT_METHOD is auto, not none
+
+    - name: A running update or an empty REBOOT_METHOD stops the run
+      ansible.builtin.assert:
+        that:
+          - node_base_self_update_problems == expected
+        fail_msg: "{{ node_base_self_update_problems }}"
+        quiet: true
+      vars:
+        node_base_self_update_cmd:
+          stdout: "{{ prepared | combine({'update_active': 'activating', 'reboot_method': ''}) | to_json }}"
+        expected:
+          - transactional-update.service is running (an update started by the timer?)
+          - REBOOT_METHOD is empty, not none
+
+    # The state script itself, with systemctl stubbed: valid JSON, judged.
+    - name: Create a directory for the systemctl stub
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: -systemctl-stub
+      register: stub
+
+    - name: Create the systemctl stub
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/systemctl"
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # is-enabled/is-active as on a fresh image; rebootmgr not installed.
+          case "$2" in
+            rebootmgr.service) echo "Failed to get unit file state" >&2; exit 1 ;;
+          esac
+          case "$1" in
+            is-enabled) echo enabled ;;
+            is-active) echo inactive; exit 3 ;;
+          esac
+
+    - name: Run the state script against the stub
+      ansible.builtin.command:
+        cmd: bash {{ playbook_dir }}/../../ansible/roles/node_base/files/self-update-state.sh
+      environment:
+        PATH: "{{ stub_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
+      register: node_base_self_update_cmd
+      changed_when: false
+
+    - name: The state script's output is judged
+      ansible.builtin.assert:
+        that:
+          - node_base_self_update.rebootmgr_enabled == ''
+          - "'transactional-update.timer is enabled' in node_base_self_update_problems"
+          - node_base_self_update_problems | select('match', 'rebootmgr') | list | length == 0
+        fail_msg: "{{ node_base_self_update_cmd.stdout }} -> {{ node_base_self_update_problems }}"
+        quiet: true
+
+    - name: Remove the stub
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent
+
+    - name: The same node after a reboot
+      ansible.builtin.assert:
+        that:
+          - node_reboot_problems | length == 0
+        fail_msg: "{{ node_reboot_problems }}"
+        quiet: true
+      vars:
+        node_reboot_before: {stdout_lines: [7cd01629381b4bd39a55219e6632974d, 9ea08356-13be-42e8-b7e0-5c7a86840eb2]}
+        node_reboot_after: {stdout_lines: [7cd01629381b4bd39a55219e6632974d, 744e7381-3b40-82b9-ea4f-aa79981adb00]}
+
+    # The VM is recreated under the run.
+    - name: Another machine at the address stops the run
+      ansible.builtin.assert:
+        that:
+          - node_reboot_problems | length == 1
+          - node_reboot_problems[0] is match('machine ID changed from 7cd0.* to ae0a.*another machine')
+        fail_msg: "{{ node_reboot_problems }}"
+        quiet: true
+      vars:
+        node_reboot_before: {stdout_lines: [7cd01629381b4bd39a55219e6632974d, 9ea08356-13be-42e8-b7e0-5c7a86840eb2]}
+        node_reboot_after: {stdout_lines: [ae0afeb9f86543aa8fef41cebb41b670, 744e7381-3b40-82b9-ea4f-aa79981adb00]}
+
+    - name: A boot ID that did not change stops the run
+      ansible.builtin.assert:
+        that:
+          - "node_reboot_problems == ['boot ID unchanged: the node did not reboot']"
+        fail_msg: "{{ node_reboot_problems }}"
+        quiet: true
+      vars:
+        node_reboot_before: {stdout_lines: [7cd01629381b4bd39a55219e6632974d, 9ea08356-13be-42e8-b7e0-5c7a86840eb2]}
+        node_reboot_after: {stdout_lines: [7cd01629381b4bd39a55219e6632974d, 9ea08356-13be-42e8-b7e0-5c7a86840eb2]}
+
+    - name: Output that cannot be read stops the run
+      ansible.builtin.assert:
+        that:
+          - node_reboot_problems == ['could not read the machine and boot ID before and after the reboot']
+        fail_msg: "{{ node_reboot_problems }}"
+        quiet: true
+      vars:
+        node_reboot_before: {stdout_lines: [7cd01629381b4bd39a55219e6632974d]}
+        node_reboot_after: {stdout_lines: []}
+
+    - name: A fresh node with the image grown and 30 GiB free is fine
+      ansible.builtin.assert:
+        that: node_base_root_problems == []
+        fail_msg: "{{ node_base_root_problems }}"
+        quiet: true
+      vars:
+        mainbus_node_root_disk_gib: 40
+        ansible_facts:
+          mounts: [{mount: /, size_total: "{{ 40 * 1024 ** 3 }}", size_available: "{{ 30 * 1024 ** 3 }}"}]
+        node_base_rke2_images_entries: {matched: 0}
+
+    - name: With 14 GiB free a running node is fine
+      ansible.builtin.assert:
+        that: node_base_root_problems == []
+        fail_msg: "{{ node_base_root_problems }}"
+        quiet: true
+      vars:
+        mainbus_node_root_disk_gib: 40
+        ansible_facts:
+          mounts: [{mount: /, size_total: "{{ 40 * 1024 ** 3 }}", size_available: "{{ 14 * 1024 ** 3 }}"}]
+        node_base_rke2_images_entries: {matched: 14}
+
+    # Images on their own disk: / needs room for etcd and RKE2's files only.
+    - name: With 14 GiB free a node before RKE2 is fine, with 4 GiB refused
+      ansible.builtin.assert:
+        that:
+          - node_base_root_problems == [] if item == 14 else (node_base_root_problems | length == 1
+            and 'RKE2 needs room for etcd' in node_base_root_problems[0])
+        fail_msg: "{{ item }} GiB: {{ node_base_root_problems }}"
+        quiet: true
+      loop: [14, 4]
+      vars:
+        mainbus_node_root_disk_gib: 40
+        ansible_facts:
+          mounts: [{mount: /, size_total: "{{ 40 * 1024 ** 3 }}", size_available: "{{ item * 1024 ** 3 }}"}]
+        node_base_rke2_images_entries: {matched: 0}
+
+    - name: A running node below the floor, and an image that did not grow
+      ansible.builtin.assert:
+        that:
+          - node_base_root_problems | length == 2
+          - "'did not grow' in node_base_root_problems[0]"
+          - "'RKE2 runs here' in node_base_root_problems[1]"
+        fail_msg: "{{ node_base_root_problems }}"
+        quiet: true
+      vars:
+        mainbus_node_root_disk_gib: 40
+        ansible_facts:
+          mounts: [{mount: /, size_total: "{{ 10 * 1024 ** 3 }}", size_available: "{{ 2 * 1024 ** 3 }}"}]
+        node_base_rke2_images_entries: {matched: 14}
+
+    # ------------------------------------------- the disk for container images
+    - name: A new VM, its images disk not mounted yet, is prepared
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'new'
+          - node_base_images_refusals == []
+        fail_msg: "{{ node_base_images_state }} {{ node_base_images_refusals }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: "{{ disk_there }}"
+        node_base_rke2_images_entries: {skipped: true}
+        ansible_facts: {mounts: ["{{ root_mount }}"]}
+
+    - name: Once mounted, a new images disk passes before RKE2
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'mounted'
+          - node_base_images_problems == []
+        fail_msg: "{{ node_base_images_problems }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: "{{ disk_there }}"
+        node_base_rke2_images_entries: {matched: 0}
+        node_base_images_xfs_info: "{{ xfs_info }}"
+        ansible_facts: {mounts: ["{{ root_mount }}", "{{ images_mount }}"]}
+
+    - name: A running node with its images disk passes, also with little free on it
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'mounted'
+          - node_base_images_refusals == []
+          - node_base_images_problems == []
+          - node_base_root_problems == []
+        fail_msg: "{{ node_base_images_problems }} {{ node_base_root_problems }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: "{{ disk_there }}"
+        node_base_rke2_images_entries: {matched: 14}
+        node_base_images_xfs_info: "{{ xfs_info }}"
+        ansible_facts:
+          mounts: ["{{ root_mount }}", "{{ images_mount | combine({'size_available': 4 * 1024 ** 3}) }}"]
+
+    - name: Before RKE2 an images disk with under 15 GiB free is refused
+      ansible.builtin.assert:
+        that:
+          - node_base_images_problems | length == 1
+          - "'RKE2 needs room for its container images' in node_base_images_problems[0]"
+        fail_msg: "{{ node_base_images_problems }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: "{{ disk_there }}"
+        node_base_rke2_images_entries: {matched: 0}
+        node_base_images_xfs_info: "{{ xfs_info }}"
+        ansible_facts:
+          mounts: ["{{ root_mount }}", "{{ images_mount | combine({'size_available': 10 * 1024 ** 3}) }}"]
+
+    # The lab before its rebuild: two disks, RKE2 running with 17 GiB of
+    # images on /. mainbus up must keep working on it.
+    - name: A node created before the images disk is left as it is
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'legacy'
+          - node_base_images_refusals == []
+          - node_base_images_problems == []
+          - node_base_root_problems == []
+        fail_msg: "{{ node_base_images_state }} {{ node_base_images_refusals }} {{ node_base_root_problems }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: {stat: {exists: false}}
+        node_base_rke2_images_entries: {matched: 14}
+        mainbus_node_root_disk_gib: 40
+        ansible_facts:
+          mounts: ["{{ root_mount | combine({'size_available': 15 * 1024 ** 3}) }}"]
+
+    - name: A legacy node below the floor on / is still refused
+      ansible.builtin.assert:
+        that:
+          - node_base_root_problems | length == 1
+          - "'RKE2 runs here' in node_base_root_problems[0]"
+        fail_msg: "{{ node_base_root_problems }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: {stat: {exists: false}}
+        node_base_rke2_images_entries: {matched: 14}
+        ansible_facts:
+          mounts: ["{{ root_mount | combine({'size_available': 2 * 1024 ** 3}) }}"]
+
+    - name: A node without an images disk that never ran RKE2 is refused
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'missing'
+          - node_base_images_refusals | length == 1
+          - node_base_images_refusals[0] is search('no disk for container images at /dev/disk/by-id/virtio-')
+          - node_base_images_refusals[0] is search('mainbus rebuild --node ')
+        fail_msg: "{{ node_base_images_refusals }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: {stat: {exists: false}}
+        node_base_rke2_images_entries: {skipped: true}
+        ansible_facts: {mounts: ["{{ root_mount }}"]}
+
+    # A disk attached by hand to a running legacy node: mounting it would
+    # hide RKE2's images under it.
+    - name: An images disk beside images already on / is never mounted over them
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'occupied'
+          - node_base_images_refusals | length == 1
+          - node_base_images_refusals[0] is search('Not mounting a disk over them')
+        fail_msg: "{{ node_base_images_refusals }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: "{{ disk_there }}"
+        node_base_rke2_images_entries: {matched: 14}
+        ansible_facts: {mounts: ["{{ root_mount }}"]}
+
+    - name: Mounted from another disk, as ext4, every problem named
+      ansible.builtin.assert:
+        that:
+          - node_base_images_problems | length == 3
+          - >-
+            node_base_images_problems[0]
+            is search('mounted from /dev/vdb, labelled nothing, not from the images disk [(]label rke2-images[)]')
+          - node_base_images_problems[1] is search('is ext4, not xfs')
+          - node_base_images_problems[2] is search('RKE2 needs room for its container images')
+        fail_msg: "{{ node_base_images_problems }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: "{{ disk_there }}"
+        node_base_rke2_images_entries: {matched: 0}
+        node_base_images_mount_label: {stdout: "\n"}
+        node_base_images_xfs_info: "{{ xfs_info }}"
+        ansible_facts:
+          mounts:
+            - "{{ root_mount }}"
+            - "{{ images_mount | combine({'device': '/dev/vdb', 'fstype': 'ext4', 'size_available': 1024 ** 3}) }}"
+
+    - name: XFS without d_type, or no mount after the mount step, is refused
+      ansible.builtin.assert:
+        that:
+          - >-
+            (node_base_images_problems | join(' ') is search('has no ftype=1')) if item == 'ftype0'
+            else (node_base_images_problems == [node_base_rke2_images_dir ~ ' is not mounted'])
+        fail_msg: "{{ item }}: {{ node_base_images_problems }}"
+        quiet: true
+      loop: [ftype0, unmounted]
+      vars:
+        node_base_images_disk_stat: "{{ disk_there }}"
+        node_base_rke2_images_entries: {matched: 0}
+        node_base_images_xfs_info: {stdout: "{{ xfs_info.stdout | replace('ftype=1', 'ftype=0') }}"}
+        ansible_facts:
+          mounts: "{{ [root_mount, images_mount] if item == 'ftype0' else [root_mount] }}"
+
+    # Node recovery (tasks/recovery.yml): what sysctl -n and busctl print on
+    # a node, against node_recovery on and off. Off is the default, with the
+    # hung task detector on; a node that kept the panic or the watchdog from
+    # before, or never got the detector, is named.
+    - name: A node that runs what node_recovery says passes
+      ansible.builtin.assert:
+        that: node_base_recovery_problems == []
+        fail_msg: "{{ item }}: {{ node_base_recovery_problems }}"
+        quiet: true
+      loop: [true, false]
+      vars:
+        node_base_recovery: "{{ item }}"
+        node_base_recovery_sysctl_now: {stdout_lines: ["300", "{{ '1' if item else '0' }}", "10"]}
+        node_base_recovery_watchdog_usec: {stdout: "{{ 't 60000000' if item else 't 0' }}\n"}
+
+    - name: Off by default, with the detector on
+      ansible.builtin.assert:
+        that:
+          - not (node_base_recovery | bool)
+          - node_base_recovery_sysctl_expected == ['300', '0', '10']
+          - node_base_recovery_watchdog_expected == 't 0'
+        fail_msg: >-
+          {{ node_base_recovery }} {{ node_base_recovery_sysctl_expected }}
+          {{ node_base_recovery_watchdog_expected }}
+        quiet: true
+
+    - name: A node that runs something else is named
+      ansible.builtin.assert:
+        that: node_base_recovery_problems | join(' ') is search(item.says)
+        fail_msg: "{{ item.case }}: {{ node_base_recovery_problems }}"
+        quiet: true
+      loop:
+        - {case: detector off, enabled: false, sysctl: ["0", "0", "10"], usec: "t 0",
+           says: 'hung_task_panic and panic 0, 0, 10, not 300, 0, 10'}
+        - {case: panic kept, enabled: false, sysctl: ["300", "1", "10"], usec: "t 0", says: 'not 300, 0, 10'}
+        - {case: watchdog kept, enabled: false, sysctl: ["300", "0", "10"], usec: "t 60000000",
+           says: 'with t 60000000, not t 0'}
+        - {case: watchdog unarmed, enabled: true, sysctl: ["300", "1", "10"], usec: "t 0",
+           says: 'with t 0, not t 60000000'}
+        - {case: nothing read, enabled: true, sysctl: [], usec: "", says: 'panic , not 300, 1, 10'}
+      loop_control:
+        label: "{{ item.case }}"
+      vars:
+        node_base_recovery: "{{ item.enabled }}"
+        node_base_recovery_sysctl_now: {stdout_lines: "{{ item.sysctl }}"}
+        node_base_recovery_watchdog_usec: {stdout: "{{ item.usec }}"}
+
+# The preflight's warning for those nodes, from the domain XML the running
+# group reads (roles/preflight, vars/main.yml).
+- name: The preflight names the nodes without an images disk
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/preflight/defaults/main.yml
+    - ../../ansible/roles/preflight/vars/main.yml
+  vars:
+    preflight_checks: [running]
+    n1: "{{ groups['mainbus_nodes'][0] }}"
+    n2: "{{ groups['mainbus_nodes'][1] }}"
+    n3: "{{ groups['mainbus_nodes'][2] }}"
+    disk: "<disk type='volume' device='disk'><source pool='mainbus' volume='{name}-{kind}.qcow2'/></disk>"
+    old_xml: >-
+      <domain><name>{name}</name>{{ disk | replace('{kind}', 'root') }}{{ disk | replace('{kind}', 'data') }}</domain>
+    new_xml: "{{ old_xml | replace('</domain>', disk | replace('{kind}', 'images') ~ '</domain>') }}"
+    env_teardown_targets: ["{{ n1 }}", "{{ n2 }}", "{{ n3 }}"]
+    env_teardown_xml:
+      results:
+        - {item: "{{ n1 }}", stdout: "{{ new_xml | replace('{name}', n1) }}"}
+        - {item: "{{ n2 }}", stdout: "{{ old_xml | replace('{name}', n2) }}"}
+        - {item: "{{ n3 }}", stdout: "{{ old_xml | replace('{name}', n3) }}"}
+        # Not this environment's: never named.
+        - {item: "{{ n1 }}-copy", stdout: "{{ old_xml | replace('{name}', n1 ~ '-copy') }}"}
+  tasks:
+    - name: Nodes created before the images disk are named, with the way to move them
+      ansible.builtin.assert:
+        that:
+          - preflight_nodes_without_images_disk == [n2, n3]
+          - preflight_warnings | length == 1
+          - preflight_warnings[0] is search('^' ~ n2 ~ ', ' ~ n3 ~ ' keep their container images on /')
+          - preflight_warnings[0] is search('mainbus rebuild --node <node>, one at a time')
+        fail_msg: "{{ preflight_nodes_without_images_disk }} {{ preflight_warnings }}"
+        quiet: true
+
+    - name: A rebuild does not name the node it rebuilds
+      ansible.builtin.assert:
+        that:
+          - preflight_nodes_without_images_disk == [n3]
+          - preflight_warnings[0] is search('^' ~ n3 ~ ' keeps its container images')
+        fail_msg: "{{ preflight_warnings }}"
+        quiet: true
+      vars:
+        mainbus_rebuild_node: "{{ n2 }}"
+
+    - name: All nodes with an images disk, or no running check, give no warning
+      ansible.builtin.assert:
+        that:
+          - preflight_warnings == [] if item == 'all_new' else preflight_nodes_without_images_disk == []
+        fail_msg: "{{ item }}: {{ preflight_warnings }}"
+        quiet: true
+      loop: [all_new, not_run]
+      vars:
+        preflight_checks: "{{ [running] if item == 'all_new' else [] }}"
+        running: running
+        env_teardown_xml:
+          results: >-
+            {{ [{'item': n1, 'stdout': (new_xml if item == 'all_new' else old_xml) | replace('{name}', n1)}] }}

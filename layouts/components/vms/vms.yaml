@@ -1,0 +1,50 @@
+---
+# Virtual machines: the KubeVirt and CDI custom
+# resources, from which the operators install everything else, and the
+# StorageClass longhorn-migratable. Needs the operators' CRDs
+# (vms-operators) and Longhorn's CSI driver (longhorn). Ready only when
+# KubeVirt and CDI report Available, that is when virt-handler runs on every
+# node and CDI's three deployments are up.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: vms
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: longhorn
+    - name: vms-operators
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/vms/instance
+  prune: true
+  # Deleted (the component taken out of clusters/<env>/platform.yaml), it
+  # leaves what it applied: Flux would delete vms and vms-operators at once,
+  # with no order, and remove the operators while they still uninstall
+  # KubeVirt and CDI. mainbus up then removes them in order
+  # (platform/vms/README.md, "Turning the VM component on and off").
+  deletionPolicy: Orphan
+  wait: true
+  # The operators then pull every component image on three nodes;
+  # virt-launcher, which virt-handler's init container runs, is the largest.
+  timeout: 20m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment
+  healthCheckExprs:
+    # Neither custom resource has a kstatus-compatible status. Each is
+    # healthy once its operator reports it Available; while it deploys,
+    # Available is False or missing, which counts as in progress until the
+    # timeout.
+    - apiVersion: kubevirt.io/v1
+      kind: KubeVirt
+      current: has(status.conditions) && status.conditions.exists(e, e.type == 'Available' && e.status == 'True')
+    - apiVersion: cdi.kubevirt.io/v1beta1
+      kind: CDI
+      current: has(status.conditions) && status.conditions.exists(e, e.type == 'Available' && e.status == 'True')

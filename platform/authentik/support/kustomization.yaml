@@ -1,0 +1,19 @@
+---
+# authentik's system settings (the tenant settings up to 2026.8): the support links on the login page (ADR-0025),
+# impersonation off (ADR-0024) and the base URL. A Job that sets them through authentik's
+# API, and its script. Applied by its own Flux Kustomization
+# authentik-support, after authentik (clusters/<env>/). The only place that
+# names the namespace. See ../README.md, "Tenant settings".
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: mainbus-authentik
+resources:
+  - job.yaml
+# A hashed name (kustomize's default, kept on purpose): a change to the
+# script renames its ConfigMap, which changes the Job's template, which Flux
+# re-creates (force in job.yaml), so the Job runs again. Flux prunes the old
+# ConfigMap.
+configMapGenerator:
+  - name: authentik-support-script
+    files:
+      - tenant_settings.py

@@ -1,0 +1,82 @@
+---
+# The files MainBus cannot recreate for an environment that already has
+# nodes (https://docs.hardstaq.com/mainbus/operator-records.html): the environment SSH key, which the nodes
+# accept and a new one they would not, and the RKE2 token, without which no
+# node joins again. The SSH key also while only the backup store VM exists
+# (after a purge): it accepts only the key of its first boot. Generated silently when missing, both would break a
+# running cluster; so with existing nodes a missing one stops the run here,
+# before anything is generated. A new environment (no nodes) goes on and
+# gets new ones. The same for the root CA's key (ADR-0030), which every
+# client trusts, except for the copy of the old in-cluster CA that the first
+# mainbus up after the move replaces (vars/main.yml). The age key has its own
+# check (age.yml).
+
+- name: List the environment's libvirt domains
+  ansible.builtin.command:
+    cmd: "{{ env_secrets_virsh }} list --all --name"
+  register: env_secrets_domains
+  changed_when: false
+  failed_when: false
+  when: env_secrets_virsh | length > 0
+
+- name: Read the XML of the domains with the environment's prefix
+  ansible.builtin.command:
+    cmd: "{{ env_secrets_virsh }} dumpxml {{ item }}"
+  loop: >-
+    {{ (env_secrets_domains.stdout_lines | default([]) if env_secrets_domains.rc | default(1) == 0 else [])
+       | map('trim') | select | select('match', '^' ~ (env_secrets_vm_prefix | regex_escape)) | list
+       if env_secrets_vm_prefix | length > 0 else [] }}
+  register: env_secrets_domain_xml
+  changed_when: false
+  failed_when: false
+
+# A TCP connection only, no login: bash's /dev/tcp under timeout.
+- name: Check whether a node answers on its SSH port
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "{{ env_secrets_probe_timeout }}"
+      - bash
+      - -c
+      - exec 3<>"/dev/tcp/$1/$2"
+      - probe
+      - "{{ item }}"
+      - "{{ env_secrets_ssh_port }}"
+  loop: "{{ env_secrets_node_addresses }}"
+  register: env_secrets_probe
+  changed_when: false
+  failed_when: false
+
+# Which CA mainbus-ca.crt is, if any: the root (with its marker OU) or the
+# copy of the old in-cluster CA (vars/main.yml, env_secrets_ca_legacy).
+- name: Read the subject of the environment's CA certificate
+  ansible.builtin.command:
+    argv: [openssl, x509, -noout, -subject, -in, "{{ mainbus_ca_root_crt }}"]
+  register: env_secrets_ca_subject
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# Read-only. Not a failure here: the preflight (roles/preflight) reports it
+# with every other problem, and tasks/main.yml stops on it when no
+# preflight ran (mainbus secrets-init). env_secrets_nodes_found: whether a
+# node of the environment exists (the backup store alone is not one); only
+# without one does tasks/rke2_token.yml make the RKE2 token.
+- name: Nothing missing that the nodes depend on yet
+  ansible.builtin.set_fact:
+    env_secrets_records_problem: ""
+    env_secrets_nodes_found: "{{ env_secrets_existing_nodes | length > 0 }}"
+
+- name: Say which file the nodes depend on is missing
+  ansible.builtin.set_fact:
+    env_secrets_records_problem: >-
+      Environment {{ mainbus_environment }} already has {{ env_secrets_existing_machines }},
+      but {{ env_secrets_records_missing | join(' and ') }}
+      {{ 'is' if env_secrets_records_missing | length == 1 else 'are' }} missing.
+      A new one would be generated now and would break what already runs:
+      {{ env_secrets_records_missing_cost | join(' ') }}
+      Restore {{ 'it' if env_secrets_records_missing | length == 1 else 'them' }} from the backup
+      (https://docs.hardstaq.com/mainbus/operator-records.html, which says what each file costs and how to recover
+      without it).
+      Nothing was changed.
+  when: env_secrets_records_missing | length > 0

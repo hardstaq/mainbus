@@ -1,0 +1,75 @@
+---
+# Shared by logs_bucket_facts.yml and logs_bucket_delete.yml (mainbus purge
+# --logs-bucket; https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets): the refusals that need no
+# key, then the logs-store key read in memory. Never run by itself, and no
+# variable chooses what the caller does: each caller names its own mode.
+# The logs bucket only, with the logs-store key only: backup-store is never
+# decrypted here, and the backup bucket is refused by name and by what
+# logs-store sees (the preflight's own judgement,
+# object_store_logs_key_problems).
+#
+# What is deleted is decided by the environment file itself, read here, at
+# the point of deletion, from the inventory sources of the run
+# (ansible_inventory_sources, a magic variable): its provider, its stage, both
+# bucket names, the store's endpoint and region, and the path of the logs key
+# in the environment repository. mainbus_env is an ordinary variable that an
+# extra var, group_vars or host_vars replace, and everything derived from it
+# moves with it, so it is never consulted: the role's variables (the names,
+# the endpoint, the region, the key file, the stage, the provider) are only
+# compared with the file, and a variable that is not what the file says
+# refuses. The expression is written in the task itself, in `that:`: a task's
+# `vars:` and a role default are overridden by an extra var, and the two
+# arguments of the script that name the bucket come from the file too.
+# The pre permission is the variable mainbus_purge_logs_bucket_pre, which
+# bin/mainbus states on every run (false without --logs-bucket-pre), so an
+# entry of group_vars or the inventory cannot supply it; a hand-run playbook
+# that states nothing reads such an entry as the flag. An empty or invalid
+# backup bucket name is refused, not compared. The expression is written twice
+# below, in `that:` and in `fail_msg`: keep the two in step.
+# Nothing is decrypted before the refusals that need no key.
+
+- name: Stop on what refuses a delete of the logs bucket
+  ansible.builtin.assert:
+    that: >-
+      (ansible_inventory_sources
+       | object_store_logs_refusals(
+         {'provider': mainbus_provider, 'stage': mainbus_stage, 'logs_bucket': object_store_logs_bucket,
+         'backup_bucket': object_store_backup_bucket, 'endpoint': object_store_endpoint,
+         'region': object_store_region, 'key_file': object_store_logs_key_file},
+         mainbus_purge_logs_bucket_pre | default(false) | bool)) | length == 0
+    fail_msg: >-
+      {{ ansible_inventory_sources
+         | object_store_logs_refusals(
+           {'provider': mainbus_provider, 'stage': mainbus_stage, 'logs_bucket': object_store_logs_bucket,
+         'backup_bucket': object_store_backup_bucket, 'endpoint': object_store_endpoint,
+         'region': object_store_region, 'key_file': object_store_logs_key_file},
+           mainbus_purge_logs_bucket_pre | default(false) | bool) | join(' ') }}
+    quiet: true
+
+- name: Read the logs key
+  ansible.builtin.command:
+    argv:
+      - "{{ mainbus_bin_dir }}/sops"
+      - decrypt
+      - --extract
+      - '["stringData"]'
+      - "{{ ansible_inventory_sources | object_store_logs_file('key_file') }}"
+  environment:
+    SOPS_AGE_KEY_FILE: "{{ mainbus_age_key }}"
+  register: object_store_logs_key_read
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Stop unless the logs key was read
+  ansible.builtin.assert:
+    that:
+      - object_store_logs_key_read.rc == 0
+      - "object_store_logs_key_read.stdout is search('(?m)^access-key-id: ')"
+      - "object_store_logs_key_read.stdout is search('(?m)^secret-access-key: ')"
+    fail_msg: >-
+      Cannot read {{ object_store_logs_key_file }} with {{ mainbus_age_key }} (sops decrypt, or no access-key-id or
+      secret-access-key in it): the logs bucket is deleted with this key only. Restore the environment's age key or
+      the file (https://docs.hardstaq.com/mainbus/secrets.html). Nothing was deleted.
+    quiet: true

@@ -1,0 +1,23 @@
+---
+# The other backup stores, from the registered backup_store_vm_others_xml;
+# tests/backup_store_vm/judgements.yml checks them on fixtures.
+#
+# A domain with the environment prefix, not named backup_store_vm_name,
+# that carries the store's MAC (fixed in environment.yml) or a store's
+# metadata for this environment: today's namespace or any
+# https://hardstaq.com/ns/mainbus-<x>/1 (the nodes' is .../ns/mainbus/1),
+# with an installation element naming this environment
+# (mainbus_backup_store_vm_installation): a store with the name older
+# versions gave it, for example (ADR-0037). Another environment's store,
+# whose name may start with this prefix too (lab2's
+# mainbus-lab2-backup-store under local's mainbus-), is not counted.
+# This role decides by name alone, so a second store VM would get the same
+# MAC and address and an empty data disk, and the backups would go there.
+backup_store_vm_others_pattern: >-
+  (?i)<mac address=['"]{{ mainbus_backup_store_vm.mac }}['"]|https://hardstaq\.com/ns/mainbus-[a-z0-9-]+/1\b[\s\S]*{{
+  mainbus_backup_store_vm_installation }}
+backup_store_vm_others: >-
+  {{ backup_store_vm_others_xml.results | default([])
+     | rejectattr('item', 'equalto', backup_store_vm_name)
+     | selectattr('stdout', 'search', backup_store_vm_others_pattern)
+     | map(attribute='item') | list }}

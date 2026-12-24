@@ -1,0 +1,83 @@
+---
+# The server interface: created from what wg-portal prepares (fresh key pair,
+# the first address of advanced.start_cidr_v4) plus this role's settings;
+# put back to the settings if they drifted.
+
+- name: Read the interface
+  ansible.builtin.include_tasks: api.yml
+  vars:
+    vpn_operator_peer_method: GET
+    vpn_operator_peer_path: /interface/by-id/{{ vpn_operator_peer_interface }}
+
+- name: Remember the interface
+  ansible.builtin.set_fact:
+    vpn_operator_peer_iface_status: "{{ vpn_operator_peer_status }}"
+    vpn_operator_peer_iface: "{{ (vpn_operator_peer_body | from_json) if vpn_operator_peer_status == 200 else {} }}"
+  no_log: true
+
+# The DNS new peers get: the VPN resolver once it serves (tasks/main.yml);
+# before that the interface's own, or the cluster CoreDNS for a new one.
+- name: Choose the peers' DNS
+  ansible.builtin.set_fact:
+    vpn_operator_peer_dns_effective: >-
+      {{ vpn_operator_peer_dns if vpn_operator_peer_dns_wait.rc == 0
+         else vpn_operator_peer_iface.PeerDefDns | default(vpn_operator_peer_dns_fallback, true) }}
+
+- name: Stop on an unexpected answer
+  ansible.builtin.assert:
+    that: vpn_operator_peer_iface_status | int in [200, 404]
+    fail_msg: "GET /interface/by-id/{{ vpn_operator_peer_interface }} answered {{ vpn_operator_peer_iface_status }}"
+    quiet: true
+
+- name: Create the interface
+  when: vpn_operator_peer_iface_status | int == 404
+  block:
+    - name: Prepare the interface
+      ansible.builtin.include_tasks: api.yml
+      vars:
+        vpn_operator_peer_method: GET
+        vpn_operator_peer_path: /interface/prepare
+
+    - name: Check the preparation
+      ansible.builtin.assert:
+        that: vpn_operator_peer_status == 200
+        fail_msg: "GET /interface/prepare answered {{ vpn_operator_peer_status }}"
+        quiet: true
+
+    - name: Remember the prepared interface
+      ansible.builtin.set_fact:
+        vpn_operator_peer_prepared: "{{ vpn_operator_peer_body | from_json }}"
+      no_log: true
+
+    - name: Create it with this role's settings
+      ansible.builtin.include_tasks: api.yml
+      vars:
+        vpn_operator_peer_method: POST
+        vpn_operator_peer_path: /interface/new
+        vpn_operator_peer_request: >-
+          {{ vpn_operator_peer_prepared
+             | combine({'Identifier': vpn_operator_peer_interface}, vpn_operator_peer_interface_settings) }}
+
+    - name: Check the interface was created
+      ansible.builtin.assert:
+        that: vpn_operator_peer_status == 200
+        fail_msg: "POST /interface/new answered {{ vpn_operator_peer_status }}"
+        quiet: true
+
+- name: Put the interface back to this role's settings
+  when: >-
+    vpn_operator_peer_iface_status | int == 200
+    and (vpn_operator_peer_iface | combine(vpn_operator_peer_interface_settings)) != vpn_operator_peer_iface
+  block:
+    - name: Update the interface
+      ansible.builtin.include_tasks: api.yml
+      vars:
+        vpn_operator_peer_method: PUT
+        vpn_operator_peer_path: /interface/by-id/{{ vpn_operator_peer_interface }}
+        vpn_operator_peer_request: "{{ vpn_operator_peer_iface | combine(vpn_operator_peer_interface_settings) }}"
+
+    - name: Check the interface was updated
+      ansible.builtin.assert:
+        that: vpn_operator_peer_status == 200
+        fail_msg: "PUT /interface/by-id/{{ vpn_operator_peer_interface }} answered {{ vpn_operator_peer_status }}"
+        quiet: true

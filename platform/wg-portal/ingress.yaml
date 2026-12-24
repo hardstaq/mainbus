@@ -1,0 +1,34 @@
+---
+# https://vpn.<domain>: wg-portal's UI and REST API, through the VPN by
+# default like every platform tool (exposure.wg_portal in environment.yml,
+# ADR-0026). The host must match web.external_url in config.yaml; mainbus test
+# checks it. The certificate is declared in certificate/ and applied before
+# the pod, which mounts its ca.crt (the trust in authentik).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: wg-portal
+  namespace: mainbus-vpn
+  labels:
+    app.kubernetes.io/name: wg-portal
+    app.kubernetes.io/part-of: vpn
+  annotations:
+    # exposure.wg_portal in environment.yml (ADR-0026): vpn, or websecure,vpn.
+    traefik.ingress.kubernetes.io/router.entrypoints: ${wg_portal_entrypoints}
+spec:
+  ingressClassName: traefik
+  tls:
+    - secretName: wg-portal-tls
+      hosts:
+        - ${wg_portal_host}
+  rules:
+    - host: ${wg_portal_host}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: wg-portal
+                port:
+                  name: http

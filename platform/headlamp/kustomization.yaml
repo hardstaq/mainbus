@@ -1,0 +1,13 @@
+---
+# The cluster UI (ADR-0017): Headlamp, one consumer of cluster access through
+# authentik (platform/cluster-access). The namespace is in platform/namespaces,
+# shared with headlamp-secrets. See README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - helmrepository.yaml
+  - helmrelease.yaml
+  # The health probe's rewrite to /readyz (README.md, "The health probe on hcloud").
+  - health-probe.yaml
+  # The MainBus branding plugin, a ConfigMap (README.md, "Branding").
+  - branding

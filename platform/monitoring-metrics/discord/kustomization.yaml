@@ -1,0 +1,57 @@
+---
+# The operator's receiver as Discord, Alertmanager's own discord_configs
+# (environment.yml alerting.discord; https://docs.hardstaq.com/mainbus/alerts.html#receivers; ADR-0020):
+# selected by the Flux Kustomization monitoring-metrics with
+# components: [discord] where alerting_receiver is discord. Its egress rule
+# is ../../monitoring-alerts/discord.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      group: helm.toolkit.fluxcd.io
+      kind: HelmRelease
+      name: kube-prometheus-stack
+      namespace: mainbus-monitoring
+    # A JSON patch of ../helmrelease.yaml. The test op makes it fail loudly,
+    # never patch another receiver, if the receivers list ever moves.
+    patch: |-
+      - op: test
+        path: /spec/values/alertmanager/config/receivers/1/name
+        value: operator
+      # Keys of Alertmanager v0.34.1 (notify/discord/config.go, DiscordConfig;
+      # webhook_url_file since v0.27.0, fixed in v0.28.0). The webhook URL carries
+      # Discord's token, so Alertmanager reads it from the Secret's file at every
+      # notification (notify/discord/discord.go, Notify) and it is never written
+      # in this configuration. One embed per notification: Alertmanager cuts the
+      # title at 256 characters and the message at 4096, and colours the embed
+      # red while firing, green once resolved.
+      - op: add
+        path: /spec/values/alertmanager/config/receivers/1/discord_configs
+        value:
+          - webhook_url_file: /etc/alertmanager/secrets/alertmanager-discord/webhook_url
+            send_resolved: true
+            # [FIRING:2] prod: MainBusAuthentikDown. The group's labels
+            # (route.group_by) name the installation and the alert.
+            title: >-
+              [{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}]
+              {{ .GroupLabels.mainbus_environment }}: {{ .GroupLabels.alertname }}
+            # Each alert: its status, severity, name and namespace, its summary
+            # (or description) and its runbook; then the installation's Grafana
+            # (the externalURL), reached through the VPN. Angle brackets: Discord
+            # shows no preview card for the link.
+            message: |-
+              {{ range .Alerts }}**{{ .Status | toUpper }}** {{ .Labels.severity }}: {{ .Labels.alertname }}
+              {{- with .Labels.namespace }} in {{ . }}{{ end }}
+              {{ if .Annotations.summary }}{{ .Annotations.summary }}{{ else }}{{ .Annotations.description }}{{ end }}
+              {{ with .Annotations.runbook_url }}<{{ . }}>{{ end }}
+
+              {{ end }}Grafana: <{{ .ExternalURL }}>
+      # The typed secret alertmanager-discord, key webhook_url, in the
+      # environment's repository (clusters/<env>/secrets/monitoring/
+      # alertmanager-discord.sops.yaml, written with mainbus secret-set;
+      # https://docs.hardstaq.com/mainbus/alerts.html#discord), applied by monitoring-secrets. Mounted only
+      # here: an environment without Discord never mounts a Secret it has not got.
+      - op: add
+        path: /spec/values/alertmanager/alertmanagerSpec/secrets
+        value:
+          - alertmanager-discord

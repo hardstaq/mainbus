@@ -1,0 +1,70 @@
+---
+# Kubernetes permissions of authentik groups (ADR-0017): a minimal
+# default; more is the operator's to grant. The API
+# server maps an authentik group <g> to the Kubernetes group oidc:<g>
+# (ansible/roles/cluster_access), whichever client the person signs in with.
+#
+# Administrators: everything, everywhere.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: authentik-mainbus-admins
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: oidc:mainbus-admins
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+---
+# Read-only: Kubernetes' built-in "view" in every namespace. It shows
+# workloads, events, Services, ConfigMaps and the Flux, cert-manager and Flux
+# Operator resources (their roles aggregate into view), never Secrets, and
+# no cluster-scoped objects such as Nodes or PersistentVolumes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: authentik-mainbus-viewers
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: oidc:mainbus-viewers
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+---
+# The namespace list: "kubectl get ns" and
+# Headlamp's namespace selector need get, list and watch on namespaces, which
+# is cluster-wide in RBAC (there is no list filtered to "my namespaces"), so
+# it shows every namespace's name and labels, the platform's included. It
+# gives no right inside any namespace. Only these three groups get it:
+# somebody who is only in mainbus-vpn-users still sees nothing.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mainbus-namespace-list
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: authentik-customer-namespace-list
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: oidc:customer-admins
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: oidc:customer-developers
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: oidc:customer-viewers
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mainbus-namespace-list

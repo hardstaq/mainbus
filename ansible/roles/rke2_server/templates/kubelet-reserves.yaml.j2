@@ -1,0 +1,37 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# What the kubelet keeps off its pods for the node itself, and when it
+# evicts pods for memory: the kubelet section of the environment's
+# environment.yml (https://docs.hardstaq.com/mainbus/environments.html#the-kubelet-section).
+# Without it a customer pod within its quota took a node NotReady in under
+# a minute ("container runtime is down", no MemoryPressure).
+#
+# system-reserved and kube-reserved shrink the node's Allocatable, so the
+# scheduler places fewer requests on it, and lower the memory limit of the
+# pods' cgroup (kubepods.slice) to the capacity less both: pods meet the
+# kernel's OOM killer inside that cgroup before rke2-server's unit (the
+# kubelet, containerd, the shims) runs out. They are not enforced on
+# cgroups of their own (enforce-node-allocatable stays the kubelet's
+# default, pods). eviction-hard subtracts from Allocatable too, not from
+# that limit.
+#
+# eviction-hard is the whole set: a flag replaces RKE2's map, and the
+# kubelet sets every signal it does not name to 0. RKE2 sets only the two
+# disk signals, at 5% (k3s pkg/daemons/agent, defaultKubeletConfig), so
+# memory had no threshold at all; those two are kept as RKE2 runs them,
+# below the image garbage collection's {{ rke2_server_image_gc_high }}% (image-gc.yaml.j2).
+# eviction-soft evicts with up to eviction-max-pod-grace-period seconds of
+# grace once memory stays under its threshold for its grace period; a
+# max of 0 would kill at once.
+#
+# Appended (kubelet-arg+), so a kubelet-arg elsewhere is kept. RKE2 reads it
+# when it starts; on a running server the rke2_server role restarts RKE2 when
+# the running kubelet has other values, once the node's pods are known to
+# fit the smaller Allocatable (tasks/main.yml).
+kubelet-arg+:
+  - system-reserved={{ rke2_server_system_reserved | dictsort | map('join', '=') | join(',') }}
+  - kube-reserved={{ rke2_server_kube_reserved | dictsort | map('join', '=') | join(',') }}
+  - eviction-hard={{ rke2_server_eviction_hard | dictsort | map('join', '<') | join(',') }}
+  - eviction-soft={{ rke2_server_eviction_soft | dictsort | map('join', '<') | join(',') }}
+  - eviction-soft-grace-period={{ rke2_server_eviction_soft_grace | dictsort | map('join', '=') | join(',') }}
+  - eviction-max-pod-grace-period={{ rke2_server_eviction_max_pod_grace }}

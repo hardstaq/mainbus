@@ -1,0 +1,84 @@
+---
+# Runs node_evacuate against a stub kubectl (no cluster):
+# - a node with a surge (mainbus-ui), a Recreate (forgejo) and a
+#   single-replica StatefulSet (Alertmanager): cordon, then the surge, then
+#   one at a time the rollout restart of forgejo (waited for) and the delete
+#   of Alertmanager's pod (polled until Ready elsewhere); the pods are read
+#   again and nothing is left; each restart is timed;
+# - a workload that does not become Ready (rollout status fails): the run
+#   stops there, nothing after it is touched;
+# - a workload still on the node after the moves: the run stops.
+- name: Move single replicas with a stub kubectl
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    calls: "{{ stub_dir }}/calls"
+    state: "{{ stub_dir }}/state"
+    node: mainbus-node-2
+    node_evacuate_kubectl: "{{ stub_dir }}/kubectl"
+    node_evacuate_poll_delay: 0
+    node_evacuate_poll_retries: 3
+    ready: [{type: Ready, status: "True"}]
+    rs_owner: [{kind: Deployment, name: ui, controller: true}]
+    base:
+      - {kind: Deployment, metadata: {namespace: mainbus-ui, name: ui},
+         spec: {replicas: 1, selector: {matchLabels: {app: ui}}}}
+      - {kind: ReplicaSet, metadata: {namespace: mainbus-ui, name: ui-1, ownerReferences: "{{ rs_owner }}"}}
+      - {kind: Deployment, metadata: {namespace: mainbus-forgejo, name: forgejo},
+         spec: {replicas: 1, selector: {matchLabels: {app: forgejo}}, strategy: {type: Recreate}}}
+      - {kind: ReplicaSet, metadata: {namespace: mainbus-forgejo, name: forgejo-1,
+                                      ownerReferences: [{kind: Deployment, name: forgejo, controller: true}]}}
+      - {kind: StatefulSet, metadata: {namespace: mainbus-monitoring, name: am},
+         spec: {replicas: 1, selector: {matchLabels: {app: am}}}}
+    pods_on: >-
+      {{ [{'kind': 'Pod', 'metadata': {'namespace': 'mainbus-ui', 'name': 'ui-1-a',
+                                       'ownerReferences': [{'kind': 'ReplicaSet', 'name': 'ui-1', 'controller': true}]},
+           'spec': {'nodeName': where}, 'status': {'phase': 'Running', 'conditions': ready}},
+          {'kind': 'Pod', 'metadata': {'namespace': 'mainbus-forgejo', 'name': 'forgejo-1-a',
+                                       'ownerReferences': [{'kind': 'ReplicaSet', 'name': 'forgejo-1',
+                                                            'controller': true}]},
+           'spec': {'nodeName': where}, 'status': {'phase': 'Running', 'conditions': ready}},
+          {'kind': 'Pod', 'metadata': {'namespace': 'mainbus-monitoring', 'name': 'am-0',
+                                       'ownerReferences': [{'kind': 'StatefulSet', 'name': 'am', 'controller': true}]},
+           'spec': {'nodeName': where}, 'status': {'phase': 'Running', 'conditions': ready}}] }}
+    writes: "^(-n [a-z-]+ )?(cordon|drain|delete|rollout restart) "
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-evacuate-test-
+      register: stub_tmp
+
+    # The first read has the pods on the node, later ones elsewhere unless
+    # "stuck" exists; forgejo's rollout status fails if "not-ready" exists.
+    - name: Write the stub kubectl
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/kubectl"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          echo "$*" >> "{{ calls }}"
+          s="{{ state }}"
+          case "$*" in
+            "get pods,replicasets,deployments,statefulsets,persistentvolumeclaims --all-namespaces -o json")
+              if [ -e "$s/read" ] && [ ! -e "$s/stuck" ]; then cat "$s/moved.json"
+              else touch "$s/read"; cat "$s/on.json"; fi ;;
+            *"rollout status deployment/forgejo"*)
+              if [ -e "$s/not-ready" ]; then echo "timed out" >&2; exit 1; fi; echo ok ;;
+            *"rollout status"*) echo ok ;;
+            *" get pod "*"--ignore-not-found -o name") ;;
+            "-n mainbus-monitoring get pods -l app=am -o json") cat "$s/am.json" ;;
+            cordon*|*"rollout restart"*|*"delete pod"*) echo ok ;;
+            *) echo "unexpected kubectl $*" >&2; exit 2 ;;
+          esac
+
+    - name: Run the cases
+      ansible.builtin.include_tasks: stub_case.yml
+      loop:
+        - {name: all move, flags: [], fails: false}
+        - {name: forgejo does not become Ready, flags: [not-ready], fails: true}
+        - {name: a workload stays on the node, flags: [stuck], fails: true}
+      loop_control:
+        loop_var: case
+        label: "{{ case.name }}"

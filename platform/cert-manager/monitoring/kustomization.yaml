@@ -1,0 +1,10 @@
+---
+# Monitoring scrapes cert-manager's controller (https://docs.hardstaq.com/mainbus/alerts.html,
+# MainBusCertificateNotReady and MainBusCertificateExpiringSoon). Its own Flux
+# Kustomization, cert-manager-monitoring, applies this after monitoring-metrics
+# has installed the ServiceMonitor CRD, so cert-manager and everything that
+# waits for it (the CA, every certificate) never wait for monitoring.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - servicemonitor.yaml

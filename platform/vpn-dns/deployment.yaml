@@ -1,0 +1,100 @@
+---
+# The VPN clients' resolver (README.md): CoreDNS with its own Corefile, for
+# wg-portal's peers only. The image is the one RKE2 already runs as cluster
+# DNS (releases/<version>.yaml, networking.vpn_dns; mainbus test holds its tag to
+# networking.coredns), by digest.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vpn-dns
+  namespace: mainbus-vpn-dns
+  labels:
+    app.kubernetes.io/name: vpn-dns
+    app.kubernetes.io/part-of: vpn
+spec:
+  # Two (ADR-0032, https://docs.hardstaq.com/mainbus/replication.html), with a PDB (pdb.yaml) that keeps
+  # one up.
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vpn-dns
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vpn-dns
+        app.kubernetes.io/part-of: vpn
+    spec:
+      # The node's resolvers in /etc/resolv.conf, not the cluster CoreDNS:
+      # what the Corefile forwards never touches the DNS every pod uses.
+      # The same upstream as the cluster CoreDNS's, whose chart sets it too.
+      dnsPolicy: Default
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # One per node, of the same revision, cordoned and failed nodes left
+      # out (as platform/mainbus-ui).
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: vpn-dns
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: coredns
+          # yamllint disable-line rule:line-length
+          image: docker.io/rancher/hardened-coredns:v1.14.7-build20261126@sha256:6b0a4e82f24885e5e54364c7c52b0e432b4f03b3e317cc167d2bc50d6b8cbf7a
+          args: [-conf, /etc/coredns/Corefile]
+          ports:
+            - name: dns
+              containerPort: 1053
+              protocol: UDP
+            - name: dns-tcp
+              containerPort: 1053
+              protocol: TCP
+            - name: metrics
+              containerPort: 9153
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # A cluster's CoreDNS, which serves every pod, peaked at 31m CPU
+          # and 34 MiB working set per pod at 360 queries a second in all;
+          # about 5% of its queries were for the two VPN zones. No CPU
+          # limit, as elsewhere; the memory limit leaves room for the cache
+          # and max_concurrent's 1000 queries in flight.
+          resources:
+            requests:
+              cpu: ${sizing_vpn_dns_coredns_requests_cpu:=20m}
+              memory: ${sizing_vpn_dns_coredns_requests_memory:=32Mi}
+            limits:
+              memory: ${sizing_vpn_dns_coredns_limits_memory:=96Mi}
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8181
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 10
+            failureThreshold: 5
+          volumeMounts:
+            - name: corefile
+              mountPath: /etc/coredns
+              readOnly: true
+      volumes:
+        - name: corefile
+          configMap:
+            name: vpn-dns-corefile

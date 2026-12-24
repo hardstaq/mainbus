@@ -1,0 +1,139 @@
+---
+# One throwaway server in the cluster project, end to end: Network, Firewall,
+# SSH key, server, SSH, one command, then everything deleted again, whatever
+# failed (rescue and always). Every object carries mainbus/env=<env> and
+# mainbus/smoke=<run>, and only objects with both are deleted.
+- name: Name this run and start the clock
+  ansible.builtin.set_fact:
+    hcloud_smoke_run: "{{ now(utc=true, fmt='%Y%m%d%H%M%S') }}{{ '%03d' | format(1000 | random) }}"
+    hcloud_smoke_started: "{{ now().timestamp() | int }}"
+    hcloud_smoke_server_created: false
+    hcloud_smoke_error: ""
+
+- name: The environment's secrets directory
+  ansible.builtin.file:
+    path: "{{ mainbus_secrets_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: The environment's SSH key, created once as mainbus up creates it
+  ansible.builtin.command:
+    cmd: ssh-keygen -q -t ed25519 -N '' -C mainbus-{{ hcloud_smoke_env }} -f {{ mainbus_ssh_key }}
+    creates: "{{ mainbus_ssh_key }}"
+
+- name: Its MD5 fingerprint, the form the API lists keys by
+  ansible.builtin.command:
+    argv: [ssh-keygen, -l, -E, md5, -f, "{{ mainbus_ssh_key }}.pub"]
+  register: hcloud_smoke_fingerprint
+  changed_when: false
+
+- name: The location
+  mainbus_hcloud_api:
+    path: /locations
+    query: {name: "{{ hcloud_smoke_cfg.location }}"}
+  register: hcloud_smoke_location
+
+- name: The server types
+  mainbus_hcloud_api:
+    path: /server_types
+    query: {per_page: 50}
+  register: hcloud_smoke_types
+
+- name: The image
+  mainbus_hcloud_api:
+    path: /images
+    query: {name: "{{ hcloud_smoke_cfg.smoke.image }}", architecture: x86, type: system}
+  register: hcloud_smoke_image
+
+- name: The prices
+  mainbus_hcloud_api:
+    path: /pricing
+  register: hcloud_smoke_pricing
+
+- name: Choose the server type
+  vars:
+    orderable: "{{ hcloud_smoke_types.json.server_types | hcloud_orderable_types(hcloud_smoke_cfg.location) }}"
+    preferred: "{{ orderable | selectattr('name', 'eq', hcloud_smoke_cfg.smoke.server_type | default('')) | list }}"
+  ansible.builtin.set_fact:
+    hcloud_smoke_type: "{{ (preferred + orderable) | first | default({}) }}"
+    hcloud_smoke_ipv4_hourly: "{{ hcloud_smoke_pricing.json.pricing | hcloud_ipv4_hourly(hcloud_smoke_cfg.location) }}"
+    hcloud_smoke_zone: "{{ (hcloud_smoke_location.json.locations | first | default({})).network_zone | default('') }}"
+    hcloud_smoke_fp: "{{ hcloud_smoke_fingerprint.stdout.split()[1] | regex_replace('^MD5:', '') }}"
+
+- name: Stop before creating anything when the order cannot work
+  ansible.builtin.assert:
+    that:
+      - hcloud_smoke_zone | length > 0
+      - hcloud_smoke_type.name is defined
+      - hcloud_smoke_type.hourly | default(1000) | float <= hcloud_smoke_max_hourly | float
+      - hcloud_smoke_image.json.images | length > 0
+    fail_msg: >-
+      Nothing was created. Location {{ hcloud_smoke_cfg.location }}: network zone
+      '{{ hcloud_smoke_zone }}'; cheapest orderable x86 type there:
+      {{ hcloud_smoke_type.name | default('none') }} at {{ hcloud_smoke_type.hourly | default('?') }} EUR per hour
+      (limit {{ hcloud_smoke_max_hourly }}); image
+      {{ hcloud_smoke_cfg.smoke.image }} for x86: {{ 'found' if hcloud_smoke_image.json.images else 'not found' }}.
+    quiet: true
+
+- name: A known_hosts file for this run only
+  ansible.builtin.tempfile:
+    state: file
+    suffix: .known_hosts
+  register: hcloud_smoke_known_hosts
+
+- name: Create, check and always delete
+  block:
+    - name: Create the server and run the command
+      ansible.builtin.include_tasks: create.yml
+  rescue:
+    - name: Remember what failed; the deletes still run
+      ansible.builtin.set_fact:
+        hcloud_smoke_error: >-
+          {{ ansible_failed_task.name | default('a task') }}: {{ ansible_failed_result.msg | default('failed') }}
+  always:
+    - name: Delete everything this run created
+      block:
+        - name: Delete by this run's labels
+          ansible.builtin.include_tasks: delete.yml
+          vars:
+            hcloud_smoke_selector: mainbus/env={{ hcloud_smoke_env }},mainbus/smoke={{ hcloud_smoke_run }}
+            hcloud_smoke_owner_run: "{{ hcloud_smoke_run }}"
+      rescue:
+        - name: Remember that the deletes failed
+          ansible.builtin.set_fact:
+            hcloud_smoke_error: >-
+              {{ (hcloud_smoke_error ~ '; ') if hcloud_smoke_error else '' }}the deletes failed
+              ({{ ansible_failed_result.msg | default('?') }}): mainbus hcloud-sweep -e {{ hcloud_smoke_env }}
+              deletes what is left
+    - name: Remove the run's known_hosts file
+      ansible.builtin.file:
+        path: "{{ hcloud_smoke_known_hosts.path }}"
+        state: absent
+    - name: Report
+      vars:
+        seconds: "{{ now().timestamp() | int - hcloud_smoke_started | int }}"
+        hours: "{{ seconds | hcloud_started_hours }}"
+        hourly: "{{ hcloud_smoke_type.hourly | float + hcloud_smoke_ipv4_hourly | float }}"
+        # Created, or found by its labels for the delete: a create whose
+        # answer was lost still made (and billed) a server.
+        servers_found: "{{ hcloud_smoke_plan.delete | default([]) | selectattr('kind', 'eq', 'servers') | list }}"
+        billed: "{{ hcloud_smoke_server_created or servers_found | length > 0 }}"
+        cents: "{{ (hours | int * hourly | float * 100) | round(2) if billed else 0 }}"
+        priced: >-
+          {{ hours }} started hour(s) of {{ hcloud_smoke_type.name | default('') }} at
+          {{ hcloud_smoke_type.hourly | default('') }} EUR plus its Primary IPv4 at {{ hcloud_smoke_ipv4_hourly }} EUR,
+          in {{ hcloud_smoke_cfg.location }}; Network, Firewall and SSH key are free
+      ansible.builtin.debug:
+        msg:
+          - >-
+            Smoke test of {{ hcloud_smoke_env }}:
+            {{ 'FAILED, ' ~ hcloud_smoke_error if hcloud_smoke_error else 'passed' }}
+          - "Duration: {{ seconds }} s ({{ (seconds | int / 60) | round(1) }} min)"
+          - >-
+            Cost estimate: {{ cents }} cents net, excluding VAT
+            ({{ priced if billed else 'no server was created' }})
+
+- name: Fail when the smoke test failed
+  ansible.builtin.fail:
+    msg: "Smoke test failed: {{ hcloud_smoke_error }}"
+  when: hcloud_smoke_error | length > 0

@@ -1,0 +1,38 @@
+---
+# One case of the VPN pod's image pull: the stub's answers (have, pull), the
+# role's tasks, the calls the stub saw and whether the pull is the one that
+# gave up (the run went on either way). Included by judgements.yml.
+- name: Set the stub's answers and forget its calls
+  ansible.builtin.shell: |
+    echo {{ have }} > {{ stub_dir }}/have
+    echo {{ pull }} > {{ stub_dir }}/pull
+    echo {{ hang | default(0) }} > {{ stub_dir }}/hang
+    : > {{ calls }}
+  changed_when: false
+
+- name: Run the role's pull
+  ansible.builtin.include_role:
+    name: rke2_server
+    tasks_from: wg_portal_image
+  vars:
+    rke2_server_crictl: "{{ stub_dir }}/crictl"
+    rke2_server_wg_portal_image_pull_retries: 1
+    rke2_server_wg_portal_image_pull_delay: 0
+    rke2_server_wg_portal_image_pull_timeout: 1
+
+- name: Read the calls
+  ansible.builtin.slurp:
+    src: "{{ calls }}"
+  register: seen
+
+- name: The stub saw these calls and no other
+  ansible.builtin.assert:
+    that: (seen.content | b64decode).splitlines() == want_calls
+    fail_msg: "{{ (seen.content | b64decode).splitlines() }}"
+    quiet: true
+
+- name: The pull is said to have failed only when the registry did not answer
+  ansible.builtin.assert:
+    that: (rke2_server_wg_portal_image_pulled.rc | default(0) != 0) == want_failed
+    fail_msg: "{{ rke2_server_wg_portal_image_pulled | to_json }}"
+    quiet: true

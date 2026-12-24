@@ -1,0 +1,38 @@
+---
+# Part of the preflight (roles/preflight) of `up`, `rebuild` and `maintain`,
+# beside not_stopped.yml: refuse a hibernated the platform database. A `mainbus stop`
+# interrupted after tasks/hibernate.yml and before the ACPI shutdown leaves
+# every VM running, which domstate passes, with the database shut down;
+# authentik, Forgejo and Vaultwarden would wait for it forever. `mainbus start`
+# wakes it (and does not run this check). Read only when the API answers,
+# with env_power_kubectl (the preflight hands it the workstation's, with its
+# timeout); a cluster that does not answer is judged by domstate alone.
+# Also refused: nodes a `mainbus stop` cordoned (tasks/quiesce.yml) and no
+# `mainbus start` uncordoned yet, which an interrupted stop leaves even when
+# it hibernated nothing (no Cluster yet, or the hibernation failed).
+# Sets env_power_up_hibernated_problem: empty, or the refusals.
+- name: Read the platform database's Cluster
+  ansible.builtin.command:
+    cmd: >-
+      {{ env_power_kubectl }} -n {{ env_power_cnpg_namespace }}
+      get clusters.postgresql.cnpg.io {{ env_power_cnpg_name }} --ignore-not-found -o json
+  register: env_power_cnpg_cmd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: mainbus_kubeconfig is file and (mainbus_bin_dir ~ '/kubectl') is file
+
+- name: Read the nodes
+  ansible.builtin.command:
+    cmd: "{{ env_power_kubectl }} get nodes -o json"
+  register: env_power_wake_nodes_cmd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: mainbus_kubeconfig is file and (mainbus_bin_dir ~ '/kubectl') is file
+
+- name: Judge whether the platform database is hibernated or nodes cordoned by stop
+  ansible.builtin.set_fact:
+    env_power_up_hibernated_problem: >-
+      {{ '' if env_power_cnpg_cmd is skipped else
+         [env_power_up_hibernated_refusal | trim, env_power_up_cordoned_refusal | trim] | select | join(' ') }}

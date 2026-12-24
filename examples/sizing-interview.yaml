@@ -1,0 +1,110 @@
+---
+# The questions of mainbus sizing, the starting node size of an
+# installation: copy this file, fill in what is known, and run
+#   mainbus sizing --input <the copy>
+# Every field is optional. null (or a deleted line) takes the default in
+# the comment, and the report lists every default it used. Rough figures
+# are fine: 200, "~200", "1.5k", or a range "100-200" (sized on its high
+# end; the report says what the low end needs). Do not write 0 for a value
+# nobody knows: 0 means none, null means unknown, and an unknown takes a
+# stated assumption, never zero.
+
+customer:
+  # Whose installation it is, for the report's title.
+  name: null                        # default none (the title is "Starting size")
+
+people:
+  # People who will use the platform: accounts, not people online at once.
+  total: null                       # default 100
+  # Share of them working in the same peak hour: 100 for one office, less
+  # with shifts or offices in other time zones.
+  peak_share_percent: null          # default 100
+  # Growth over the next 12 months, of people and with them apps,
+  # databases and Git. The size is for month 12, so a node need not be
+  # replaced in the first year.
+  growth_12m_percent: null          # default 25
+  # Sign-ins per person per day: password, single sign-on into Forgejo or
+  # Grafana, kubectl.
+  signins_per_person_day: null      # default 11
+  # Minutes in which the people of the peak hour all sign in on a Monday
+  # morning.
+  signin_rush_minutes: null         # default 2
+
+git:
+  # People who use Git (developers, data, SRE).
+  developers: null                  # default 57% of people.total
+  pushes_per_developer_day: null    # default 10
+  repositories: null                # default one per developer, at least 10
+  # Average repository size in MB, history included.
+  average_repo_mb: null             # default 100
+  # Container images kept in Forgejo's registry, GB.
+  registry_gb: null                 # default 20
+
+ci:
+  # CI jobs running at once at the peak. Forgejo Actions has no runners
+  # today (ADR-0006): 0 leaves them out of the size, and the report says so.
+  concurrent_jobs: null             # default 0
+  cores_per_job: null               # default 2
+  memory_gib_per_job: null          # default 4
+  # Do the runners run in this cluster? false: elsewhere, not counted.
+  in_cluster: null                  # default true
+
+apps:
+  # Do the users run applications of their own on the platform?
+  # yes, no or unknown. Unknown (or yes without figures) assumes a small
+  # set: 2 cores, 8 GiB, 20 GB of data and one database.
+  present: null                     # default unknown
+  # CPU and memory of all replicas together, at the peak: what they would
+  # request. One of the two is enough: the other follows at 4 GiB per
+  # core, and the report says so. Or fill in footprint below instead.
+  cpu_cores: null                   # default from footprint, or the other figure, or 2 assumed; 0 when present is no
+  memory_gib: null                  # default from footprint, or the other figure, or 8 assumed; 0 when present is no
+  # Distinct services (Deployments, StatefulSets): 1 to 3 is a monolith,
+  # up to 15 mixed, more is microservices. Drives the per-pod overhead.
+  services: null                    # default 5 if there are apps, else 0
+  replicas_per_service: null        # default 2 (two survive a node loss)
+  # The largest single pod: a big monolith decides the node size.
+  largest_pod_cpu_cores: null       # default the apps' CPU / their pods
+  largest_pod_memory_gib: null      # default the apps' memory / their pods
+  # auto, monolith, mixed or microservices.
+  shape: null                       # default auto (from services)
+  # HTTP requests per second to the apps at the peak.
+  peak_requests_per_second: null    # default 2 per person at the peak if there are apps, else 0
+  # Persistent volumes of the apps, GB today, and their growth per year.
+  storage_gb: null                  # default 20 when the apps are assumed, else 0
+  storage_growth_percent_year: null  # default 30
+
+footprint:
+  # What runs those applications today, when their cores and GiB are
+  # not known: the servers or VMs (not what MainBus replaces, such as GitLab or
+  # Keycloak), their size and their use. apps.cpu_cores and
+  # apps.memory_gib follow from it when they are not given.
+  servers: null                     # default 0
+  vcpu_each: null                   # default 4
+  ram_gb_each: null                 # default 16
+  cpu_utilisation_percent: null     # default 30
+  memory_utilisation_percent: null  # default 60
+
+databases:
+  # PostgreSQL for the apps: one CloudNativePG cluster each.
+  count: null                       # default 1 if there are apps, else 0
+  size_gb: null                     # default 10 (each, today)
+  memory_gib: null                  # default 1 (each instance)
+  cpu_cores: null                   # default 0.5 (each instance, at the peak)
+  instances: null                   # default 2 (survives a node loss), 1 to 3
+
+availability:
+  # Everything keeps running with one node down, for maintenance or a
+  # failure (ADR-0032). Only a test installation says false.
+  tolerate_node_loss: null          # default true
+
+nodes:
+  provider: null                    # default hcloud; or generic (own hardware, VMs)
+  cpu: null                         # default shared (CPX); or dedicated (CCX)
+  # The operator's settings (mainbus sizing asks them only with ARGS=--all).
+  location: null                    # default hel1; or nbg1 (fsn1 lists no CPX of this size)
+  min_nodes: null                   # default 3; 5, 7 or 9 (odd: every node is an etcd member)
+
+storage:
+  # Longhorn replicas of each volume (an operator's setting).
+  replicas: null                    # default 2 on hcloud, 3 elsewhere (ADR-0015)

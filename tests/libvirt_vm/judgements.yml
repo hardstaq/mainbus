@@ -1,0 +1,59 @@
+---
+# Offline checks of libvirt_vm's guard before it skips and starts an
+# existing domain: only one with the MainBus namespace and the metadata
+# naming this environment passes (vars/main.yml, libvirt_vm_foreign).
+# Fixtures shaped like the registered virsh output in, the expected
+# selection out. Run by `mainbus test` with the libvirt sample's inventory; needs no
+# libvirt.
+- name: Existing node domains
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/libvirt_vm/defaults/main.yml
+    - ../../ansible/roles/libvirt_vm/vars/main.yml
+  vars:
+    # Metadata as libvirt prints it, through libxml2, in double quotes.
+    ours: >-
+      <domain type='kvm'><name>X</name><metadata><mainbus:node xmlns:mainbus="{{ mainbus_vm_namespace }}">
+      <mainbus:environment>{{ mainbus_environment }}</mainbus:environment></mainbus:node></metadata></domain>
+    other_env: >-
+      <domain type='kvm'><name>X</name><metadata><mainbus:node xmlns:mainbus="{{ mainbus_vm_namespace }}">
+      <mainbus:environment>{{ mainbus_environment }}2</mainbus:environment></mainbus:node></metadata></domain>
+    no_metadata: <domain type='kvm'><name>X</name></domain>
+    no_namespace: >-
+      <domain type='kvm'><name>X</name><metadata>
+      <mainbus:environment>{{ mainbus_environment }}</mainbus:environment></metadata></domain>
+    nodes: "{{ groups['mainbus_nodes'] }}"
+  tasks:
+    - name: Only this environment's MainBus domains pass
+      ansible.builtin.assert:
+        that:
+          - libvirt_vm_foreign == [nodes[1], nodes[2], 'by-hand']
+        fail_msg: "{{ libvirt_vm_foreign }}"
+        quiet: true
+      vars:
+        libvirt_vm_domains:
+          results:
+            - {item: "{{ nodes[0] }}", stdout: "{{ ours }}"}
+            - {item: "{{ nodes[1] }}", stdout: "{{ other_env }}"}
+            - {item: "{{ nodes[2] }}", stdout: "{{ no_metadata }}"}
+            - {item: by-hand, stdout: "{{ no_namespace }}"}
+
+    - name: No existing domain (a new environment) passes
+      ansible.builtin.assert:
+        that:
+          - libvirt_vm_foreign == []
+        fail_msg: "{{ libvirt_vm_foreign }}"
+        quiet: true
+      vars:
+        libvirt_vm_domains: {results: [], skipped: true, msg: All items skipped}
+
+    - name: The check runs before any node is created or started
+      vars:
+        main: "{{ lookup('ansible.builtin.file', '../../ansible/roles/libvirt_vm/tasks/main.yml') | from_yaml }}"
+        names: "{{ main | map(attribute='name') | list }}"
+      ansible.builtin.assert:
+        that:
+          - names.index('Check that MainBus created every existing node domain for this environment')
+            < names.index('Create each node')
+        quiet: true

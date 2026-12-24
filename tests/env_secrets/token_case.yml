@@ -1,0 +1,89 @@
+---
+# One step of the RKE2 token's sequence in stub_run.yml: what env_secrets
+# runs (tasks/records.yml, then tasks/rke2_token.yml), on the secrets
+# directory the steps before left. case.files are written before (the other
+# files a first run made), case.remove_token deletes the token first;
+# case.token is what the step must leave: new (made now, 48 letters and
+# digits, mode 0600), kept (the one the step found) or absent.
+- name: Write the files this step adds ({{ case.name }})
+  ansible.builtin.copy:
+    dest: "{{ mainbus_secrets_dir }}/{{ item }}"
+    content: "stub\n"
+    mode: "0600"
+  loop: "{{ case.files | default([]) }}"
+
+- name: Remove the token ({{ case.name }})
+  ansible.builtin.file:
+    path: "{{ mainbus_secrets_dir }}/rke2-token"
+    state: absent
+  when: case.remove_token | default(false)
+
+- name: Read the token before ({{ case.name }})
+  ansible.builtin.stat:
+    path: "{{ mainbus_secrets_dir }}/rke2-token"
+    checksum_algorithm: sha256
+  register: token_before
+
+- name: Write the domains the stub virsh lists ({{ case.name }})
+  ansible.builtin.copy:
+    dest: "{{ stub_dir }}/{{ item.key }}"
+    content: "{{ item.value }}"
+    mode: "0644"
+  loop: "{{ {'domains': case.domains | default(''), 'domain.xml': case.xml | default('')} | dict2items }}"
+
+- name: Listen like a node's sshd ({{ case.name }})
+  ansible.builtin.command:
+    cmd: >-
+      python3 -I -c "import socket, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen();
+      open('{{ stub_dir }}/port', 'w').write(str(s.getsockname()[1])); time.sleep(30)"
+  async: 40
+  poll: 0
+  changed_when: false
+  when: case.listen | default(false)
+
+- name: Wait for the port ({{ case.name }})
+  ansible.builtin.wait_for:
+    path: "{{ stub_dir }}/port"
+    timeout: 10
+  when: case.listen | default(false)
+
+- name: Run tasks/records.yml and tasks/rke2_token.yml ({{ case.name }})
+  ansible.builtin.include_role:
+    name: env_secrets
+    tasks_from: "{{ item }}"
+  vars:
+    env_secrets_node_addresses: "{{ ['127.0.0.1'] if case.listen | default(false) else [] }}"
+    env_secrets_ssh_port: "{{ lookup('ansible.builtin.file',
+                           stub_dir ~ '/port') if case.listen | default(false) else 22 }}"
+  loop: [records, rke2_token]
+
+- name: Read the token after ({{ case.name }})
+  ansible.builtin.stat:
+    path: "{{ mainbus_secrets_dir }}/rke2-token"
+    checksum_algorithm: sha256
+  register: token_after
+
+- name: Read the new token's shape ({{ case.name }})
+  ansible.builtin.set_fact:
+    token_shape: >-
+      {{ lookup('ansible.builtin.file', mainbus_secrets_dir ~ '/rke2-token') is match('^[A-Za-z0-9]{48}$') }}
+  when: case.token == 'new'
+
+- name: Refused only when it must be, and the token as the step says ({{ case.name }})
+  ansible.builtin.assert:
+    that:
+      - >-
+        (case.refused == '' and env_secrets_records_problem == '')
+        or (case.refused != '' and env_secrets_records_problem is search(case.refused))
+      - token_after.stat.exists == (case.token != 'absent')
+      - case.token != 'new' or (not token_before.stat.exists and token_after.stat.mode == '0600'
+                                and token_shape | bool)
+      - case.token != 'kept' or (token_before.stat.exists
+                                 and token_after.stat.checksum == token_before.stat.checksum)
+    fail_msg: "{{ case.name }}: '{{ env_secrets_records_problem }}', token {{ token_after.stat.exists }}"
+    quiet: true
+
+- name: Forget the port ({{ case.name }})
+  ansible.builtin.file:
+    path: "{{ stub_dir }}/port"
+    state: absent

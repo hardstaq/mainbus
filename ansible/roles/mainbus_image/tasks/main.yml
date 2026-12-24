@@ -1,0 +1,123 @@
+---
+# MainBus's own image into the installation's own Forgejo registry
+# (ADR-0029). Runs on the workstation after Flux (playbooks/47-mainbus-image.yml).
+# Idempotent: when the registry already has the release file's digest,
+# nothing is built or pushed. Otherwise the image is built (mainbus image-oci),
+# checked against the release file's digest, and pushed by digest and tag as
+# the registry account. Never blocks the rest of `mainbus up`: before Forgejo
+# has the account it only says so.
+
+# Polled, one "retries left" line per poll, as vpn_operator_peer. Stops at
+# once when Flux reports the Kustomization's resources stalled (a failed Job
+# is not retried by Flux), instead of waiting out the timeout.
+- name: >-
+    Wait for Flux to have Forgejo and its registry account Ready (forgejo-customer-objects),
+    one line per poll, seconds between polls: {{ mainbus_image_poll_delay }}
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_image_kubectl }} --kubeconfig {{ mainbus_kubeconfig }} -n flux-system
+      get kustomization/{{ mainbus_image_ready_kustomization }}
+      -o 'jsonpath={{ mainbus_image_ready_jsonpath }}'
+  vars:
+    mainbus_image_ready_jsonpath: >-
+      {.status.conditions[?(@.type=="Ready")].status}{"\t"}{.status.conditions[?(@.type=="Ready")].message}
+  register: mainbus_image_ready_raw
+  until: >-
+    mainbus_image_ready_raw.rc == 0
+    and (mainbus_image_ready_raw.stdout.startswith('True')
+         or 'stalled resources' in mainbus_image_ready_raw.stdout)
+  retries: "{{ (mainbus_image_ready_timeout / mainbus_image_poll_delay) | int }}"
+  delay: "{{ mainbus_image_poll_delay }}"
+  changed_when: false
+  failed_when: false
+
+- name: Note whether the Kustomization is Ready
+  ansible.builtin.set_fact:
+    mainbus_image_ready:
+      rc: "{{ 0 if (mainbus_image_ready_raw.rc == 0 and mainbus_image_ready_raw.stdout.startswith('True')) else 1 }}"
+
+- name: Stop when Flux reports its resources stalled
+  ansible.builtin.fail:
+    msg: >-
+      {{ mainbus_image_ready_kustomization }} failed:
+      {{ (mainbus_image_ready_raw.stdout.split(None, 1) + ['', ''])[1] }}.
+      Flux does not retry a failed Job: read its logs
+      (kubectl -n mainbus-forgejo logs job/forgejo-customer-objects), fix it in Git,
+      push, and run mainbus up again. Everything before this step is done.
+  when: "'stalled resources' in mainbus_image_ready_raw.stdout"
+
+- name: Say why the image is not pushed in this run
+  ansible.builtin.debug:
+    msg: >-
+      {{ mainbus_image_ready_kustomization }} is not Ready after {{ mainbus_image_ready_timeout }} s;
+      Flux says: {{ ((mainbus_image_ready_raw.stdout | default('')).split(None, 1) + ['', 'nothing'])[1] or 'nothing' }}
+      (a dependency not ready: that one's own status first; the secrets in
+      clusters/{{ mainbus_environment }}/secrets/customer-objects not committed and pushed;
+      `kubectl -n flux-system get kustomizations`). MainBus's image is pushed by the next `mainbus up`
+      once it is; until then mainbus-ui and vpn-leavers wait for it.
+  when: mainbus_image_ready.rc | int != 0
+
+- name: The images in the registry
+  when: mainbus_image_ready.rc | int == 0
+  block:
+    # In memory only; the Secret's YAML as sops prints it.
+    - name: Read the registry account from its generated secret
+      ansible.builtin.command:
+        cmd: "{{ mainbus_image_account_cmd }}"
+      register: mainbus_image_secret
+      changed_when: false
+      no_log: true
+
+    - name: Keep the registry account
+      ansible.builtin.set_fact:
+        mainbus_image_account: "{{ (mainbus_image_secret.stdout | from_yaml).stringData }}"
+      no_log: true
+
+    # MainBus's own image, then the others the release file pins in the
+    # same registry (the CI job image, platform/ci-runners), one at a time.
+    - name: MainBus's own image
+      ansible.builtin.include_tasks: push.yml
+      vars:
+        mainbus_image_push:
+          what: MainBus's image
+          repository: "{{ mainbus_image_repository }}"
+          tag: "{{ mainbus_image_tag }}"
+          digest: "{{ mainbus_image_digest }}"
+          pin: mainbus.digest
+          build_cmd: "{{ mainbus_image_build_cmd }}"
+
+    - name: The release file's other images
+      ansible.builtin.include_tasks: push.yml
+      loop: "{{ mainbus_image_others }}"
+      loop_control:
+        loop_var: mainbus_image_push
+        label: "{{ mainbus_image_push.repository }}"
+
+    # Only now, with every image in the registry: the flux role keeps the
+    # images Flux runs (roles/flux/tasks/image.yml), so mainbus-ui and the CI
+    # runners keep running until here. The ConfigMap's label
+    # reconcile.fluxcd.io/watch makes kustomize-controller reconcile what
+    # reads it at once; Flux then rolls mainbus-ui, vpn-leavers and the CI
+    # runners.
+    - name: Read the images Flux runs now
+      ansible.builtin.command:
+        cmd: >-
+          {{ mainbus_image_kubectl }} --kubeconfig {{ mainbus_kubeconfig }} -n flux-system
+          get configmap mainbus-environment -o jsonpath={.data.{{ item.flux_key }}}
+      loop: "{{ mainbus_image_flux }}"
+      loop_control:
+        label: "{{ item.flux_key }}"
+      register: mainbus_image_live
+      changed_when: false
+
+    - name: Point Flux at the images in the registry
+      ansible.builtin.command:
+        cmd: >-
+          {{ mainbus_image_kubectl }} --kubeconfig {{ mainbus_kubeconfig }} -n flux-system
+          patch configmap mainbus-environment --type merge --field-manager {{ mainbus_image_field_manager }}
+          -p {{ {'data': {item.item.flux_key: item.item.reference}} | to_json | quote }}
+      loop: "{{ mainbus_image_live.results }}"
+      loop_control:
+        label: "{{ item.item.flux_key }}: {{ item.item.reference }}"
+      when: item.stdout != item.item.reference
+      changed_when: true

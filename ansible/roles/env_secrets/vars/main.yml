@@ -1,0 +1,94 @@
+---
+# The committed stand-in for the environment's age recipient in .sops.yaml,
+# replaced by the real public key when the key is generated.
+env_secrets_age_placeholder: PLACEHOLDER_AGE_RECIPIENT_{{ mainbus_environment }}
+
+# tasks/age_read.yml: what can be wrong with the age key and .sops.yaml, and
+# how to fix it (https://docs.hardstaq.com/mainbus/secrets.html).
+env_secrets_age_rule_problem: >-
+  {{ mainbus_sops_config }} needs exactly one creation rule whose
+  path_regex starts with ^clusters/{{ mainbus_environment }}/ (found
+  {{ env_secrets_sops_rules | length }}). Add one shaped like the other
+  environments' rules (https://docs.hardstaq.com/mainbus/secrets.html) with its age value set to
+  {{ env_secrets_age_placeholder }}.
+env_secrets_age_lost_problem: >-
+  The age key {{ mainbus_age_key }} is missing, but .sops.yaml already
+  encrypts clusters/{{ mainbus_environment }}/ to
+  {{ env_secrets_recipients | join(', ') }}. Restore the key from your
+  backup to that path (mode 0600) and run again. A new key cannot decrypt
+  the files already committed. Only if those secrets are abandoned: set
+  the rule's age value back to {{ env_secrets_age_placeholder }}, run
+  mainbus secrets-init, and re-create every *.sops.yaml under
+  clusters/{{ mainbus_environment }}/ (https://docs.hardstaq.com/mainbus/secrets.html).
+env_secrets_age_mismatch_problem: >-
+  {{ mainbus_age_key }} has public key {{ env_secrets_age_public.stdout | default('') }},
+  but .sops.yaml encrypts clusters/{{ mainbus_environment }}/ to
+  {{ env_secrets_recipients | join(', ') }}. Flux could not decrypt the
+  committed files with it. Restore the matching key from your backup.
+
+# tasks/records.yml: the environment's nodes that exist (its libvirt
+# domains with MainBus's metadata for it, as env_teardown selects them, and
+# the node addresses that answered on the SSH port), and the irreplaceable
+# files missing while they do.
+env_secrets_existing_nodes: >-
+  {{ (env_secrets_domain_xml.results | default([])
+      | selectattr('stdout', 'defined')
+      | selectattr('stdout', 'search', mainbus_vm_namespace)
+      | selectattr('stdout', 'search', '<mainbus:environment>' ~ mainbus_environment ~ '</mainbus:environment>')
+      | map(attribute='item') | list)
+     + (env_secrets_probe.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0)
+        | map(attribute='item') | list) }}
+# The backup store VM, which has its own metadata (not a node) and is never
+# removed by down or purge (stop only shuts it down). It accepts only the SSH key of its first boot, so
+# while it exists that key is needed too (store: true below), even with no
+# node left. This environment's store only (its <backup:installation>), not
+# another environment's under the same prefix.
+env_secrets_existing_store: >-
+  {{ env_secrets_domain_xml.results | default([])
+     | selectattr('stdout', 'defined')
+     | selectattr('stdout', 'search', mainbus_backup_store_vm_namespace | regex_escape)
+     | selectattr('stdout', 'search', mainbus_backup_store_vm_installation)
+     | map(attribute='item') | list }}
+# What exists, for the refusal: "nodes (...)", "the backup store (...)" or both.
+env_secrets_existing_machines: >-
+  {{ ((['nodes (' ~ env_secrets_existing_nodes | join(', ') ~ ')'] if env_secrets_existing_nodes else [])
+      + (['the backup store (' ~ env_secrets_existing_store | join(', ') ~ ')'] if env_secrets_existing_store else []))
+     | join(' and ') }}
+env_secrets_records:
+  - file: "{{ mainbus_ssh_key }}"
+    replaceable: "{{ env_secrets_allow_new_ssh_key | bool }}"
+    store: true
+    cost: >-
+      the nodes and the backup store accept only the old SSH key, so MainBus could no longer reach them
+      (without the backup, mainbus rebuild --node <node> brings each node back with a new key, one at a time;
+      the backup store gets the new public key in its /root/.ssh/authorized_keys by hand, through
+      virsh console).
+  - file: "{{ mainbus_secrets_dir }}/rke2-token"
+    replaceable: false
+    cost: >-
+      with a new RKE2 token no node can join the cluster again (while SSH works, a server still has it
+      in /var/lib/rancher/rke2/server/token).
+  - file: "{{ mainbus_ca_root_key }}"
+    replaceable: "{{ env_secrets_allow_new_ca | bool or env_secrets_ca_legacy | bool }}"
+    cost: >-
+      every client trusts the environment's root CA (browsers, the nodes, the API server, the pods), and a
+      new root would be a new CA: every workstation and device trusts it again (mainbus trust-ca) and every
+      certificate is re-issued. If the key is lost for good, run mainbus up once with
+      -e env_secrets_allow_new_ca=true and do exactly that.
+env_secrets_records_missing_items: >-
+  {{ (env_secrets_records if env_secrets_existing_nodes | length > 0
+      else (env_secrets_records | selectattr('store', 'defined') | list
+            if env_secrets_existing_store | length > 0 else []))
+     | rejectattr('replaceable') | rejectattr('file', 'file') | list }}
+env_secrets_records_missing: "{{ env_secrets_records_missing_items | map(attribute='file') | list }}"
+env_secrets_records_missing_cost: "{{ env_secrets_records_missing_items | map(attribute='cost') | list }}"
+
+# The migration from the in-cluster CA (ADR-0030, "Migration"): before the
+# root moved out of the cluster, `mainbus trust-ca` copied the cluster's CA to
+# mainbus-ca.crt. That copy, a certificate without the root's marker OU,
+# with no root key next to it, is today's CA and not a lost root: the first
+# mainbus up replaces it with the new root.
+env_secrets_ca_marker: Root CA outside the cluster
+env_secrets_ca_legacy: >-
+  {{ env_secrets_ca_subject.rc | default(1) == 0
+     and env_secrets_ca_subject.stdout is not search('OU *= *' ~ env_secrets_ca_marker) }}

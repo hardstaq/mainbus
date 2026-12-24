@@ -1,0 +1,9 @@
+---
+node_firewall_unit: "{{ node_firewall_unit_dir }}/mainbus-firewall.service"
+# What `systemctl enable` would create (WantedBy=sysinit.target).
+node_firewall_unit_wants: "{{ node_firewall_unit_dir }}/sysinit.target.wants/mainbus-firewall.service"
+node_firewall_rke2_dropin: "{{ node_firewall_unit_dir }}/rke2-server.service.d/50-mainbus-firewall.conf"
+# The transient timer and service systemd-run creates for the rollback.
+node_firewall_rollback_unit: mainbus-firewall-rollback
+# Removes the table whether it is there or not: nft's own idiom.
+node_firewall_remove_statement: add table inet mainbus; delete table inet mainbus

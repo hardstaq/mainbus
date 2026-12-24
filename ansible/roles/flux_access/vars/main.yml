@@ -1,0 +1,51 @@
+---
+# The judgement of one Git source (tasks/read.yml loops over
+# mainbus_flux_sources): flux_access_source, the source ({name, what, url,
+# ref, key, known_hosts, hint}), and flux_access_ls, its `git ls-remote <url>
+# <ref> <ref>^{}` result ("<sha>\t<ref>" per line). Tested by
+# tests/flux_access/judgements.yml.
+
+# Where the pinned host keys of each source are written for the check.
+flux_access_known_hosts_dir: "{{ mainbus_secrets_dir }}"
+flux_access_known_hosts_files:
+  flux-system: flux-known_hosts
+  mainbus-code: flux-code-known_hosts
+
+# The source's ref in full: refs/heads/<branch> or refs/tags/<tag> as
+# written; a bare name is a branch (flux_sync.ref: master).
+flux_access_full_ref: >-
+  {{ flux_access_source.ref if flux_access_source.ref is match('refs/')
+     else 'refs/heads/' ~ flux_access_source.ref }}
+flux_access_lines: "{{ (flux_access_ls.stdout | default('')).splitlines() | map('trim') | select | list }}"
+# Whether the ref is on the remote: it must equal one line's ref. A
+# substring or pattern test took refs/heads/mastery for refs/heads/master,
+# and git's own matching is by the tail (refs/heads/x/refs/heads/master).
+flux_access_ref_on_remote: >-
+  {{ flux_access_full_ref in (flux_access_lines | map('regex_replace', '^\S+\s+', '') | list) }}
+# The commit Flux reads: for an annotated tag the commit it points to, the
+# peeled line <ref>^{}; for a branch or a lightweight tag its own line.
+flux_access_peeled_shas: >-
+  {{ flux_access_lines | select('match', '^\S+\s+' ~ ((flux_access_full_ref ~ '^{}') | regex_escape) ~ '$')
+     | map('regex_replace', '\s.*$', '') | list }}
+flux_access_own_shas: >-
+  {{ flux_access_lines | select('match', '^\S+\s+' ~ (flux_access_full_ref | regex_escape) ~ '$')
+     | map('regex_replace', '\s.*$', '') | list }}
+flux_access_sha: >-
+  {{ (flux_access_peeled_shas + flux_access_own_shas) | first | default('', true)
+     if flux_access_ref_on_remote | bool else '' }}
+
+# What tasks/read.yml reports for the source: empty, or what is wrong.
+flux_access_source_problem: >-
+  {{ flux_access_denied_problem if flux_access_ls.rc | default(1) != 0
+     else flux_access_ref_problem if not flux_access_ref_on_remote | bool
+     else '' }}
+flux_access_denied_problem: >-
+  Flux cannot read {{ flux_access_source.url }} with its deploy key
+  {{- '' if flux_access_source.name == 'flux-system' else ' for the code (' ~ flux_access_source.key ~ ')' }}
+  ({{ flux_access_ls.stderr | default('') | trim }}).
+  Add it once, read-only: {{ flux_access_source.hint }}
+  and run again.
+flux_access_ref_problem: >-
+  {{ flux_access_source.ref }} is not on the remote
+  {{- '' if flux_access_source.name == 'flux-system' else ' ' ~ flux_access_source.url ~ ' (the code)' }}.
+  Flux syncs what is pushed, not the local checkout: push it first.

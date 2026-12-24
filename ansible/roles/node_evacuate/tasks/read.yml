@@ -1,0 +1,15 @@
+---
+# Every object the plan needs, in one read (vars/main.yml,
+# node_evacuate_objects).
+- name: Read the pods, ReplicaSets, Deployments, StatefulSets and claims
+  ansible.builtin.command:
+    cmd: >-
+      {{ node_evacuate_kubectl }} get pods,replicasets,deployments,statefulsets,persistentvolumeclaims
+      --all-namespaces -o json
+  delegate_to: "{{ node_evacuate_delegate }}"
+  register: node_evacuate_read_cmd
+  # Retried only for the VIP moving between servers mid-call.
+  until: node_evacuate_read_cmd.rc == 0
+  retries: 3
+  delay: 10
+  changed_when: false

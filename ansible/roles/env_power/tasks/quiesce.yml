@@ -1,0 +1,88 @@
+---
+# Before `stop` powers the VMs off, after the platform database is
+# hibernated (tasks/hibernate.yml): stop what uses Longhorn volumes, so no
+# volume is attached when systemd shuts a node down. With volumes attached,
+# systemd stops every container at once, Longhorn's instance-manager (the
+# iSCSI target of the v1 engine) with them, and the ext4 filesystems on
+# those iSCSI devices are unmounted last, after the network is gone: a
+# node can hang for half an hour in "Syncing filesystems and block
+# devices", or log aborted journals
+# (https://docs.hardstaq.com/mainbus/local-environment.html#a-vm-that-does-not-power-off).
+# `maintain` is safe for the same reason
+# this is: the pods stop and the volumes detach while every replica is
+# still reachable.
+#
+# 1. Cordon every node not cordoned yet, marked with
+#    env_power_cordon_annotation so `start` uncordons only those
+#    (tasks/wake.yml). One merge patch each sets both.
+# 2. Delete every running pod that mounts a claim and has a controller.
+#    The controller recreates it, Pending on the cordoned nodes, so nothing
+#    attaches again; `start` uncordons and it is scheduled. Deleted, not
+#    evicted: PodDisruptionBudgets do not matter when every node goes down.
+#    Left running, named in a warning: a pod without a controller (it would
+#    not come back) and a CloudNativePG instance the hibernation did not
+#    stop (vars/main.yml, env_power_claim_pods_text).
+# 3. Wait until every Longhorn volume but theirs is detached.
+#
+# Like hibernate.yml nothing here fails the run: on any problem it warns
+# and the VMs are shut down anyway (the wait in tasks/shutdown.yml then
+# catches a node that hangs).
+
+- name: Read the nodes
+  ansible.builtin.command:
+    cmd: "{{ env_power_kubectl }} --request-timeout=10s get nodes -o json"
+  register: env_power_quiesce_nodes_cmd
+  changed_when: false
+  failed_when: false
+
+- name: Stop what uses Longhorn volumes
+  when: env_power_quiesce_nodes_cmd.rc == 0
+  block:
+    - name: Cordon the nodes, marked for start
+      ansible.builtin.command:
+        cmd: >-
+          {{ env_power_kubectl }} --request-timeout=30s patch node {{ item }} --type=merge
+          --field-manager={{ env_power_field_manager }}
+          -p '{"spec": {"unschedulable": true},
+          "metadata": {"annotations": {"{{ env_power_cordon_annotation }}": "stop"}}}'
+      loop: "{{ env_power_cordon }}"
+      register: env_power_cordon_cmd
+      changed_when: env_power_cordon_cmd.rc == 0
+      failed_when: false
+
+    - name: Read the pods
+      ansible.builtin.command:
+        cmd: "{{ env_power_kubectl }} --request-timeout=30s get pods --all-namespaces -o json"
+      register: env_power_quiesce_pods_cmd
+      changed_when: false
+      failed_when: false
+
+    # None when the pods could not be read (vars/main.yml).
+    - name: Delete the pods that mount a claim
+      ansible.builtin.command:
+        cmd: >-
+          {{ env_power_kubectl }} --request-timeout=30s -n {{ item.split('/')[0] }}
+          delete pod {{ item.split('/')[1] }} --wait=false --ignore-not-found
+      loop: "{{ env_power_quiesce_delete }}"
+      register: env_power_delete_cmd
+      changed_when: env_power_delete_cmd.rc == 0
+      failed_when: false
+
+    # A cluster without Longhorn's CRD (before Flux deployed it) has no
+    # volume to wait for, and the volumes of the pods left running stay
+    # attached (env_power_detach_done). A node that could not be cordoned
+    # gets its deleted pods back, attached again: the wait then runs out and
+    # the warning names them (rare, and the other nodes still detach theirs).
+    - name: Wait until every Longhorn volume is detached
+      ansible.builtin.command:
+        cmd: "{{ env_power_kubectl }} --request-timeout=10s get volumes.longhorn.io --all-namespaces -o json"
+      register: env_power_quiesce_volumes_cmd
+      until: env_power_detach_done | bool
+      retries: "{{ (env_power_detach_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      changed_when: false
+      failed_when: false
+
+- name: Say how stopping the volume users went
+  ansible.builtin.debug:
+    msg: "{{ env_power_quiesce_summary }}"

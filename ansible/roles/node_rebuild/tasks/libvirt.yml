@@ -1,0 +1,85 @@
+---
+# `mainbus rebuild`, the provider seam on libvirt (tasks/main.yml includes
+# <mainbus_provider>.yml at each of its phases, node_rebuild_phase): the VM
+# through libvirt, never the node itself. playbooks/rebuild.yml then creates
+# the VM again with libvirt_vm. tasks/hcloud.yml is the same seam on Hetzner
+# Cloud.
+#   check   step 1, before any change: libvirt reads the domain, which is
+#           MainBus's for this environment, or gone
+#   off     step 4: the VM off
+#   remove  step 7: the VM and all of its disks
+
+- name: Read the libvirt domain, before any change
+  when: node_rebuild_phase == 'check'
+  block:
+    - name: Read the domain of {{ node_rebuild_node }}
+      ansible.builtin.command:
+        cmd: "{{ node_rebuild_virsh }} dumpxml {{ node_rebuild_node }}"
+      register: node_rebuild_dumpxml
+      changed_when: false
+      failed_when: false
+
+    # Kept under its own name: a later phase skips the task above, and a
+    # skipped task registers too.
+    - name: Keep what libvirt said of the domain
+      ansible.builtin.set_fact:
+        node_rebuild_domain: "{{ node_rebuild_dumpxml }}"
+
+    # Gone already (removed by hand, or an earlier run stopped after
+    # undefine) is fine, and only libvirt's "Domain not found" says so: any
+    # other failure (libvirt not answering) may hide a running VM whose
+    # kubelet would register the Node again, so below rc != 0 means not
+    # found.
+    - name: Check that libvirt could read the domain of {{ node_rebuild_node }}
+      ansible.builtin.assert:
+        that: >-
+          node_rebuild_domain.rc == 0
+          or 'domain not found' in node_rebuild_domain.stderr | lower
+        fail_msg: >-
+          Cannot read the domain {{ node_rebuild_node }} at {{ mainbus_libvirt_uri }}
+          ({{ node_rebuild_domain.stderr | trim }}); refusing to remove a node whose VM may still run.
+        quiet: true
+
+    # A domain of that name that MainBus did not create for this environment
+    # is not touched (as in env_teardown).
+    - name: Check that the domain is MainBus's for this environment
+      ansible.builtin.assert:
+        that: >-
+          node_rebuild_domain.rc != 0
+          or (node_rebuild_domain.stdout is search(mainbus_vm_namespace)
+              and node_rebuild_domain.stdout
+                  is search('<mainbus:environment>' ~ mainbus_environment ~ '</mainbus:environment>'))
+        fail_msg: >-
+          Domain {{ node_rebuild_node }} at {{ mainbus_libvirt_uri }} has no MainBus metadata for environment
+          {{ mainbus_environment }}; refusing to destroy it.
+        quiet: true
+
+- name: Power off {{ node_rebuild_node }}
+  ansible.builtin.command:
+    cmd: "{{ node_rebuild_virsh }} destroy {{ node_rebuild_node }}"
+  register: node_rebuild_destroy
+  changed_when: node_rebuild_destroy.rc == 0
+  failed_when: node_rebuild_destroy.rc != 0 and 'not running' not in node_rebuild_destroy.stderr
+  when: node_rebuild_phase == 'off' and node_rebuild_domain.rc == 0
+
+# A node created before the images disk existed has none, which is fine: not
+# found. playbooks/rebuild.yml then creates them again with libvirt_vm, as
+# `mainbus up` does, the images disk included: this is how such a node gets
+# one.
+- name: Remove the VM and its disks
+  when: node_rebuild_phase == 'remove'
+  block:
+    - name: Undefine {{ node_rebuild_node }}
+      ansible.builtin.command:
+        cmd: "{{ node_rebuild_virsh }} undefine {{ node_rebuild_node }}"
+      changed_when: true
+      when: node_rebuild_domain.rc == 0
+
+    - name: Delete the disks of {{ node_rebuild_node }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ node_rebuild_virsh }} vol-delete --pool {{ mainbus_pool.name }} {{ node_rebuild_node }}-{{ item }}.qcow2
+      loop: "{{ mainbus_node_volume_kinds }}"
+      register: node_rebuild_vol
+      changed_when: node_rebuild_vol.rc == 0
+      failed_when: node_rebuild_vol.rc != 0 and 'not found' not in node_rebuild_vol.stderr | lower

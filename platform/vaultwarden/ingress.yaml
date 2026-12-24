@@ -1,0 +1,35 @@
+---
+# https://pass.<domain>: the web vault, the API the Bitwarden clients
+# use, the admin panel at /admin and the WebSocket notifications at
+# /notifications/hub. Traefik proxies the WebSocket upgrade as is. The host
+# must match DOMAIN in deployment.yaml; mainbus test checks it. The
+# certificate is declared in certificate/ and applied before the pod, which
+# mounts its ca.crt (the trust in authentik).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vaultwarden
+  namespace: mainbus-vaultwarden
+  labels:
+    app.kubernetes.io/name: vaultwarden
+    app.kubernetes.io/part-of: vaultwarden
+  annotations:
+    # exposure.vaultwarden in environment.yml (ADR-0026): vpn, or websecure,vpn.
+    traefik.ingress.kubernetes.io/router.entrypoints: ${vaultwarden_entrypoints}
+spec:
+  ingressClassName: traefik
+  tls:
+    - secretName: vaultwarden-tls
+      hosts:
+        - ${vaultwarden_host}
+  rules:
+    - host: ${vaultwarden_host}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: vaultwarden
+                port:
+                  name: http

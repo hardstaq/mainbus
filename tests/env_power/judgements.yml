@@ -1,0 +1,731 @@
+---
+# Offline checks of what `mainbus start` judges before it finishes
+# (ansible/roles/env_power/vars/main.yml): the nodes and the Longhorn volumes
+# with node_maintenance's judgements, CloudNativePG cluster mainbus-db/platform
+# and the Flux Kustomizations. Fixtures shaped like files/start-state.sh's
+# output (kubectl get -o json of each, null when it could not be read) in,
+# the summary or the timeout message out. Also the hibernation state `stop`
+# and `start` read. Run by `mainbus test` with the libvirt sample's inventory; needs no
+# cluster.
+- name: Judgements of stop and start
+  hosts: localhost
+  gather_facts: false
+  # In this order: env_power's vars outrank node_maintenance's, as its role
+  # vars outrank start.yml's vars_files.
+  vars_files:
+    - ../../ansible/roles/node_maintenance/vars/main.yml
+    - ../../ansible/roles/env_power/defaults/main.yml
+    - ../../ansible/roles/env_power/vars/main.yml
+  vars:
+    # As the block in env_power's tasks/wake.yml hands them to
+    # node_maintenance's judgements (node_maintenance_node by set_fact below:
+    # node_maintenance's vars outrank play vars); validate.py checks they are
+    # the same.
+    node_maintenance_nodes_cmd: {stdout: "{{ env_power_nodes_json }}"}
+    node_maintenance_volumes_cmd: {stdout: "{{ env_power_volumes_json }}"}
+    ready: [{type: Ready, status: "True"}]
+    node: "{{ groups['rke2_servers'][0] }}"
+    nodes_ok:
+      items:
+        - {metadata: {name: "{{ groups['rke2_servers'][0] }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        - {metadata: {name: "{{ groups['rke2_servers'][1] }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        - {metadata: {name: "{{ groups['rke2_servers'][2] }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+    volumes_ok:
+      items:
+        - {metadata: {namespace: longhorn-system, name: pvc-a}, status: {robustness: healthy}}
+        - {metadata: {namespace: longhorn-system, name: pvc-b}, status: {robustness: unknown}}
+    cnpg_ready:
+      metadata:
+        name: platform
+        namespace: mainbus-db
+        annotations: {kustomize.toolkit.fluxcd.io/prune: disabled}
+      spec: {instances: 3}
+      status: {phase: Cluster in healthy state, instances: 3, readyInstances: 3, conditions: "{{ ready }}"}
+    ks_ok:
+      items:
+        - {metadata: {namespace: flux-system, name: cnpg}, status: {conditions: "{{ ready }}"}}
+        - {metadata: {namespace: flux-system, name: db}, status: {conditions: "{{ ready }}"}}
+    # Pods as kubectl get pods prints them. When this start booted the VMs
+    # (env_power_fresh_after set), only a pod Ready since then counts.
+    after_boot: "2026-11-06T03:03:30Z"
+    before_stop: "2026-11-06T02:40:00Z"
+    ready_after_boot: [{type: Ready, status: "True", lastTransitionTime: "{{ after_boot }}"}]
+    ready_before_stop: [{type: Ready, status: "True", lastTransitionTime: "{{ before_stop }}"}]
+    pods_ok:
+      items:
+        - metadata: {namespace: mainbus-authentik, name: authentik-server-7c9d-x2v4q}
+          status: {phase: Running, conditions: "{{ ready_after_boot }}"}
+        - metadata: {namespace: mainbus-db, name: platform-1}
+          status: {phase: Running, conditions: "{{ ready_after_boot }}"}
+    healthy:
+      nodes: "{{ nodes_ok }}"
+      volumes: "{{ volumes_ok }}"
+      cnpg: "{{ cnpg_ready }}"
+      kustomizations: "{{ ks_ok }}"
+      pods: "{{ pods_ok }}"
+  tasks:
+    - name: The node the judgements work on
+      ansible.builtin.set_fact:
+        node_maintenance_node: "{{ env_power_node }}"
+
+    - name: A healthy cluster has no problems and says so
+      ansible.builtin.assert:
+        that:
+          - env_power_start_problems == []
+          - env_power_start_summary == expected
+        fail_msg: "{{ env_power_start_problems }} / {{ env_power_start_summary }}"
+        quiet: true
+      vars:
+        env_power_cluster_cmd: {stdout: "{{ healthy | to_json }}"}
+        expected: >-
+          3 nodes Ready, no Longhorn volume degraded or faulted, CloudNativePG
+          cluster mainbus-db/platform Ready with 3 of 3 instances, 2 Flux
+          Kustomizations Ready, 2 pods Ready
+
+    - name: Everything that is still missing, and the timeout message naming it
+      ansible.builtin.assert:
+        that:
+          - env_power_start_problems == expected
+          - env_power_start_timeout_message == message
+        fail_msg: "{{ env_power_start_problems }} / {{ env_power_start_timeout_message }}"
+        quiet: true
+      vars:
+        sick:
+          nodes:
+            items:
+              - "{{ nodes_ok['items'][0] }}"
+              - "{{ nodes_ok['items'][1] }}"
+              - {metadata: {name: "{{ groups['rke2_servers'][2] }}"}, spec: {},
+                 status: {conditions: [{type: Ready, status: "Unknown"}]}}
+          volumes:
+            items:
+              - "{{ volumes_ok['items'][0] }}"
+              - {metadata: {namespace: longhorn-system, name: pvc-c}, status: {robustness: degraded}}
+          cnpg:
+            metadata: {name: platform, namespace: mainbus-db, annotations: {cnpg.io/hibernation: "on"}}
+            status: {phase: Cluster in healthy state, conditions: [{type: Ready, status: "False"}]}
+          kustomizations:
+            items:
+              - "{{ ks_ok['items'][0] }}"
+              - {metadata: {namespace: flux-system, name: authentik},
+                 status: {conditions: [{type: Ready, status: "False",
+                                        message: "health check failed; timeout\nwaiting for: [Deployment]"}]}}
+              - {metadata: {namespace: flux-system, name: vaultwarden}, status: {}}
+          pods: "{{ pods_ok }}"
+        env_power_cluster_cmd: {stdout: "{{ sick | to_json }}"}
+        expected:
+          - node {{ groups['rke2_servers'][2] }} is not Ready
+          - Longhorn volume longhorn-system/pvc-c is degraded
+          - CloudNativePG cluster mainbus-db/platform is still hibernated (cnpg.io/hibernation=on)
+          - >-
+            Flux Kustomization flux-system/authentik is not Ready: health check failed,
+            timeout waiting for: [Deployment]
+          - "Flux Kustomization flux-system/vaultwarden is not Ready: no Ready condition yet"
+        message: >-
+          The cluster is not healthy {{ env_power_healthy_timeout }} s after
+          the VMs started. Still missing: {{ expected | join('; ') }}. `mainbus
+          start` again waits again (https://docs.hardstaq.com/mainbus/local-environment.html#stop-and-start).
+
+    # The lab: a push added alerting_receiver, which the
+    # ConfigMap lacked; start now adds what the checkout knows, and the
+    # message says what to do about a variable it does not.
+    - name: A variable Flux cannot substitute, and the timeout message saying what to do
+      ansible.builtin.assert:
+        that:
+          - env_power_flux_unset == 'flux-system/platform'
+          - env_power_start_timeout_message == message
+        fail_msg: "{{ env_power_flux_unset }} / {{ env_power_start_timeout_message }}"
+        quiet: true
+      vars:
+        strict: >-
+          Platform reconciliation failed: var substitution failed for 'platform':
+          YAMLToJSON: variable not set (strict mode): "alerting_receiver"
+        unset_ks:
+          items:
+            - "{{ ks_ok['items'][0] }}"
+            - {metadata: {namespace: flux-system, name: platform},
+               status: {conditions: [{type: Ready, status: "False", message: "{{ strict }}"}]}}
+        env_power_cluster_cmd: {stdout: "{{ healthy | combine({'kustomizations': unset_ks}) | to_json }}"}
+        message: >-
+          The cluster is not healthy {{ env_power_healthy_timeout }} s after
+          the VMs started. Still missing: Flux Kustomization flux-system/platform is not Ready:
+          {{ strict }}. Flux cannot substitute a variable in flux-system/platform (variable not set):
+          flux-system/mainbus-environment lacks a key that this checkout does not know either.
+          Bring the checkout to the code Flux runs, then `mainbus up -e {{ mainbus_environment }}`
+          (https://docs.hardstaq.com/mainbus/environments.html#how-the-shared-code-reads-it).
+          `mainbus start` again waits again
+          (https://docs.hardstaq.com/mainbus/local-environment.html#stop-and-start).
+
+    # The same Kustomization when environment.yml had problems: start added
+    # no key (the flux role's tasks/missing.yml), so the checkout may know
+    # the variable and the fix is environment.yml, not the checkout.
+    - name: A variable Flux cannot substitute after environment.yml had problems
+      ansible.builtin.assert:
+        that:
+          - env_power_flux_unset == 'flux-system/platform'
+          - env_power_start_timeout_message == message
+        fail_msg: "{{ env_power_flux_unset }} / {{ env_power_start_timeout_message }}"
+        quiet: true
+      vars:
+        strict: >-
+          Platform reconciliation failed: var substitution failed for 'platform':
+          YAMLToJSON: variable not set (strict mode): "alerting_receiver"
+        unset_ks:
+          items:
+            - "{{ ks_ok['items'][0] }}"
+            - {metadata: {namespace: flux-system, name: platform},
+               status: {conditions: [{type: Ready, status: "False", message: "{{ strict }}"}]}}
+        env_power_cluster_cmd: {stdout: "{{ healthy | combine({'kustomizations': unset_ks}) | to_json }}"}
+        flux_missing_env_problems:
+          - environment.yml lacks forgejo.volume_gib.
+        message: >-
+          The cluster is not healthy {{ env_power_healthy_timeout }} s after
+          the VMs started. Still missing: Flux Kustomization flux-system/platform is not Ready:
+          {{ strict }}. Flux cannot substitute a variable in flux-system/platform (variable not set):
+          environment.yml has problems, so start added no key flux-system/mainbus-environment lacks:
+          environment.yml lacks forgejo.volume_gib. Fix environment.yml, then
+          `mainbus up -e {{ mainbus_environment }}`
+          (https://docs.hardstaq.com/mainbus/environments.html#how-the-shared-code-reads-it).
+          `mainbus start` again waits again
+          (https://docs.hardstaq.com/mainbus/local-environment.html#stop-and-start).
+
+    - name: A database that is awake but not Ready yet
+      ansible.builtin.assert:
+        that:
+          - env_power_start_problems == [expected]
+        fail_msg: "{{ env_power_start_problems }}"
+        quiet: true
+      vars:
+        expected: CloudNativePG cluster mainbus-db/platform is not Ready (Setting up primary)
+        starting:
+          metadata: {name: platform, namespace: mainbus-db}
+          status: {phase: Setting up primary}
+        env_power_cluster_cmd: {stdout: "{{ healthy | combine({'cnpg': starting}) | to_json }}"}
+
+    - name: Nothing could be read (the API does not answer)
+      ansible.builtin.assert:
+        that:
+          - env_power_start_problems == expected
+        fail_msg: "{{ env_power_start_problems }}"
+        quiet: true
+      vars:
+        env_power_cluster_cmd:
+          stdout: '{"nodes": null, "volumes": null, "cnpg": null, "kustomizations": null, "pods": null}'
+        expected:
+          - could not read the nodes
+          - could not read the Longhorn volumes
+          - could not read CloudNativePG cluster mainbus-db/platform
+          - could not read the Flux Kustomizations
+          - could not read the pods
+
+    # As seen on a real start: `mainbus start` returned 99 s after it began,
+    # reading every condition as `mainbus stop` had left it. The Cluster, the
+    # Kustomizations and most pods still said Ready from before the shutdown
+    # (nothing had re-evaluated them yet), while pods failed with
+    # CreateContainerConfigError and the web hosts answered 503 for about 4
+    # more minutes. After a boot, only a pod Ready since the start counts;
+    # finished pods (a Job's) are not judged.
+    - name: Status left from before the stop is not health
+      ansible.builtin.assert:
+        that:
+          - env_power_start_problems == [expected]
+        fail_msg: "{{ env_power_start_problems }}"
+        quiet: true
+      vars:
+        env_power_fresh_after: "2026-11-06T03:01:00Z"
+        stale_pods:
+          items:
+            - metadata: {namespace: mainbus-authentik, name: authentik-server-7c9d-x2v4q}
+              status: {phase: Running, conditions: "{{ ready_before_stop }}"}
+            - metadata: {namespace: mainbus-forge, name: forgejo-5f6b-8kq2n}
+              status:
+                phase: Pending
+                conditions: [{type: Ready, status: "False", lastTransitionTime: "{{ after_boot }}"}]
+                containerStatuses:
+                  - name: forgejo
+                    ready: false
+                    state:
+                      waiting:
+                        reason: CreateContainerConfigError
+                        message: services have not yet been read at least once
+            - "{{ pods_ok['items'][1] }}"
+            - metadata: {namespace: mainbus-authentik, name: authentik-migrate-1}
+              status: {phase: Succeeded, conditions: [{type: Ready, status: "False"}]}
+        env_power_cluster_cmd: {stdout: "{{ healthy | combine({'pods': stale_pods}) | to_json }}"}
+        expected: >-
+          2 pods not Ready since the start: mainbus-authentik/authentik-server-7c9d-x2v4q (Ready
+          from before the start), mainbus-forge/forgejo-5f6b-8kq2n (not Ready)
+
+    - name: On VMs that already ran, Ready from before counts
+      ansible.builtin.assert:
+        that:
+          - env_power_start_problems == []
+        fail_msg: "{{ env_power_start_problems }}"
+        quiet: true
+      vars:
+        env_power_fresh_after: ""
+        old_pods:
+          items:
+            - metadata: {namespace: mainbus-authentik, name: authentik-server-7c9d-x2v4q}
+              status: {phase: Running, conditions: "{{ ready_before_stop }}"}
+        env_power_cluster_cmd: {stdout: "{{ healthy | combine({'pods': old_pods}) | to_json }}"}
+
+    # The lab: node-2 hung in its shutdown, `virsh
+    # destroy`, then a `mainbus start` that booted node-2 alone while node-1
+    # and node-3 ran on. A start that boots only some VMs judges by that
+    # boot only the nodes it booted and the pods on them: a node it booted
+    # must have reported (the kubelet posts its Ready condition, with a new
+    # lastHeartbeatTime, as soon as it runs), and the Ready its Node object
+    # kept from before is not that; a pod on it must be Ready since the
+    # boot. Pods on the nodes that ran on never stopped, and their Ready is
+    # the kubelet's live answer, even from before the start.
+    - name: A start that booted some VMs judges only those nodes and their pods by the boot
+      ansible.builtin.assert:
+        that:
+          - env_power_start_problems == expected
+        fail_msg: "{{ env_power_start_problems }}"
+        quiet: true
+      vars:
+        env_power_fresh_after: "2026-11-06T03:01:00Z"
+        env_power_booted_nodes: ["{{ groups['rke2_servers'][1] }}", "{{ groups['rke2_servers'][2] }}"]
+        reported_before: [{type: Ready, status: "True", lastHeartbeatTime: "{{ before_stop }}",
+                           lastTransitionTime: "{{ before_stop }}"}]
+        reported_after: [{type: Ready, status: "True", lastHeartbeatTime: "{{ after_boot }}",
+                          lastTransitionTime: "{{ before_stop }}"}]
+        partial:
+          nodes:
+            items:
+              # Ran on: its Ready from before counts.
+              - metadata: {name: "{{ groups['rke2_servers'][0] }}"}
+                spec: {}
+                status: {conditions: "{{ reported_before }}"}
+              # Booted, its kubelet not running yet: the Node says Ready from before the stop.
+              - metadata: {name: "{{ groups['rke2_servers'][1] }}"}
+                spec: {}
+                status: {conditions: "{{ reported_before }}"}
+              # Booted and reported since (Ready never went False: only the heartbeat is new).
+              - metadata: {name: "{{ groups['rke2_servers'][2] }}"}
+                spec: {}
+                status: {conditions: "{{ reported_after }}"}
+          pods:
+            items:
+              - metadata: {namespace: mainbus-authentik, name: authentik-server-7c9d-x2v4q}
+                spec: {nodeName: "{{ groups['rke2_servers'][0] }}"}
+                status: {phase: Running, conditions: "{{ ready_before_stop }}"}
+              - metadata: {namespace: mainbus-db, name: platform-2}
+                spec: {nodeName: "{{ groups['rke2_servers'][1] }}"}
+                status: {phase: Running, conditions: "{{ ready_before_stop }}"}
+              - metadata: {namespace: mainbus-db, name: platform-3}
+                spec: {nodeName: "{{ groups['rke2_servers'][2] }}"}
+                status: {phase: Running, conditions: "{{ ready_after_boot }}"}
+        env_power_cluster_cmd: {stdout: "{{ healthy | combine(partial) | to_json }}"}
+        expected:
+          - >-
+            node {{ groups['rke2_servers'][1] }} has not reported since the start (its Ready is from before
+            the start)
+          - "1 pods not Ready since the start: mainbus-db/platform-2 (Ready from before the start)"
+
+    # The start task's results (tasks/main.yml, community.libvirt.virt in a
+    # loop): changed for each domain it started. The backup store's domain
+    # is no node.
+    - name: The nodes a start booted, from its start task
+      ansible.builtin.assert:
+        that:
+          - env_power_started_nodes == [groups['rke2_servers'][1]]
+        fail_msg: "{{ env_power_started_nodes }}"
+        quiet: true
+      vars:
+        env_power_started:
+          results:
+            - {item: "{{ groups['rke2_servers'][0] }}", changed: false}
+            - {item: "{{ groups['rke2_servers'][1] }}", changed: true}
+            - {item: "{{ groups['backup_store'][0] }}", changed: true}
+
+    - name: A node the start booted that is not in the cluster
+      ansible.builtin.assert:
+        that:
+          - env_power_start_problems == [expected]
+        fail_msg: "{{ env_power_start_problems }}"
+        quiet: true
+      vars:
+        env_power_fresh_after: "2026-11-06T03:01:00Z"
+        env_power_booted_nodes: [mainbus-node-9]
+        env_power_cluster_cmd: {stdout: "{{ healthy | to_json }}"}
+        expected: node mainbus-node-9 was booted by this start and is not in the cluster
+
+    - name: A long list of pods is cut short
+      ansible.builtin.assert:
+        that:
+          - env_power_start_problems == [expected]
+        fail_msg: "{{ env_power_start_problems }}"
+        quiet: true
+      vars:
+        many_json: >-
+          [{% for i in range(12) %}{"metadata": {"namespace": "ns", "name": "p{{ i }}"},
+          "status": {"phase": "Pending"}}{{ ',' if not loop.last }}{% endfor %}]
+        env_power_cluster_cmd: {stdout: "{{ healthy | combine({'pods': {'items': many_json | from_json}}) | to_json }}"}
+        expected: >-
+          12 pods not Ready since the start: ns/p0 (not Ready), ns/p1 (not Ready), ns/p2 (not
+          Ready), ns/p3 (not Ready), ns/p4 (not Ready), ns/p5 (not Ready), ns/p6 (not Ready),
+          ns/p7 (not Ready), ns/p8 (not Ready), ns/p9 (not Ready) and 2 more
+
+    # As seen on a real start: cnpg.io/hibernation=on just set (as a `mainbus
+    # stop` interrupted leaves it), then `mainbus start` removed it and returned
+    # in 7 s calling the Cluster Ready while an instance pod was Terminating;
+    # the operator failed over and the Cluster was healthy 3.5 min later.
+    # Awake means the annotation gone, the operator's cnpg.io/hibernation
+    # condition not True, every instance ready and no pod terminating.
+    - name: A Cluster just woken from a hibernation in progress
+      ansible.builtin.assert:
+        that:
+          - env_power_start_problems == expected
+        fail_msg: "{{ env_power_start_problems }}"
+        quiet: true
+      vars:
+        waking:
+          metadata: {name: platform, namespace: mainbus-db}
+          spec: {instances: 3}
+          status:
+            phase: Cluster in healthy state
+            instances: 3
+            readyInstances: 3
+            conditions:
+              - {type: Ready, status: "True"}
+              - {type: cnpg.io/hibernation, status: "True", reason: Hibernated}
+        terminating:
+          items:
+            - "{{ pods_ok['items'][0] }}"
+            - metadata: {namespace: mainbus-db, name: platform-2, deletionTimestamp: "2026-11-06T02:51:10Z"}
+              status: {phase: Running, conditions: "{{ ready_after_boot }}"}
+        env_power_cluster_cmd: {stdout: "{{ healthy | combine({'cnpg': waking, 'pods': terminating}) | to_json }}"}
+        expected:
+          - CloudNativePG cluster mainbus-db/platform is still hibernating (the operator has not woken it yet)
+          - "1 pods not Ready since the start: mainbus-db/platform-2 (terminating)"
+
+    - name: A Cluster awake but short of instances
+      ansible.builtin.assert:
+        that:
+          - env_power_start_problems == [expected]
+        fail_msg: "{{ env_power_start_problems }}"
+        quiet: true
+      vars:
+        short:
+          metadata: {name: platform, namespace: mainbus-db}
+          spec: {instances: 3}
+          status: {phase: Cluster in healthy state, instances: 3, readyInstances: 2, conditions: "{{ ready }}"}
+        env_power_cluster_cmd: {stdout: "{{ healthy | combine({'cnpg': short}) | to_json }}"}
+        expected: CloudNativePG cluster mainbus-db/platform has 2 of 3 instances ready
+
+    - name: Hibernated or not, as stop and start read the Cluster
+      ansible.builtin.assert:
+        that:
+          - (env_power_cnpg_hibernated | bool) == item.hibernated
+        fail_msg: "{{ item | to_json }}"
+        quiet: true
+      vars:
+        env_power_cnpg_cmd: {stdout: "{{ item.cluster | to_json if item.cluster else '' }}"}
+      loop:
+        - {cluster: {metadata: {annotations: {cnpg.io/hibernation: "on"}}}, hibernated: true}
+        - {cluster: {metadata: {annotations: {cnpg.io/hibernation: "off"}}}, hibernated: false}
+        - {cluster: {metadata: {annotations: {kustomize.toolkit.fluxcd.io/prune: disabled}}}, hibernated: false}
+        - {cluster: {metadata: {}}, hibernated: false}
+        - {cluster: null, hibernated: false}
+
+    # The other half of the preflight's stopped check (tasks/not_hibernated.yml):
+    # a `mainbus stop` interrupted after the hibernation and before the ACPI
+    # shutdown leaves every VM running and the database hibernated, which
+    # domstate alone passes. Read only when the API answers (rc 0); a Cluster
+    # that does not exist yet (empty stdout) or could not be read passes.
+    - name: Up, maintain and rebuild refuse a hibernated platform database
+      ansible.builtin.assert:
+        that:
+          - (env_power_up_hibernated_refusal == '') == (not item.refused)
+          - >-
+            not item.refused
+            or env_power_up_hibernated_refusal is search('^The platform database is hibernated[:] run mainbus start')
+          - not item.refused or env_power_up_hibernated_refusal is search('mainbus-db/platform')
+        fail_msg: "{{ item | to_json }}: {{ env_power_up_hibernated_refusal }}"
+        quiet: true
+      vars:
+        env_power_cnpg_cmd: {rc: "{{ item.rc }}", stdout: "{{ item.cluster | to_json if item.cluster else '' }}"}
+      loop:
+        - {rc: 0, cluster: {metadata: {annotations: {cnpg.io/hibernation: "on"}}}, refused: true}
+        - {rc: 0, cluster: {metadata: {annotations: {cnpg.io/hibernation: "off"}}}, refused: false}
+        - {rc: 0, cluster: {metadata: {}}, refused: false}
+        - {rc: 0, cluster: null, refused: false}
+        - {rc: 1, cluster: null, refused: false}
+
+    # What the preflight of `up` reads (tasks/not_stopped.yml): `virsh domstate --reason`
+    # of each domain env_teardown selects, registered by the command module in
+    # a loop (stdout without the trailing blank line virsh prints). Captured
+    # from the local lab: "running (booted)" and the error of a domain that is
+    # gone. The shut-off lines follow the same "<state> (<reason>)" shape with
+    # libvirt's reasons (shutdown for the ACPI shutdown of `mainbus stop`); not
+    # captured, since no domain was shut off to read. Only the state before
+    # the reason is judged; the reason is shown as virsh printed it. Refused
+    # unless every domain runs: a mixed state is a stop that was interrupted
+    # or a VM that went down on its own, and `up` would boot the rest without
+    # waking the database or waiting for health.
+    - name: Up continues or refuses, from the state of the environment's domains
+      ansible.builtin.assert:
+        that:
+          - env_power_up_not_running == item.not_running
+          - env_power_up_refusal == item.refusal
+        fail_msg: "{{ item.case }}: {{ env_power_up_not_running }} / {{ env_power_up_refusal }}"
+        quiet: true
+      vars:
+        n1: "{{ groups['rke2_servers'][0] }}"
+        n2: "{{ groups['rke2_servers'][1] }}"
+        n3: "{{ groups['rke2_servers'][2] }}"
+        running: {rc: 0, stdout: running (booted), stderr: ""}
+        shutdown: {rc: 0, stdout: shut off (shutdown), stderr: ""}
+        destroyed: {rc: 0, stdout: shut off (destroyed), stderr: ""}
+        preflight_command: "{{ item.command | default('up') }}"
+        mainbus_rebuild_node: "{{ item.rebuild_node | default('') }}"
+        env_power_up_domstate:
+          results: "{{ item.states | map('combine') | list }}"
+        how: >-
+          `mainbus stop` may have hibernated its database, or it may not have shut
+          down cleanly (a workstation reboot or crash rather than `mainbus stop`).
+          Run `mainbus start` first, which waits until the cluster is healthy, then
+          run this again.
+      loop:
+        - case: all running
+          states:
+            - ["{{ running }}", {item: "{{ n1 }}"}]
+            - ["{{ running }}", {item: "{{ n2 }}"}]
+            - ["{{ running }}", {item: "{{ n3 }}"}]
+          not_running: []
+          refusal: ""
+        - {case: none defined (a fresh install), states: [], not_running: [], refusal: ""}
+        - case: all shut off
+          states:
+            - ["{{ shutdown }}", {item: "{{ n1 }}"}]
+            - ["{{ shutdown }}", {item: "{{ n2 }}"}]
+            - ["{{ destroyed }}", {item: "{{ n3 }}"}]
+          not_running: ["{{ n1 }} shut off (shutdown)", "{{ n2 }} shut off (shutdown)", "{{ n3 }} shut off (destroyed)"]
+          refusal: >-
+            Environment {{ mainbus_environment }} is stopped: {{ n1 }} shut off (shutdown), {{ n2 }}
+            shut off (shutdown), {{ n3 }} shut off (destroyed). {{ how }}
+        - case: mixed
+          states:
+            - ["{{ running }}", {item: "{{ n1 }}"}]
+            - ["{{ running }}", {item: "{{ n2 }}"}]
+            - ["{{ shutdown }}", {item: "{{ n3 }}"}]
+          not_running: ["{{ n3 }} shut off (shutdown)"]
+          refusal: >-
+            Environment {{ mainbus_environment }} is partly stopped, not running: {{ n3 }} shut
+            off (shutdown). {{ how }}
+        - case: a domain gone between the listing and its state
+          states:
+            - ["{{ running }}", {item: "{{ n1 }}"}]
+            - ["{{ running }}", {item: "{{ n2 }}"}]
+            - [{rc: 1, stdout: "", stderr: "error: failed to get domain '{{ n3 }}'"}, {item: "{{ n3 }}"}]
+          not_running: ["{{ n3 }} error: failed to get domain '{{ n3 }}'"]
+          refusal: >-
+            Environment {{ mainbus_environment }} is partly stopped, not running: {{ n3 }} error:
+            failed to get domain '{{ n3 }}'. {{ how }}
+        # A rebuild that stopped after it powered its node off (the Longhorn
+        # webhook timed out) is run again: the node it
+        # rebuilds being shut off is its own doing, not a stopped environment.
+        - case: a rebuild run again, its node destroyed
+          command: rebuild
+          rebuild_node: "{{ n1 }}"
+          states:
+            - ["{{ destroyed }}", {item: "{{ n1 }}"}]
+            - ["{{ running }}", {item: "{{ n2 }}"}]
+            - ["{{ running }}", {item: "{{ n3 }}"}]
+          not_running: []
+          refusal: ""
+        - case: a rebuild of one node while another is shut off
+          command: rebuild
+          rebuild_node: "{{ n1 }}"
+          states:
+            - ["{{ destroyed }}", {item: "{{ n1 }}"}]
+            - ["{{ running }}", {item: "{{ n2 }}"}]
+            - ["{{ shutdown }}", {item: "{{ n3 }}"}]
+          not_running: ["{{ n3 }} shut off (shutdown)"]
+          refusal: >-
+            Environment {{ mainbus_environment }} is partly stopped, not running: {{ n3 }} shut
+            off (shutdown). {{ how }}
+        - case: up with the first server destroyed
+          states:
+            - ["{{ destroyed }}", {item: "{{ n1 }}"}]
+            - ["{{ running }}", {item: "{{ n2 }}"}]
+            - ["{{ running }}", {item: "{{ n3 }}"}]
+          not_running: ["{{ n1 }} shut off (destroyed)"]
+          refusal: >-
+            Environment {{ mainbus_environment }} is partly stopped, not running: {{ n1 }} shut
+            off (destroyed). {{ how }}
+      loop_control:
+        label: "{{ item.case }}"
+
+    # The first server initialises the cluster (rke2_server: no `server:`
+    # line), whatever the others run. Its domain gone while the other nodes'
+    # are there (a rebuild of it stopped after the undefine, a VM removed by
+    # hand): `up` would create it again as the first server of a new cluster
+    # beside the running one, with kube-vip on it claiming the same VIP. So
+    # `up` refuses and names the rebuild; the rebuild itself (its preflight
+    # runs this too) goes on, since that domain is what it brings back. A
+    # fresh install, every domain there, or only another node missing (it
+    # joins, or RKE2 refuses it as a node it already knows) go on.
+    - name: Up refuses an environment whose first server has no domain while others have
+      ansible.builtin.assert:
+        that: env_power_up_first_server_refusal == item.refusal
+        fail_msg: "{{ item.case }}: {{ env_power_up_first_server_refusal }}"
+        quiet: true
+      vars:
+        n1: "{{ groups['rke2_servers'][0] }}"
+        n2: "{{ groups['rke2_servers'][1] }}"
+        n3: "{{ groups['rke2_servers'][2] }}"
+        preflight_command: "{{ item.command | default('up') }}"
+        env_teardown_targets: "{{ item.targets }}"
+        env_teardown_vms: {list_vms: "{{ item.targets + ['mainbus-backup-store'] }}"}
+      loop:
+        - {case: all there, targets: ["{{ n1 }}", "{{ n2 }}", "{{ n3 }}"], refusal: ""}
+        - {case: a fresh install, targets: [], refusal: ""}
+        - {case: another node missing, targets: ["{{ n1 }}", "{{ n2 }}"], refusal: ""}
+        - case: the first server missing
+          targets: ["{{ n2 }}", "{{ n3 }}"]
+          refusal: >-
+            {{ n1 }}, the first server of environment {{ mainbus_environment }}, has no VM while
+            {{ n2 }}, {{ n3 }} have one: mainbus up would create it as the first server of a new
+            cluster beside the running one. Bring it back with mainbus rebuild --node {{ n1 }} (or run
+            again the rebuild that stopped;
+            https://docs.hardstaq.com/mainbus/maintenance.html#rebuild-a-node), or remove the
+            rest with mainbus down first.
+        - case: the first server missing, under a rebuild
+          command: rebuild
+          targets: ["{{ n2 }}", "{{ n3 }}"]
+          refusal: ""
+      loop_control:
+        label: "{{ item.case }}"
+
+# Which domains `start` boots and `stop` shuts down, from the same
+# env_teardown_xml env_teardown's targets task reads
+# (https://docs.hardstaq.com/mainbus/backups.html#the-store): start boots
+# this environment's backup store, the host of the inventory group
+# backup_store with its <backup:installation>, before the nodes; stop
+# shuts it down after them, and the nodes' shutdown neither waits for it
+# nor names it.
+- name: The backup store in start and stop
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/env_teardown/defaults/main.yml
+    - ../../ansible/roles/env_teardown/vars/main.yml
+    - ../../ansible/roles/env_power/defaults/main.yml
+    - ../../ansible/roles/env_power/vars/main.yml
+  vars:
+    n1: "{{ groups['mainbus_nodes'][0] }}"
+    n2: "{{ groups['mainbus_nodes'][1] }}"
+    store: "{{ groups['backup_store'][0] }}"
+    node_xml: >-
+      <domain type='kvm'><name>X</name><metadata><mainbus:node xmlns:mainbus='{{ mainbus_vm_namespace }}'>
+      <mainbus:environment>{{ mainbus_environment }}</mainbus:environment>
+      </mainbus:node></metadata></domain>
+    store_xml: >-
+      <domain type='kvm'><name>X</name><metadata><backup:store
+      xmlns:backup='{{ mainbus_backup_store_vm_namespace }}'>
+      <backup:installation>{{ mainbus_environment }}</backup:installation>
+      </backup:store></metadata></domain>
+    other_store_xml: "{{ store_xml | replace('>' ~ mainbus_environment ~ '<', '>other<') }}"
+    env_teardown_xml:
+      results:
+        - {item: "{{ n1 }}", stdout: "{{ node_xml }}"}
+        - {item: "{{ n2 }}", stdout: "{{ node_xml }}"}
+        - {item: "{{ store }}", stdout: "{{ store_xml }}"}
+        # Another environment's store under this prefix, and a domain with
+        # this environment's store metadata that is not the inventory's
+        # store: neither is booted as this one's.
+        - {item: "{{ mainbus_vm_prefix }}other-backup-store", stdout: "{{ other_store_xml }}"}
+        - {item: "{{ mainbus_vm_prefix }}old-backup-store", stdout: "{{ store_xml }}"}
+  tasks:
+    - name: The fixtures use the sample's store and nodes
+      ansible.builtin.assert:
+        that:
+          - groups['backup_store'] | length == 1
+          - groups['mainbus_nodes'] | length >= 2
+          - store not in groups['mainbus_nodes']
+        quiet: true
+
+    - name: Start boots this environment's store first, then the nodes; stop shuts it down last
+      ansible.builtin.assert:
+        that:
+          - env_power_store == [store]
+          - env_power_start_domains == [store, n1, n2]
+          - env_power_stop_domains == [n1, n2, store]
+          - env_teardown_targets == [n1, n2]
+        fail_msg: "{{ env_power_store }} / {{ env_power_start_domains }} / {{ env_teardown_targets }}"
+        quiet: true
+
+    - name: Without this environment's store start boots the nodes alone
+      ansible.builtin.assert:
+        that:
+          - env_power_store == []
+          - env_power_start_domains == [n1, n2]
+          - env_power_stop_domains == [n1, n2]
+        fail_msg: "{{ env_power_store }} / {{ env_power_start_domains }}"
+        quiet: true
+      vars:
+        env_teardown_xml:
+          results:
+            - {item: "{{ n1 }}", stdout: "{{ node_xml }}"}
+            - {item: "{{ n2 }}", stdout: "{{ node_xml }}"}
+            - {item: "{{ store }}", stdout: "{{ other_store_xml }}"}
+
+    # Only the store is left, as after `mainbus down` (not a supported start:
+    # with no cluster it stops at the preflight or at the API wait). What
+    # is judged: no node counts as booted by it.
+    - name: A start that boots only the store boots no node
+      ansible.builtin.assert:
+        that:
+          - env_power_start_domains == [store]
+          - env_teardown_targets == []
+          - env_power_started_nodes == []
+        fail_msg: "{{ env_power_start_domains }} / {{ env_power_started_nodes }}"
+        quiet: true
+      vars:
+        env_teardown_xml:
+          results:
+            - {item: "{{ store }}", stdout: "{{ store_xml }}"}
+        env_power_started:
+          results:
+            - {item: "{{ store }}", changed: true}
+
+    # tasks/shutdown.yml reads the nodes' states only: the store running
+    # is neither waited for nor named there.
+    - name: The nodes' shutdown is done when the nodes are off, with the store running
+      ansible.builtin.assert:
+        that:
+          - env_power_not_off == []
+        fail_msg: "{{ env_power_not_off }}"
+        quiet: true
+      vars:
+        env_power_states_cmd:
+          stdout_lines:
+            - "{{ n1 }} shut off"
+            - "{{ n2 }} shut off"
+            - "{{ store }} running"
+
+    # tasks/store_shutdown.yml reads the store's own states: it shuts down
+    # only a running store and waits until it reads shut off; a node's line
+    # (none is read there) is never asked to shut down.
+    - name: The store's shutdown asks a running store and waits for it
+      ansible.builtin.assert:
+        that:
+          - env_power_store_running == item.running
+          - env_power_store_not_off == item.not_off
+        fail_msg: "{{ item.lines }}: {{ env_power_store_running }} / {{ env_power_store_not_off }}"
+        quiet: true
+      vars:
+        env_power_store_states_cmd:
+          stdout_lines: "{{ item.lines }}"
+      loop:
+        - {lines: ["{{ store }} running"], running: ["{{ store }}"], not_off: ["{{ store }}"]}
+        - {lines: ["{{ store }} in shutdown"], running: [], not_off: ["{{ store }}"]}
+        - {lines: ["{{ store }} paused"], running: [], not_off: ["{{ store }}"]}
+        - {lines: ["{{ store }} error: failed to get domain"], running: [], not_off: ["{{ store }}"]}
+        - {lines: ["{{ store }} shut off", "{{ n1 }} running"], running: [], not_off: []}
+      loop_control:
+        label: "{{ item.lines | first }}"

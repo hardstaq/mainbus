@@ -1,0 +1,29 @@
+---
+# Alloy scrapes the CI runner spawner (platform/ci-runners/README.md,
+# "Metrics"): its PodMonitor, after monitoring-metrics has installed the
+# CRD. Not after ci-runners: a PodMonitor needs no pod to exist. Its own
+# Kustomization so that CI never waits for the monitoring stack. Nothing
+# depends on it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: ci-runners-monitoring
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: monitoring-metrics
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/ci-runners/monitoring
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

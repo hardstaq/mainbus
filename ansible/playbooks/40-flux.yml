@@ -1,0 +1,12 @@
+---
+- name: Check that Flux will be able to read the platform repository
+  hosts: hypervisor
+  gather_facts: false
+  roles:
+    - flux_access
+
+- name: Install Flux and point it at the platform repository
+  hosts: "{{ groups['rke2_servers'] | first }}"
+  gather_facts: false
+  roles:
+    - flux

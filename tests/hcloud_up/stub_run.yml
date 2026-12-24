@@ -1,0 +1,141 @@
+---
+# The first mainbus up of a Hetzner Cloud environment from nothing, in the
+# order https://docs.hardstaq.com/mainbus/hcloud.html ("The first mainbus up")
+# gives the operator, against the stub Hetzner API (tests/hcloud_stub, as a
+# process: serve.py) and the stub ssh programs of mainbus node-image and the
+# nodes: mainbus up's preflight (preflight.yml, its environment and hcloud groups)
+# refused before mainbus reserve, mainbus reserve (05-reserve.yml), vpn.endpoint
+# set from the provider.yml it wrote, the preflight refused before mainbus
+# node-image, mainbus node-image (07-node-image.yml), the preflight passed, the
+# nodes (10-hcloud-nodes.yml, which up.yml runs after the preflight on hcloud);
+# then each of them again, with no write. Also the preflight's hcloud refusals,
+# each with GETs only, and which playbooks up.yml runs on each provider. In a copy
+# of examples/environments/hcloud-sample, so mainbus reserve's provider.yml is
+# read by the runs after it as it is on a real one. Run by mainbus test; the
+# tokens are throwaways, and no run prints them.
+- name: The first mainbus up on the stub API
+  hosts: localhost
+  gather_facts: false
+  vars:
+    repo: "{{ playbook_dir | dirname | dirname }}"
+    up_dir: "{{ up_tmp.path }}"
+    env: hcloud-sample
+    env_dir: "{{ up_dir }}/environments/{{ env }}"
+    env_file: "{{ env_dir }}/inventory/environment.yml"
+    provider_file: "{{ env_dir }}/inventory/provider.yml"
+    nodes: [mainbus-node-1, mainbus-node-2, mainbus-node-3]
+  tasks:
+    - name: Which playbooks up.yml imports, and on which provider
+      vars:
+        imports: "{{ lookup('ansible.builtin.file', repo ~ '/ansible/playbooks/up.yml') | from_yaml }}"
+        names: >-
+          {{ imports | map('dict2items') | map('selectattr', 'key', 'eq', 'ansible.builtin.import_playbook')
+             | map('first') | map(attribute='value') | list }}
+        conds: >-
+          {{ dict(names | zip(imports | map(attribute='when', default='always'))) }}
+      ansible.builtin.assert:
+        that:
+          - names[:3] == ['preflight.yml', '00-hypervisor.yml', '10-vms.yml']
+          - names.index('10-hcloud-nodes.yml') < names.index('20-nodes.yml')
+          - names.index('15-backup-store.yml') < names.index('20-nodes.yml')
+          - conds['10-vms.yml'] == "mainbus_provider == 'libvirt'"
+          - conds['15-backup-store.yml'] == "mainbus_provider == 'libvirt'"
+          - conds['10-hcloud-nodes.yml'] == "mainbus_provider == 'hcloud'"
+          - names.index('16-object-store.yml') < names.index('40-flux.yml')
+          - conds['16-object-store.yml'] == "mainbus_provider == 'hcloud'"
+          # The aws ones (ADR-0046) run only there; tests/aws_up checks them.
+          - conds['10-aws-nodes.yml'] == "mainbus_provider == 'aws'"
+          - conds['16-aws-buckets.yml'] == "mainbus_provider == 'aws'"
+          - >-
+            names | reject('in', ['10-vms.yml', '15-backup-store.yml', '10-hcloud-nodes.yml', '16-object-store.yml',
+                                  '10-aws-nodes.yml', '16-aws-buckets.yml'])
+            | map('extract', conds) | unique == ['always']
+        fail_msg: "{{ conds | to_json }}"
+        quiet: true
+
+    - name: Which roles of 00-hypervisor.yml run on Hetzner Cloud
+      vars:
+        hyp_play: >-
+          {{ (lookup('ansible.builtin.file', repo ~ '/ansible/playbooks/00-hypervisor.yml') | from_yaml)[0] }}
+        hyp_roles: "{{ hyp_play.roles }}"
+        libvirt_block: "{{ hyp_play.tasks[0] }}"
+      ansible.builtin.assert:
+        that:
+          - hyp_roles == ['workstation_tools', 'env_secrets', 'generated_secrets']
+          - libvirt_block.when == "mainbus_provider == 'libvirt'"
+          - libvirt_block.block | length == 3
+          - libvirt_block.block[0]['ansible.builtin.include_role'].name == 'libvirt_network'
+          - libvirt_block.block[1]['ansible.builtin.include_role'].name == 'libvirt_pool'
+          - libvirt_block.block[2]['ansible.builtin.include_role'].name == 'base_image'
+        fail_msg: "{{ hyp_play | to_json }}"
+        quiet: true
+
+    - name: Create the test directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-hcloud-up-test-
+      register: up_tmp
+
+    - name: The environment's inventory directory and the stub ssh programs'
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - "{{ env_dir }}/inventory"
+        - "{{ up_dir }}/ssh"
+        - "{{ up_dir }}/scripts"
+
+    # No provider.yml: mainbus reserve writes it. Outside the code: the release
+    # file is read from the code root (mainbus_code_dir), not from beside the
+    # environment's directory.
+    - name: The sample's environment.yml
+      ansible.builtin.copy:
+        src: "{{ repo }}/examples/environments/{{ env }}/inventory/environment.yml"
+        dest: "{{ env_file }}"
+        mode: "0644"
+
+    - name: Throwaway tokens, the project's Write and Read, and one Hetzner knows nothing of
+      ansible.builtin.set_fact:
+        write_token: "{{ lookup('ansible.builtin.password', '/dev/null', chars=token_chars, length=64) }}"
+        read_token: "{{ lookup('ansible.builtin.password', '/dev/null', chars=token_chars, length=64) }}"
+        other_token: "{{ lookup('ansible.builtin.password', '/dev/null', chars=token_chars, length=64) }}"
+      vars:
+        token_chars: [ascii_letters, digits]
+
+    - name: Start the stub API
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ repo }}/tests/hcloud_stub/serve.py", "{{ up_dir }}/stub.json"]
+      environment:
+        STUB_TOKEN: "{{ write_token }}"
+        STUB_READ_TOKEN: "{{ read_token }}"
+        STUB_LIFETIME: "900"
+      async: 900
+      poll: 0
+      changed_when: false
+
+    - name: Wait for the stub API
+      ansible.builtin.wait_for:
+        path: "{{ up_dir }}/stub.json"
+        timeout: 30
+
+    - name: Where the stub API answers
+      ansible.builtin.set_fact:
+        stub: "{{ lookup('ansible.builtin.file', up_dir ~ '/stub.json') | from_json }}"
+
+    - name: The cases
+      block:
+        - name: The cases
+          ansible.builtin.include_tasks: cases.yml
+      always:
+        - name: Stop the stub API
+          ansible.builtin.uri:
+            url: "{{ stub.control }}/quit"
+            method: POST
+            body_format: json
+            body: {}
+
+        - name: Remove the test directory
+          ansible.builtin.file:
+            path: "{{ up_dir }}"
+            state: absent

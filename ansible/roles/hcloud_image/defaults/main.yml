@@ -1,0 +1,59 @@
+---
+# mainbus node-image (ADR-0038, "Servers, image and first boot";
+# https://docs.hardstaq.com/mainbus/hcloud.html#mainbus-node-image):
+# the nodes' OS snapshot, built once per installation
+# and OS release on a temporary server in the rescue system. The tests
+# (tests/hcloud_image) set the endpoint, ssh and the waits to a stub API and
+# a stub ssh.
+
+# Every hetzner.hcloud module and mainbus_hcloud_api call is given this
+# endpoint (module_defaults in tasks/main.yml), so an HCLOUD_ENDPOINT in the
+# operator's shell never redirects the token. https only; http only to the
+# tests' stub on loopback.
+hcloud_image_endpoint: https://api.hetzner.cloud/v1
+
+# The temporary server's type: the cheapest x86 type orderable in the
+# location with room for the image, since the snapshot records this type's
+# disk (mainbus/disk-size) and a node type with a smaller disk could not use
+# it. CX23 (40 GB) is the smallest, but is not always orderable in hel1;
+# CPX22 has 80 GB. The run
+# refuses a type that is not orderable in the location, of another
+# architecture than the node type, or with a larger disk than the node type.
+hcloud_image_server_type: cpx22
+
+# The image the temporary server is created with. It never boots: the
+# server's first boot is the rescue system, which overwrites the disk.
+hcloud_image_base: ubuntu-24.04
+
+# true builds a new snapshot even when one of this release's OS exists (for
+# example after a first boot showed it bad: mainbus node-image -e <env> with
+# -e hcloud_image_rebuild=true through ansible-playbook); the old one is
+# deleted only once the new one is available.
+hcloud_image_rebuild: false
+
+# The disk the rescue system writes the image to: a cloud server's only
+# local disk.
+hcloud_image_disk: /dev/sda
+
+# The ssh binary (the tests' stub), and how long to wait for the rescue
+# system's sshd after the start (5 minutes).
+hcloud_image_ssh: ssh
+hcloud_image_ssh_retries: 60
+hcloud_image_ssh_delay: 5
+# Hetzner's rescue system may restart its sshd right after the first login
+# answers (`true` answered, the rescue script's ssh 0.2 s
+# later timed out during the banner exchange). The run waits this long after
+# the first answer and asks again before it sends the script, and sends the
+# script again when ssh could not connect (255, nothing printed): at most
+# this many tries.
+hcloud_image_ssh_settle: 10
+hcloud_image_ssh_script_tries: 3
+# The rescue script's limit, download and write included (1.2 GB).
+hcloud_image_script_timeout: 3600
+
+# The snapshot's Action and the image becoming available: up to 40 minutes
+# (a snapshot of an 80 GB disk takes minutes).
+hcloud_image_poll_retries: 240
+hcloud_image_poll_delay: 10
+# mainbus_hcloud_api's pause between its own retries (429, 5xx).
+hcloud_image_api_delay: 3

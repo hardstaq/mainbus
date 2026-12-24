@@ -1,0 +1,27 @@
+---
+# mainbus hcloud-smoke and mainbus hcloud-sweep (https://docs.hardstaq.com/mainbus/hcloud.html). The tests
+# (tests/hcloud_smoke) override the endpoint, ssh and the waits to run on a
+# stub API and a stub ssh.
+
+# smoke: create, check and delete; sweep: delete what earlier smokes left.
+hcloud_smoke_mode: smoke
+# The endpoint and hcloud_smoke_api_delay reach the module mainbus_hcloud_api through the module_defaults of
+# playbooks/hcloud-smoke.yml, not inside the role: another playbook that includes the role must set them the same way.
+hcloud_smoke_endpoint: https://api.hetzner.cloud/v1
+# The API's retries (429, 5xx, a busy resource on delete) and their pause.
+hcloud_smoke_api_retries: 5
+hcloud_smoke_api_delay: 3
+# A resource busy with an Action (409 conflict, 423 locked) or still in use
+# (422 resource_in_use, a Firewall a moment after its server): retried this
+# many times at hcloud_smoke_api_delay, 2 minutes, before a delete fails.
+hcloud_smoke_busy_retries: 40
+# Until the server runs, and until it is gone after its delete.
+hcloud_smoke_poll_retries: 60
+hcloud_smoke_poll_delay: 3
+# The ssh binary and how long to wait for the first boot's sshd (3 minutes).
+hcloud_smoke_ssh: ssh
+hcloud_smoke_ssh_retries: 36
+hcloud_smoke_ssh_delay: 5
+# The one command run on the server: the kernel, and whether the stock
+# image configured the private interface (ADR-0038).
+hcloud_smoke_command: uname -srm && ip -brief -4 address

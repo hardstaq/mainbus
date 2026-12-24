@@ -1,0 +1,74 @@
+---
+# An example test VM for KubeVirt. NOT applied by Flux: no kustomization lists
+# this directory (mainbus test checks it). Applied by hand, as described in
+# ../README.md, "A test VM":
+#
+#   kubectl create namespace vms-test
+#   kubectl apply -f platform/vms/examples/cirros-vm.yaml
+#
+# CirrOS 0.6.3 (the current release, a 21 MiB qcow2 of 112 MiB), the small
+# test image OpenStack and KubeVirt use: it boots in seconds and logs in on
+# the serial console. 1 vCPU, 1 GiB of memory, a 1 GiB disk.
+#
+# The disk: a DataVolume that CDI fills by downloading the image over HTTPS
+# and checking it against CirrOS's SHA256SUMS. On longhorn-migratable, as
+# ReadWriteMany and Block, so the VM can be live-migrated. The importer (uid
+# 107) can open the raw block device only on nodes whose containerd sets
+# device_ownership_from_security_context (RKE2 nonroot-devices, ../README.md,
+# "Block volumes and non-root pods").
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: DataVolume
+metadata:
+  name: cirros-root
+  namespace: vms-test
+spec:
+  source:
+    http:
+      url: https://download.cirros-cloud.net/0.6.3/cirros-0.6.3-x86_64-disk.img
+      checksum: sha256:7d6355852aeb6dbcd191bcda7cd74f1536cfe5cbf8a10495a7283a8396e4b75b
+  storage:
+    storageClassName: longhorn-migratable
+    accessModes:
+      - ReadWriteMany
+    volumeMode: Block
+    resources:
+      requests:
+        storage: 1Gi
+---
+# The VM, created stopped: start it with `virtctl start cirros` once the
+# DataVolume has Succeeded. Pod network with masquerade (NAT): the guest gets
+# 10.0.2.2 behind the pod's address and can reach out; nothing reaches in
+# unless a Service is added.
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: cirros
+  namespace: vms-test
+spec:
+  runStrategy: Halted
+  template:
+    metadata:
+      labels:
+        kubevirt.io/vm: cirros
+    spec:
+      domain:
+        cpu:
+          cores: 1
+        memory:
+          guest: 1Gi
+        devices:
+          disks:
+            - name: root
+              disk:
+                bus: virtio
+          interfaces:
+            - name: default
+              masquerade: {}
+      networks:
+        - name: default
+          pod: {}
+      terminationGracePeriodSeconds: 30
+      volumes:
+        - name: root
+          dataVolume:
+            name: cirros-root

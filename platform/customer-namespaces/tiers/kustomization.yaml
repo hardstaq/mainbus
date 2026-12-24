@@ -1,0 +1,10 @@
+---
+# Calico's policy tiers, which the customer network boundary
+# (../policy/network.yaml) and the SMTP egress block
+# (platform/mail-relay/egress) need before they exist. Their own Flux
+# Kustomization, so they are in place before the boundary is applied. See
+# ../README.md, "Network boundary".
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - tiers.yaml

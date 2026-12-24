@@ -1,0 +1,24 @@
+---
+# tasks/records.yml (https://docs.hardstaq.com/mainbus/operator-records.html): how to tell that the
+# environment's nodes already exist. Its libvirt domains, when it has a
+# libvirt section; and any node answering on its SSH port, for every kind
+# of environment.
+env_secrets_virsh: >-
+  {{ ('virsh --connect ' ~ mainbus_env.libvirt.uri) if mainbus_env.libvirt is defined else '' }}
+env_secrets_vm_prefix: "{{ mainbus_env.libvirt.vm_prefix | default('') if mainbus_env.libvirt is defined else '' }}"
+env_secrets_node_addresses: >-
+  {{ groups['mainbus_nodes'] | default([]) | map('extract', hostvars, 'ansible_host') | select('defined') | list }}
+# The port probed on each node (tasks/records.yml), and the seconds the probe may take.
+env_secrets_ssh_port: 22
+env_secrets_probe_timeout: 3
+
+# `mainbus rebuild` replaces a lost environment SSH key: the node it rebuilds
+# gets the new one (https://docs.hardstaq.com/mainbus/operator-records.html). Never a lost rke2-token.
+env_secrets_allow_new_ssh_key: false
+
+# A new root CA while the nodes exist (tasks/records.yml): only on purpose,
+# `mainbus up` run once with -e env_secrets_allow_new_ca=true, when the root key
+# is lost for good or the environment had no copy of its CA at all
+# (https://docs.hardstaq.com/mainbus/operator-records.html, ADR-0030). Every client then trusts the new root
+# again (mainbus trust-ca) and mainbus up re-issues every certificate.
+env_secrets_allow_new_ca: false

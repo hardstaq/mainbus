@@ -1,0 +1,233 @@
+---
+# `mainbus rebuild`, first half: evacuate one server and remove every trace
+# of it, so that it can come back as new (playbooks/rebuild.yml brings it
+# back, tasks/back.yml checks it). Runs on the hypervisor; never connects to
+# the node: the cluster through the API (the workstation's kubectl through
+# the VIP, etcdctl in another server's etcd pod), the machine through its
+# provider (tasks/libvirt.yml, the VM through libvirt; tasks/hcloud.yml, the
+# server through Hetzner's API). So it works for a node whose SSH key is
+# lost or whose sshd is broken.
+# https://docs.hardstaq.com/mainbus/maintenance.html#rebuild-a-node. Nothing changes before every
+# check below has passed.
+
+# 1. Refusals, all before any change.
+
+- name: Check that a node was named
+  ansible.builtin.assert:
+    that: node_rebuild_node | length > 0
+    fail_msg: "No node to rebuild: bin/mainbus rebuild <environment> <node> (mainbus rebuild --node <node>)."
+    quiet: true
+
+- name: Read the cluster's state
+  ansible.builtin.include_tasks: read.yml
+
+# The machine, through its provider, never the node: libvirt's domain, or
+# Hetzner's server (tasks/<mainbus_provider>.yml, the provider seam, at
+# each of its phases).
+- name: Check the machine of {{ node_rebuild_node }}
+  ansible.builtin.include_tasks: "{{ mainbus_provider }}.yml"
+  vars:
+    node_rebuild_phase: check
+
+# The cluster's refusals and the provider's, in one message.
+- name: Check that the node can be rebuilt, {{ node_rebuild_node }}
+  ansible.builtin.assert:
+    that: node_rebuild_all_refusals | length == 0
+    fail_msg: "Not touching {{ node_rebuild_node }}: {{ node_rebuild_all_refusals | join('; ') }}"
+    success_msg: >-
+      Rebuilding {{ node_rebuild_node }} ({{ 'Ready' if node_rebuild_node_ready else 'not Ready' }},
+      etcd member {{ node_rebuild_member_id or 'already removed' }}) through {{ node_rebuild_peer }};
+      healthy servers that remain: {{ node_rebuild_healthy_others | join(', ') }}.
+
+# Fixed for the rest of the run, when the nodes are read again: the server
+# etcd commands run on, and the one the new node joins
+# (playbooks/rebuild.yml reads it from here).
+- name: Keep the server the rebuild works through
+  ansible.builtin.set_fact:
+    node_rebuild_through: "{{ node_rebuild_peer }}"
+
+# 2. Cordon, move the single replicas (node_evacuate, ADR-0032), and drain
+# while the node is there to drain: evictions respect PodDisruptionBudgets
+# (as in maintain). A node that is not Ready runs
+# nothing that a drain could move; its pods are deleted with its Node object
+# below (the pod garbage collector removes pods of a node that is gone).
+
+- name: Cordon {{ node_rebuild_node }}
+  ansible.builtin.command:
+    cmd: "{{ node_rebuild_kubectl }} cordon {{ node_rebuild_node }}"
+  register: node_rebuild_cordon
+  changed_when: "'already cordoned' not in node_rebuild_cordon.stdout"
+  failed_when: node_rebuild_cordon.rc != 0 and 'NotFound' not in node_rebuild_cordon.stderr
+
+# The single replicas first (ADR-0032), as in maintain.
+- name: Move the single replicas off {{ node_rebuild_node }}
+  ansible.builtin.include_role:
+    name: node_evacuate
+  vars:
+    node_evacuate_node: "{{ node_rebuild_node }}"
+    node_evacuate_kubectl: "{{ node_rebuild_kubectl }}"
+  when: node_rebuild_node_ready | bool
+
+- name: Drain {{ node_rebuild_node }}
+  ansible.builtin.command:
+    cmd: >-
+      {{ node_rebuild_kubectl }} drain {{ node_rebuild_node }}
+      --ignore-daemonsets --delete-emptydir-data
+      --timeout={{ node_rebuild_drain_timeout }}
+  changed_when: true
+  when: node_rebuild_node_ready | bool
+
+# 3. Longhorn: no new replica on the node, the ones it holds rebuilt
+# elsewhere first (eviction), until every volume has its replicas on other
+# nodes (vars/main.yml, node_rebuild_volume_waits). A volume that would be
+# left with none stopped the run in step 1. Each poll reads the volumes
+# again: the drain has detached or moved them. A volume that is not
+# attached goes ahead with the healthy replicas it has outside the node,
+# even while the node still holds one (node_rebuild_volume_alone), said after the wait. Each poll that waits
+# says on which volumes, in one line (node_rebuild_volume_wait_line).
+
+- name: Move Longhorn's replicas off {{ node_rebuild_node }}
+  when: node_rebuild_longhorn | bool
+  block:
+    - name: Check for Longhorn's node {{ node_rebuild_node }}
+      ansible.builtin.command:
+        cmd: "{{ node_rebuild_lh }} get nodes.longhorn.io {{ node_rebuild_node }} --ignore-not-found -o json"
+      register: node_rebuild_lhnode_cmd
+      changed_when: false
+
+    - name: Stop scheduling and evict the replicas on {{ node_rebuild_node }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ node_rebuild_lh }} patch nodes.longhorn.io {{ node_rebuild_node }}
+          --type merge -p '{"spec": {"allowScheduling": false, "evictionRequested": true}}'
+      changed_when: true
+      when: node_rebuild_lhnode_cmd.stdout | length > 0
+
+    - name: Wait until Longhorn holds every volume on other nodes
+      ansible.builtin.command:
+        cmd: "{{ node_rebuild_lh }} get volumes.longhorn.io,replicas.longhorn.io -o json"
+      register: node_rebuild_longhorn_cmd
+      # Empty exactly when nothing is waited on and nothing refused.
+      until: >-
+        node_rebuild_longhorn_cmd.rc == 0
+        and node_rebuild_volume_wait_line | mainbus_say | length == 0
+      retries: "{{ node_rebuild_longhorn_retries }}"
+      delay: "{{ node_rebuild_poll_delay }}"
+      changed_when: false
+
+    - name: Say which Longhorn volumes go ahead with fewer replicas
+      ansible.builtin.debug:
+        msg: "{{ node_rebuild_volume_alone }}"
+      when: node_rebuild_volume_alone | length > 0
+
+# 4. The machine off before its etcd member and Node go: a kubelet still
+# running would register the Node again, through any server.
+
+- name: Power off {{ node_rebuild_node }}
+  ansible.builtin.include_tasks: "{{ mainbus_provider }}.yml"
+  vars:
+    node_rebuild_phase: "off"
+
+# 5. etcd, then Kubernetes. The member is removed on the peer; the other
+# members keep quorum (checked in step 1).
+
+- name: Remove the etcd member of {{ node_rebuild_node }}
+  ansible.builtin.command:
+    cmd: "{{ node_rebuild_etcdctl }} member remove {{ node_rebuild_member_id }}"
+  changed_when: true
+  when: node_rebuild_member_id | length > 0
+
+- name: Delete the Node {{ node_rebuild_node }}
+  ansible.builtin.command:
+    cmd: "{{ node_rebuild_kubectl }} delete node {{ node_rebuild_node }} --ignore-not-found --wait=true"
+  changed_when: true
+
+# RKE2 keeps each node's password in this Secret and refuses a new node of
+# the same name with another password ("Node password rejected").
+- name: Delete the node password Secret of {{ node_rebuild_node }}
+  ansible.builtin.command:
+    cmd: >-
+      {{ node_rebuild_kubectl }} -n kube-system
+      delete secret {{ node_rebuild_node }}.node-password.rke2 --ignore-not-found
+  changed_when: true
+
+# 6. Longhorn forgets the node: the new one gets a new data disk, which
+# Longhorn would never accept under the old node's record (its disk UUID
+# would not match, longhorn-manager v1.12.1 controller/node_controller.go).
+# Its webhook deletes a node only when Kubernetes' is gone, scheduling is
+# off and no replica or engine is left on it. The replicas left there are
+# copies of volumes held elsewhere (step 3): failed ones, and those of
+# volumes not attached, which went ahead with their copies outside the node.
+
+- name: Remove the node from Longhorn
+  when: node_rebuild_longhorn | bool
+  block:
+    - name: Read the Longhorn replicas left on {{ node_rebuild_node }}
+      ansible.builtin.command:
+        cmd: "{{ node_rebuild_lh }} get volumes.longhorn.io,replicas.longhorn.io -o json"
+      register: node_rebuild_longhorn_cmd
+      changed_when: false
+
+    - name: Check again that every volume is held elsewhere
+      ansible.builtin.assert:
+        that: node_rebuild_volume_refusals | length == 0
+        fail_msg: >-
+          Stopping before Longhorn's replicas on {{ node_rebuild_node }} go:
+          {{ node_rebuild_volume_refusals | join('; ') }}
+        quiet: true
+
+    # Retried: Longhorn's admission webhook can still list the powered off
+    # node's longhorn-manager as an endpoint for a while after the Node is
+    # deleted, and a call routed there times out ("failed
+    # calling webhook validator.longhorn.io ... context deadline exceeded").
+    - name: Delete the Longhorn replicas left on {{ node_rebuild_node }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ node_rebuild_lh }} delete --ignore-not-found replicas.longhorn.io
+          {{ node_rebuild_replicas_on_node | join(' ') }}
+      register: node_rebuild_replica_delete
+      until: node_rebuild_replica_delete.rc == 0
+      retries: 12
+      delay: "{{ node_rebuild_poll_delay }}"
+      changed_when: true
+      when: node_rebuild_replicas_on_node | length > 0
+
+    - name: Wait until no Longhorn engine runs on {{ node_rebuild_node }}
+      ansible.builtin.command:
+        cmd: "{{ node_rebuild_lh }} get engines.longhorn.io -o json"
+      register: node_rebuild_engines_cmd
+      until: node_rebuild_engines_cmd.rc == 0 and node_rebuild_engines_on_node | length == 0
+      retries: "{{ node_rebuild_release_retries }}"
+      delay: "{{ node_rebuild_poll_delay }}"
+      changed_when: false
+
+    - name: Wait until Longhorn sees as gone {{ node_rebuild_node }}
+      ansible.builtin.command:
+        cmd: "{{ node_rebuild_lh }} get nodes.longhorn.io {{ node_rebuild_node }} --ignore-not-found -o json"
+      register: node_rebuild_lhnode_cmd
+      until: >-
+        node_rebuild_lhnode_cmd.rc == 0
+        and (node_rebuild_lhnode_cmd.stdout | length == 0 or node_rebuild_lhnode_blockers | length == 0)
+      retries: "{{ node_rebuild_release_retries }}"
+      delay: "{{ node_rebuild_poll_delay }}"
+      changed_when: false
+
+    - name: Delete Longhorn's node {{ node_rebuild_node }}
+      ansible.builtin.command:
+        cmd: "{{ node_rebuild_lh }} delete nodes.longhorn.io {{ node_rebuild_node }} --ignore-not-found"
+      changed_when: true
+
+# 7. The machine: on libvirt the VM and all of its disks
+# (mainbus_node_volume_kinds), which playbooks/rebuild.yml creates again
+# with libvirt_vm; on Hetzner Cloud the server stays, marked for its rebuild
+# in place, which playbooks/rebuild.yml does with hcloud_nodes.
+
+- name: Remove the machine of {{ node_rebuild_node }}
+  ansible.builtin.include_tasks: "{{ mainbus_provider }}.yml"
+  vars:
+    node_rebuild_phase: remove
+
+# playbooks/rebuild.yml touches the node's host only after this.
+- name: Record the removal of {{ node_rebuild_node }}
+  ansible.builtin.set_fact:
+    node_rebuild_removed: true

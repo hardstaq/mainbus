@@ -1,0 +1,42 @@
+---
+# Removes what the etcd drill creates: the marker namespace (by name, only
+# when it carries the drill's label) and the on-demand snapshot, local and
+# in the backup store (`rke2 etcd-snapshot delete`, docs.rke2.io "Deleting
+# Snapshots"; on-demand snapshots have no retention). On the workstation;
+# the snapshot is deleted on the first server, which took it.
+
+- name: Delete the marker namespace {{ release_drill_etcd_namespace }}
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} delete namespace -l {{ release_drill_label }}=etcd-restore
+      --ignore-not-found --wait --timeout=300s
+  register: release_drill_etcd_ns_deleted
+  changed_when: "'deleted' in release_drill_etcd_ns_deleted.stdout"
+
+# The name as `rke2 etcd-snapshot ls` shows it is the file's, with or
+# without the .zip of a compressed snapshot; both are tried.
+- name: Delete the snapshot
+  ansible.builtin.shell:
+    cmd: >-
+      set -u;
+      for n in {{ release_drill_etcd_snapshot_to_delete | quote }}
+      {{ release_drill_etcd_snapshot_to_delete | regex_replace('\.zip$', '') | quote }}; do
+      /usr/bin/rke2 etcd-snapshot delete "$n" && exit 0;
+      done; exit 1
+  vars:
+    release_drill_etcd_snapshot_to_delete: >-
+      {{ hostvars[groups['rke2_servers'] | first].release_drill_etcd_snapshot | default('') }}
+  delegate_to: "{{ groups['rke2_servers'] | first }}"
+  register: release_drill_etcd_snapshot_deleted
+  changed_when: release_drill_etcd_snapshot_deleted.rc == 0
+  failed_when: false
+  when: release_drill_etcd_snapshot_to_delete | length > 0
+
+- name: Say when the snapshot could not be deleted
+  ansible.builtin.debug:
+    msg: >-
+      The drill's snapshot {{ hostvars[groups['rke2_servers'] | first].release_drill_etcd_snapshot }}
+      was not deleted ({{ release_drill_etcd_snapshot_deleted.stderr | default('') | trim | truncate(300) }}).
+      Delete it by hand on {{ groups['rke2_servers'] | first }}: rke2 etcd-snapshot ls, then
+      rke2 etcd-snapshot delete <name>.
+  when: release_drill_etcd_snapshot_deleted.rc | default(0) != 0

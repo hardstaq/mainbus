@@ -1,0 +1,51 @@
+---
+# One environment as an environment repository lays it out, for run.yml's
+# run_tree (item.name): environments/hcloud-sample/inventory is a copy of the
+# sample's, its environment.yml naming the Object Storage at item.endpoint, and
+# clusters/hcloud-sample/secrets/monitoring/logs-store.sops.yaml the logs-store
+# key (stub_run.yml encrypts it, with the pinned sops; without, the file is
+# absent and the role says it cannot read it). An item with group_vars gets them as
+# group_vars/all/stray.yml beside environment.yml: a stray entry of the operator's or
+# an inherited one, which the CLI's explicit extra vars must beat.
+- name: "A copy of the sample's inventory, {{ item.name }}"
+  ansible.builtin.copy:
+    src: "{{ repo }}/examples/environments/hcloud-sample/inventory/"
+    dest: "{{ teardown_dir }}/tree-{{ item.name }}/environments/hcloud-sample/inventory/"
+    remote_src: true
+    mode: preserve
+
+- name: "The store's address in its environment.yml, {{ item.name }}"
+  ansible.builtin.replace:
+    path: "{{ teardown_dir }}/tree-{{ item.name }}/environments/hcloud-sample/inventory/environment.yml"
+    regexp: '^(\s+endpoint: )https://hel1\.your-objectstorage\.com$'
+    replace: '\g<1>{{ item.endpoint }}'
+  register: tree_endpoint
+  failed_when: not tree_endpoint.changed
+
+- name: "A stray group_vars directory, {{ item.name }}"
+  ansible.builtin.file:
+    path: "{{ teardown_dir }}/tree-{{ item.name }}/environments/hcloud-sample/inventory/group_vars/all"
+    state: directory
+    mode: "0700"
+  when: item.group_vars is defined
+
+- name: "A stray group_vars entry, {{ item.name }}"
+  ansible.builtin.copy:
+    content: "{{ item.group_vars | to_nice_yaml }}"
+    dest: "{{ teardown_dir }}/tree-{{ item.name }}/environments/hcloud-sample/inventory/group_vars/all/stray.yml"
+    mode: "0600"
+  when: item.group_vars is defined
+
+- name: "The logs key's directory, {{ item.name }}"
+  ansible.builtin.file:
+    path: "{{ teardown_dir }}/tree-{{ item.name }}/clusters/hcloud-sample/secrets/monitoring"
+    state: directory
+    mode: "0700"
+
+- name: "The logs key, {{ item.name }}"
+  ansible.builtin.copy:
+    src: "{{ teardown_dir }}/logs-store.sops.yaml"
+    dest: "{{ teardown_dir }}/tree-{{ item.name }}/clusters/hcloud-sample/secrets/monitoring/logs-store.sops.yaml"
+    remote_src: true
+    mode: "0600"
+  when: have_sops

@@ -1,0 +1,31 @@
+---
+# A node whose first boot is done: its labels and Firewall converged, its
+# fixed private address checked. No rescue_mode at all, so a rerun never
+# enables rescue on a node (its next boot would land there; the module
+# disables rescue if it finds it on), and no Volume or image change:
+# node_base finds its disks by label, and a node is rebuilt, never patched
+# (mainbus rebuild). state present powers on a node that is off
+# (module source, main), which then boots its own system: mainbus up brings
+# every node up, and the plays after this one need SSH to it.
+- name: Converge the node's labels and Firewall, powered on ({{ hcloud_nodes_node }})
+  hetzner.hcloud.server:
+    name: "{{ hcloud_nodes_node }}"
+    labels: "{{ hcloud_nodes_server_labels }}"
+    firewalls: ["{{ hcloud_nodes_names.firewall }}"]
+    state: present
+
+- name: Keep the node on the Network at its fixed address ({{ hcloud_nodes_node }})
+  hetzner.hcloud.server_network:
+    server: "{{ hcloud_nodes_node }}"
+    network: "{{ hcloud_nodes_names.network }}"
+    ip: "{{ hcloud_nodes_ip }}"
+  register: hcloud_nodes_server_network
+
+- name: Stop when the node holds another private address ({{ hcloud_nodes_node }})
+  ansible.builtin.assert:
+    that: hcloud_nodes_server_network.hcloud_server_network.ip == hcloud_nodes_ip
+    fail_msg: >-
+      {{ hcloud_nodes_node }} is on {{ hcloud_nodes_names.network }} at
+      {{ hcloud_nodes_server_network.hcloud_server_network.ip }}, not its mainbus_node_ip {{ hcloud_nodes_ip }}.
+      Detach it in the Hetzner console, then run again.
+    quiet: true

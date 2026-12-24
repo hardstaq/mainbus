@@ -1,0 +1,72 @@
+---
+# `stop`'s power off, from tasks/main.yml with env_teardown_targets
+# selected. A graceful ACPI shutdown, not `destroy`: these are RKE2 nodes,
+# and pulling power mid-write risks etcd corruption on the server node.
+# Nothing here touches disks, the pool, the network or secrets, so a later
+# `start` comes back as the same cluster, with the same CA, no
+# reprovisioning.
+#
+# Then it waits for every VM at once (env_power_shutdown_timeout) and fails
+# naming each one still running: a node can hang in its last shutdown step,
+# and `stop` must not report success with it running. It does not destroy it: from the
+# workstation MainBus cannot tell a guest hung after every service stopped
+# from one that ignored the request with etcd still running (there is no
+# guest agent, and the serial console keeps no log); the message says how
+# to tell and what each answer means (vars/main.yml).
+
+- name: Read the state of each VM
+  ansible.builtin.script:
+    cmd: domain-states.sh {{ env_teardown_targets | join(',') }} {{ env_power_virsh }}
+  register: env_power_states_cmd
+  changed_when: false
+
+# Fixed here: env_power_running follows the latest reading, and the wait
+# below reads again.
+- name: Note when the shutdown begins, and which VMs run
+  ansible.builtin.set_fact:
+    env_power_shutdown_epoch: "{{ now().timestamp() | int }}"
+    env_power_asked: "{{ env_power_running }}"
+
+# Live metadata: libvirt drops it when the domain stops, so a running VM
+# that carries it never finished this shutdown, and `start` refuses it
+# (tasks/unfinished.yml). Not a failure if it cannot be set: the wait below
+# still catches a VM that does not power off.
+- name: Mark each running VM as asked to shut down
+  ansible.builtin.command:
+    cmd: >-
+      {{ env_power_virsh }} metadata --domain {{ item }} --uri {{ env_power_stop_uri }}
+      --key {{ env_power_stop_key }} --live --set '<stop since="{{ env_power_shutdown_epoch }}"/>'
+  loop: "{{ env_power_asked }}"
+  register: env_power_mark
+  changed_when: env_power_mark.rc == 0
+  failed_when: false
+
+# A VM may finish a shutdown already under way (a stop interrupted and run
+# again) between the reading and this: not a failure, the wait judges it.
+- name: Send ACPI shutdown
+  ansible.builtin.command:
+    cmd: "{{ env_power_virsh }} shutdown {{ item }}"
+  loop: "{{ env_power_asked }}"
+  register: env_power_acpi
+  changed_when: env_power_acpi.rc == 0
+  failed_when: env_power_acpi.rc != 0 and env_power_acpi.stderr is not search('domain is not running')
+
+- name: Wait until every VM is off
+  ansible.builtin.script:
+    cmd: domain-states.sh {{ env_teardown_targets | join(',') }} {{ env_power_virsh }}
+  register: env_power_states_cmd
+  until: env_power_not_off | length == 0
+  retries: "{{ (env_power_shutdown_timeout | int / env_power_shutdown_poll | int) | round(0, 'ceil') | int }}"
+  delay: "{{ env_power_shutdown_poll }}"
+  changed_when: false
+  failed_when: false
+
+- name: Check that every VM is off
+  ansible.builtin.assert:
+    that: env_power_not_off | length == 0
+    fail_msg: "{{ env_power_stuck_message }}"
+    success_msg: >-
+      {{ ('Every VM was off already: ' ~ env_teardown_targets | join(', ') ~ '.') if not env_power_asked else
+         (env_teardown_targets | length ~ ' VMs off, '
+          ~ (now().timestamp() | int - env_power_shutdown_epoch | int) ~ ' s after the ACPI shutdown to '
+          ~ env_power_asked | join(', ') ~ '.') }}

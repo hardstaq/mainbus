@@ -1,0 +1,161 @@
+---
+# The nodes on AWS (ADR-0046, "Servers, image and first boot"), from
+# environment.yml's aws section, the inventory's nodes and what mainbus
+# reserve wrote to provider.yml. Fixed by the ADR, so vars, not defaults.
+aws_nodes_env: "{{ mainbus_environment }}"
+aws_nodes_region: "{{ mainbus_aws_region }}"
+aws_nodes_account: "{{ mainbus_aws_account_id }}"
+aws_nodes_cfg: "{{ mainbus_aws }}"
+aws_nodes_names: "{{ aws_nodes_env | mainbus_aws_names(aws_nodes_nodes) }}"
+aws_nodes_provider: "{{ mainbus_provider_aws | default({}) }}"
+
+# Each node's gp3 volumes (ADR-0046, "Disks"): the root from the AMI, grown
+# to root_gb; Longhorn's data (ext4, labelled longhorn) with its IOPS and
+# throughput; containerd's images (XFS, rke2-images), both found by those
+# labels by node_base (group_vars, mainbus_node_data_disk and
+# mainbus_node_images_disk); the seed, deleted after the first boot. All
+# encrypted with the account's aws/ebs key, all deleted with the instance.
+# Never resized on a running node (its filesystems would have to grow).
+aws_nodes_volumes: >-
+  {{ {'root_gb': 40, 'data_gb': 100, 'images_gb': 40, 'data_iops': 3000, 'data_throughput': 125}
+     | combine(aws_nodes_cfg.volumes | default({})) }}
+aws_nodes_devices: {data: /dev/sdf, images: /dev/sdg, seed: /dev/sdh}
+
+# The tags (ADR-0046, "Names and tags"): every resource carries the
+# environment's; an instance its Name, node and role, and
+# mainbus/first-boot=pending from its launch until its first boot is done,
+# so that a run stopped in between is resumed by the next one; its volumes
+# their node and role.
+aws_nodes_pending: {mainbus/first-boot: pending}
+aws_nodes_node_tags: "{{ mainbus_aws_tags | combine({'mainbus/node': aws_nodes_node}) }}"
+aws_nodes_instance_tags: >-
+  {{ aws_nodes_node_tags | combine({'Name': aws_nodes_names.instances[aws_nodes_node], 'mainbus/role': 'server'}) }}
+aws_nodes_public_ip: "{{ hostvars[aws_nodes_node].ansible_host | default('') }}"
+
+# The metadata options of every node: IMDSv2 only, one hop (the node's own
+# processes and hostNetwork pods reach it, ordinary pods do not), no tags.
+aws_nodes_metadata:
+  HttpTokens: required
+  HttpPutResponseHopLimit: 1
+  HttpEndpoint: enabled
+  InstanceMetadataTags: disabled
+
+# What AWS holds (tasks/lookup.yml sets aws_nodes_found) judged: each
+# node's action, the AMI a create uses, and what stops the run before any
+# change (filter_plugins/aws_nodes.py).
+aws_nodes_host_vars: "{{ aws_nodes_nodes | map('extract', hostvars) | list }}"
+aws_nodes_spec:
+  env: "{{ aws_nodes_env }}"
+  region: "{{ aws_nodes_region }}"
+  account: "{{ aws_nodes_account }}"
+  nodes: "{{ aws_nodes_nodes }}"
+  node_ips: "{{ mainbus_node_ips }}"
+  hosts: "{{ dict(aws_nodes_nodes | zip(aws_nodes_host_vars | map(attribute='ansible_host', default=''))) }}"
+  enis: "{{ dict(aws_nodes_nodes | zip(aws_nodes_host_vars | map(attribute='mainbus_node_eni', default=''))) }}"
+  allocations: >-
+    {{ dict(aws_nodes_nodes | zip(aws_nodes_host_vars | map(attribute='mainbus_node_allocation_id', default=''))) }}
+  provider: "{{ aws_nodes_provider }}"
+  addresses: "{{ mainbus_provider_addresses | default({}) }}"
+  os_tags: "{{ mainbus_aws_os_tags }}"
+  instance_type: "{{ aws_nodes_cfg.instance_type | default('') }}"
+  zone_id: "{{ aws_nodes_cfg.zone_id | default('') }}"
+  root_gb: "{{ aws_nodes_volumes.root_gb }}"
+aws_nodes_plan: "{{ aws_nodes_found | mainbus_aws_nodes_plan(aws_nodes_spec) }}"
+
+# What stops the run before any call: the environment as mainbus up judges
+# it on aws, and each node in the inventory with what provider.yml gives it.
+aws_nodes_problems: >-
+  {{ (['The nodes on AWS need an aws section in ' ~ mainbus_env_file ~ ' (ADR-0046).']
+      if mainbus_provider != 'aws' else [])
+     + ((mainbus_env | default({}) | mainbus_aws_problems(mainbus_env_file, mainbus_node_ips,
+                                                          mainbus_provider_addresses | default({}),
+                                                          aws_nodes_spec.hosts, aws_nodes_env))
+        if mainbus_provider == 'aws' else [])
+     + (aws_nodes_nodes | reject('in', groups['mainbus_nodes'] | default([]))
+        | map('regex_replace', '^(.*)$', '\1 is not a host of mainbus_nodes.') | list)
+     + (aws_nodes_nodes | select('in', groups['mainbus_nodes'] | default([]))
+        | map('extract', hostvars) | rejectattr('mainbus_node_eni', 'defined')
+        | map(attribute='inventory_hostname') | map('regex_replace', '^(.*)$',
+          '\1 has no mainbus_node_eni: provider.yml, which mainbus reserve writes, gives each node its network'
+          ~ ' interface.') | list)
+     + (aws_nodes_nodes | select('in', groups['mainbus_nodes'] | default([]))
+        | map('extract', hostvars) | rejectattr('mainbus_node_allocation_id', 'defined')
+        | map(attribute='inventory_hostname') | map('regex_replace', '^(.*)$',
+          '\1 has no mainbus_node_allocation_id: provider.yml, which mainbus reserve writes, gives each node its'
+          ~ ' Elastic IP.') | list) }}
+
+# The two variables bin/mainbus sets for a kind: present, never read here
+# beyond their length.
+aws_nodes_key_present: >-
+  {{ lookup('ansible.builtin.env', 'MAINBUS_AWS_CLUSTER_WRITE_ACCESS_KEY_ID') | length > 0
+     and lookup('ansible.builtin.env', 'MAINBUS_AWS_CLUSTER_WRITE_SECRET_ACCESS_KEY') | length > 0 }}
+
+# How the controller reaches a node, as hcloud_nodes does: the
+# environment's key only, root, a known_hosts file (the environment's,
+# where the node's old entry is forgotten first) with accept-new.
+aws_nodes_ssh_argv: >-
+  {{ [aws_nodes_ssh, '-F', '/dev/null', '-i', mainbus_ssh_key, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
+      '-o', 'UserKnownHostsFile=' ~ mainbus_known_hosts, '-o', 'StrictHostKeyChecking=accept-new',
+      '-o', 'ConnectTimeout=5', 'root@' ~ aws_nodes_public_ip] }}
+
+# The launch of one node (tasks/first_boot.yml), in EC2's own names: its
+# network interface (which brings the subnet, the security group, the
+# fixed private address and the Elastic IP), the placement group, the
+# instance profile, the metadata options, the volumes, termination
+# protection, simplified automatic recovery, the tags; the ClientToken
+# makes a retried call return the same instance.
+aws_nodes_run_params:
+  ImageId: "{{ aws_nodes_image.id }}"
+  InstanceType: "{{ aws_nodes_cfg.instance_type }}"
+  MinCount: 1
+  MaxCount: 1
+  NetworkInterface:
+    - DeviceIndex: 0
+      NetworkInterfaceId: "{{ hostvars[aws_nodes_node].mainbus_node_eni }}"
+  Placement:
+    GroupName: "{{ aws_nodes_provider.placement_group }}"
+  IamInstanceProfile:
+    Name: "{{ aws_nodes_names.instance_profile }}"
+  MetadataOptions: "{{ aws_nodes_metadata }}"
+  BlockDeviceMapping: >-
+    {{ [{'DeviceName': aws_nodes_image.root_device,
+         'Ebs': {'VolumeSize': aws_nodes_volumes.root_gb, 'VolumeType': 'gp3', 'Encrypted': true,
+                 'DeleteOnTermination': true}},
+        {'DeviceName': aws_nodes_devices.data,
+         'Ebs': {'VolumeSize': aws_nodes_volumes.data_gb, 'VolumeType': 'gp3', 'Iops': aws_nodes_volumes.data_iops,
+                 'Throughput': aws_nodes_volumes.data_throughput, 'Encrypted': true, 'DeleteOnTermination': true}},
+        {'DeviceName': aws_nodes_devices.images,
+         'Ebs': {'VolumeSize': aws_nodes_volumes.images_gb, 'VolumeType': 'gp3', 'Encrypted': true,
+                 'DeleteOnTermination': true}}]
+       + ([{'DeviceName': aws_nodes_devices.seed,
+            'Ebs': {'SnapshotId': aws_nodes_seed_id, 'VolumeSize': 1, 'VolumeType': 'gp3', 'Encrypted': true,
+                    'DeleteOnTermination': true}}] if aws_nodes_seed_id | default('') | length > 0 else []) }}
+  DisableApiTermination: true
+  MaintenanceOptions:
+    AutoRecovery: default
+  TagSpecification:
+    - ResourceType: instance
+      Tag: "{{ aws_nodes_instance_tags | combine(aws_nodes_pending) | mainbus_aws_tag_list }}"
+    - ResourceType: volume
+      Tag: "{{ aws_nodes_node_tags | mainbus_aws_tag_list }}"
+
+# mainbus up's preflight on aws (tasks/check.yml): the kinds mainbus up
+# needs, and which of them bin/mainbus did not hand this run (only their
+# presence is read, filter mainbus_aws_missing_kinds).
+aws_nodes_check_kinds: [cluster_write, backup_write]
+aws_nodes_check_missing_kinds: "{{ aws_nodes_check_kinds | mainbus_aws_missing_kinds }}"
+aws_nodes_check_endpoint_ok: >-
+  {{ aws_nodes_endpoint_override | length == 0
+     or aws_nodes_endpoint_override is match('http://(127\.0\.0\.1|\[::1\]):[0-9]{1,5}$') }}
+aws_nodes_check_identity_ok: >-
+  {{ aws_nodes_check_kinds | reject('in', aws_nodes_check_missing_kinds)
+     | reject('in', aws_nodes_check_identities) | list | length == 0
+     and aws_nodes_check_identities | mainbus_aws_identity_problems(aws_nodes_env, aws_nodes_account)
+         | length == 0 }}
+# Whether anything else is looked up: not while a key is missing or not
+# its user's, nor while environment.yml or provider.yml is wrong (what to
+# look for comes from them; mainbus_env_problems says why).
+aws_nodes_check_ready: >-
+  {{ aws_nodes_check_missing_kinds | length == 0 and aws_nodes_check_endpoint_ok | bool
+     and aws_nodes_check_identity_ok | bool
+     and mainbus_env_problems | length == 0 and aws_nodes_problems | length == 0 }}

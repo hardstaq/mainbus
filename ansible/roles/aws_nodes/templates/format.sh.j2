@@ -1,0 +1,55 @@
+#!/bin/bash
+# MainBus formats the blank volumes of {{ aws_nodes_node }}, run over SSH on the
+# node's own system after its first boot (aws_nodes, tasks/first_boot.yml;
+# ADR-0046, "Servers, image and first boot"): Longhorn's data volume as ext4
+# labelled longhorn, containerd's images volume as XFS with ftype=1 labelled
+# rke2-images, the labels node_base finds them by. Each by its EBS volume id
+# (Nitro's NVMe by-id path), never by a device name. A volume with any
+# signature is never formatted: the same filesystem and label is kept (a run
+# again), anything else refused.
+set -euo pipefail
+
+# Leap Micro's image has all three (node_base formats the libvirt nodes'
+# disks with the same tools); say which is missing rather than fail later.
+for tool in blkid mkfs.ext4 mkfs.xfs; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "$tool is not on {{ aws_nodes_node }}'s image: nothing was formatted. Build the node image again from" \
+      "a release whose image has it (mainbus node-image)." >&2
+    exit 1
+  fi
+done
+
+format_volume() {
+  local path=$1 fs=$2 label=$3 dev found type have
+  for _ in $(seq 1 60); do
+    [ -e "$path" ] && break
+    sleep 1
+  done
+  dev=$(readlink -f -- "$path")
+  if [ ! -b "$dev" ]; then
+    echo "no volume at $path: is it attached to {{ aws_nodes_node }}?" >&2
+    return 1
+  fi
+  # blkid -p probes the device itself, not its cache; exit 2 is nothing found.
+  found=$(blkid -p -o export -- "$dev") || [ $? -eq 2 ]
+  type=$(sed -n 's/^TYPE=//p' <<<"$found")
+  have=$(sed -n 's/^LABEL=//p' <<<"$found")
+  if [ -z "$found" ]; then
+    if [ "$fs" = xfs ]; then
+      mkfs.xfs -q -n ftype=1 -L "$label" "$dev"
+    else
+      mkfs.ext4 -q -L "$label" "$dev"
+    fi
+    echo "formatted $path $fs $label"
+  elif [ "$type" = "$fs" ] && [ "$have" = "$label" ]; then
+    echo "kept $path $fs $label"
+  else
+    echo "$path holds ${type:-a signature} labelled ${have:-nothing}, not $fs labelled $label: nothing was formatted." \
+      "Detach that volume or wipe it by hand (wipefs -a), then run again." >&2
+    return 1
+  fi
+}
+
+format_volume '{{ aws_nodes_data_path }}' ext4 longhorn
+format_volume '{{ aws_nodes_images_path }}' xfs rke2-images
+sync

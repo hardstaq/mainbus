@@ -1,0 +1,50 @@
+---
+# One bucket (aws_buckets_item) as ADR-0046 has it, with its own kind:
+# read, judged, created when missing (in aws.backup_region; on stage pre
+# and prod the backup bucket with Object Lock, which S3 sets at creation),
+# then each part that differs written (filter mainbus_aws_bucket_changes):
+# a second run reads only. Content-MD5 on every PUT with a body, and
+# x-amz-expected-bucket-owner on every call but CreateBucket (the module).
+- name: Read the bucket, {{ aws_buckets_item.what }}
+  ansible.builtin.include_tasks: read.yml
+
+- name: Stop on what the bucket cannot be made into, {{ aws_buckets_item.what }}
+  ansible.builtin.assert:
+    that: aws_buckets_problems | length == 0
+    fail_msg: "{{ aws_buckets_problems | join(' ') }}"
+    quiet: true
+
+# BucketAlreadyOwnedByYou: made meanwhile by this account, so it is there.
+# BucketAlreadyExists: the name is another account's.
+- name: Create the bucket in aws.backup_region, {{ aws_buckets_item.bucket }}
+  mainbus_aws:
+    kind: "{{ aws_buckets_item.kind }}"
+    service: s3
+    action: CreateBucket
+    bucket: "{{ aws_buckets_item.bucket }}"
+    params:
+      ObjectLockEnabledForBucket: "{{ aws_buckets_desired.lock is not none }}"
+      ObjectOwnership: BucketOwnerEnforced
+    allow_errors: [BucketAlreadyOwnedByYou, BucketAlreadyExists]
+  register: aws_buckets_created
+  when: not aws_buckets_state.exists
+
+- name: Stop when the bucket's name is another account's, {{ aws_buckets_item.bucket }}
+  ansible.builtin.assert:
+    that: (aws_buckets_created.error.code | default('')) != 'BucketAlreadyExists'
+    fail_msg: >-
+      S3 did not create the {{ aws_buckets_item.what }} bucket {{ aws_buckets_item.bucket }}: the name is
+      taken by another account (bucket names are global). Choose another in environment.yml, mainbus and the
+      environment's name and at most 8 more letters or digits (https://docs.hardstaq.com/mainbus/naming.html),
+      and run mainbus aws-bootstrap -e {{ aws_buckets_env }} again so the policies name it.
+    quiet: true
+  when: aws_buckets_created.error is defined
+
+- name: Write what differs on the bucket, {{ aws_buckets_item.what }}
+  mainbus_aws:
+    kind: "{{ aws_buckets_item.kind }}"
+    service: s3
+    action: "{{ (item | mainbus_aws_bucket_actions).put }}"
+    bucket: "{{ aws_buckets_item.bucket }}"
+    body: "{{ aws_buckets_desired | mainbus_aws_bucket_body(item, aws_buckets_state) }}"
+  loop: "{{ aws_buckets_state | mainbus_aws_bucket_changes(aws_buckets_desired) }}"

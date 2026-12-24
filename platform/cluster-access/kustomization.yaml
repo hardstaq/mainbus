@@ -1,0 +1,9 @@
+---
+# Cluster access through authentik (ADR-0017): what authentik groups may do in
+# Kubernetes. The API server's trust in authentik is Ansible
+# (ansible/roles/cluster_access); the OIDC application is a blueprint
+# (platform/authentik/blueprints/kubernetes.yaml). See README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - rbac.yaml

@@ -1,0 +1,111 @@
+---
+# One image into the installation's Forgejo registry (tasks/main.yml, once
+# per image): mainbus_image_push names it (what, repository, tag, digest,
+# the release file's key of the digest as pin, build_cmd). Nothing when the
+# registry already has the digest; otherwise built, checked against the
+# pin and pushed by digest and tag as the registry account.
+
+- name: Ask the registry for {{ mainbus_image_push.digest }}
+  ansible.builtin.command:
+    cmd: >-
+      bash -c {{ mainbus_image_script | quote }} registry.sh check
+      {{ mainbus_image_push.repository | quote }} {{ mainbus_image_push.digest | quote }}
+    stdin: "{{ mainbus_image_account.password }}"
+  environment: "{{ mainbus_image_script_env }}"
+  register: mainbus_image_check
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Stop on a failed registry check
+  ansible.builtin.assert:
+    that: mainbus_image_check.rc == 0 and mainbus_image_check.stdout_lines[-1:] in [['present'], ['missing']]
+    fail_msg: "Checking Forgejo's registry failed: {{ mainbus_image_check.stderr }}"
+    quiet: true
+
+- name: Build and push {{ mainbus_image_push.what }}
+  when: mainbus_image_check.stdout_lines[-1] == 'missing'
+  block:
+    - name: Create a build directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-image-
+      register: mainbus_image_tmp
+      # Scratch space of this run, removed below: not a change.
+      changed_when: false
+
+    - name: Build with mainbus image-oci, {{ mainbus_image_push.what }}
+      ansible.builtin.command:
+        cmd: "{{ mainbus_image_push.build_cmd | replace('{dest}', mainbus_image_tmp.path ~ '/image.tar') }}"
+      changed_when: false
+
+    - name: Create the layout directory
+      ansible.builtin.file:
+        path: "{{ mainbus_image_tmp.path }}/layout"
+        state: directory
+        mode: "0700"
+      changed_when: false
+
+    - name: Unpack the OCI layout
+      ansible.builtin.unarchive:
+        src: "{{ mainbus_image_tmp.path }}/image.tar"
+        dest: "{{ mainbus_image_tmp.path }}/layout"
+        remote_src: true
+      changed_when: false
+
+    - name: Read the layout's index
+      ansible.builtin.slurp:
+        src: "{{ mainbus_image_tmp.path }}/layout/index.json"
+      register: mainbus_image_index
+
+    # The release file pins what this build must give (mainbus image is
+    # reproducible). Another digest means the sources changed since the
+    # pin: Flux would ask for an image nobody pushed.
+    - name: Check the build has the release file's digest
+      ansible.builtin.assert:
+        that: mainbus_image_built == mainbus_image_push.digest
+        fail_msg: >-
+          The build gives {{ mainbus_image_built }}, the release file
+          {{ mainbus_release_file }} pins {{ mainbus_image_push.digest }}
+          ({{ mainbus_image_push.pin }}). The sources or the pinned BuildKit
+          (toolchain.buildkit) changed since the pin: run `mainbus
+          image-check`, put the built digest in the release file, commit
+          and push, then `mainbus up` again.
+        quiet: true
+
+    - name: Read the manifest
+      ansible.builtin.slurp:
+        src: "{{ mainbus_image_tmp.path }}/layout/blobs/sha256/{{ mainbus_image_digest_hex }}"
+      register: mainbus_image_manifest
+
+    - name: Push the image as {{ mainbus_image_push.repository ~ ':' ~ mainbus_image_push.tag }}
+      ansible.builtin.command:
+        cmd: >-
+          bash -c {{ mainbus_image_script | quote }} registry.sh push
+          {{ mainbus_image_push.repository | quote }} {{ mainbus_image_push.digest | quote }}
+          {{ mainbus_image_push.tag | quote }} {{ (mainbus_image_tmp.path ~ '/layout') | quote }}
+          {{ mainbus_image_blobs | map('quote') | join(' ') }}
+        stdin: "{{ mainbus_image_account.password }}"
+      environment: "{{ mainbus_image_script_env }}"
+      register: mainbus_image_pushed
+      changed_when: mainbus_image_pushed.rc == 0
+      failed_when: false
+      no_log: true
+
+    - name: Show the push
+      ansible.builtin.debug:
+        msg: "{{ mainbus_image_pushed.stdout_lines + mainbus_image_pushed.stderr_lines }}"
+
+    - name: Stop on a failed push
+      ansible.builtin.assert:
+        that: mainbus_image_pushed.rc == 0
+        fail_msg: "Pushing to Forgejo's registry failed (above)."
+        quiet: true
+
+  always:
+    - name: Remove the build directory
+      ansible.builtin.file:
+        path: "{{ mainbus_image_tmp.path }}"
+        state: absent
+      when: mainbus_image_tmp.path is defined
+      changed_when: false

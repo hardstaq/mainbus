@@ -1,0 +1,19 @@
+---
+# `mainbus hcloud-smoke -e <env>` and `mainbus hcloud-sweep -e <env>`
+# (hcloud_smoke_mode=sweep), https://docs.hardstaq.com/mainbus/hcloud.html. Run by bin/mainbus, which
+# holds the environment's lock and hands the cluster project's token to
+# this process only, as HCLOUD_TOKEN. Calls the Hetzner Cloud API from the
+# workstation; touches nothing else.
+- name: Hetzner Cloud smoke test
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  module_defaults:
+    mainbus_hcloud_api:
+      endpoint: "{{ hcloud_smoke_endpoint }}"
+      delay: "{{ hcloud_smoke_api_delay }}"
+  roles:
+    - hcloud_smoke

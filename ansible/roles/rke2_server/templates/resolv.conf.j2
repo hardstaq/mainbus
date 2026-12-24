@@ -1,0 +1,8 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# What the kubelet gives pods (RKE2 resolv-conf): the environment's
+# nameservers and no search domain, so the node's DHCP search domain never
+# reaches pods (mainbus_pod_nameservers in the inventory says why).
+{% for ns in mainbus_pod_nameservers %}
+nameserver {{ ns }}
+{% endfor %}

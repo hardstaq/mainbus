@@ -1,0 +1,71 @@
+---
+# The VPN leavers job (platform/vpn-leavers) reads the members of the VPN
+# groups with its own service account, which may read users and groups and
+# nothing else. The token's key comes from the worker's environment
+# (MAINBUS_VPN_LEAVERS_TOKEN, Secret authentik-vpn-leavers); the job reads
+# the same value from vpn-leavers-authentik in mainbus-vpn.
+#
+# A service account, not a person: ADR-0024's rule is that no human authentik
+# user is created by automation, and MainBus's own jobs may have service
+# accounts declared here, with the least permission.
+# authentik 2026.8.4 checks a global permission on any role of the user,
+# direct or through its groups (ak-guardian, guardian/core.py), and lists
+# every object to a user holding the model's view permission
+# (authentik/rbac/filters.py, ObjectFilter). The job needs only
+# GET /core/groups/?name= and GET /core/users/?groups_by_pk=.
+version: 1
+metadata:
+  name: MainBus - VPN leavers token
+  labels:
+    blueprints.goauthentik.io/description: >-
+      Service account and API token of the VPN leavers job, read only.
+      Managed in Git (platform/authentik/blueprints); changes made in the UI
+      are reverted.
+entries:
+  - model: authentik_rbac.role
+    id: role
+    identifiers:
+      name: mainbus-vpn-leavers
+    attrs:
+      permissions:
+        - authentik_core.view_user
+        - authentik_core.view_group
+  # type service_account: no password (authentik stores an unusable one),
+  # no user interface; the path is the one authentik's own "Create service
+  # account" uses. groups: [] and roles: [the role] are set on every apply,
+  # so a membership added by hand (a customer admin can add any user it
+  # sees to its own groups) is removed within the hour.
+  - model: authentik_core.user
+    id: user
+    identifiers:
+      username: mainbus-vpn-leavers
+    attrs:
+      name: MainBus VPN leavers job
+      type: service_account
+      path: goauthentik.io/service-accounts
+      groups: []
+      roles:
+        - !KeyOf role
+  # In older versions the token was akadmin's. authentik refuses to change a
+  # token's owner ("User cannot be changed", authentik/core/api/tokens.py),
+  # so that token is deleted first, only when it is still akadmin's, and
+  # re-created below with the same identifier and key.
+  - model: authentik_core.token
+    state: absent
+    conditions:
+      - !Find [authentik_core.token, [identifier, mainbus-vpn-leavers], [user__username, akadmin]]
+    identifiers:
+      identifier: mainbus-vpn-leavers
+    attrs:
+      user: !Find [authentik_core.user, [username, akadmin]]
+      intent: api
+  - model: authentik_core.token
+    state: present
+    identifiers:
+      identifier: mainbus-vpn-leavers
+    attrs:
+      user: !KeyOf user
+      intent: api
+      key: !Env MAINBUS_VPN_LEAVERS_TOKEN
+      expiring: false
+      description: VPN leavers job (platform/vpn-leavers), read only

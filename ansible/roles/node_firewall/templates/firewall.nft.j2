@@ -1,0 +1,85 @@
+#!/usr/sbin/nft -f
+# Managed by MainBus (node_firewall, ADR-0028). Changes here are overwritten.
+#
+# Filters what reaches the node's own sockets, nothing else. Traffic to
+# pods, hostPorts, NodePorts and LoadBalancer addresses is DNATed by
+# kube-proxy or Calico in prerouting and then forwarded: it never reaches
+# this input chain. Only this table is replaced, in one transaction;
+# kube-proxy's, Calico's and flannel's tables are never touched.
+table inet mainbus
+delete table inet mainbus
+
+{% set sources = {'nodes': node_firewall_node_sources, 'pods': node_firewall_pod_cidrs,
+                  'operators': node_firewall_operator_sources, 'lb': node_firewall_lb_sources} %}
+{% set families = [{'name': 'v4', 'match': 'ip'}, {'name': 'v6', 'match': 'ip6'}] %}
+{#
+  The sets are declared with `typeof`, never `type ipv4_addr`: nft 1.1.2 and
+  later store a `type` set's key in a form that nft 1.1.0 and 1.1.1 cannot
+  read, and they segfault on any command that loads the set into their
+  cache (listing, or a transaction on an unrelated table). Calico's Felix
+  runs nft 1.1.0 inside calico-node and could not program its own table
+  (https://docs.hardstaq.com/mainbus/node-firewall.html#old-nft-readers).
+#}
+table inet mainbus {
+{% for name, addresses in sources.items() %}
+{% for f in families %}
+{% set members = addresses | map('string') | select('search', ':') | list if f.name == 'v6'
+                 else addresses | map('string') | reject('search', ':') | list %}
+{% if members %}
+	set {{ name }}_{{ f.name }} {
+		typeof {{ f.match }} saddr
+		flags interval
+		auto-merge
+		elements = { {{ members | join(', ') }} }
+	}
+
+{% endif %}
+{% endfor %}
+{% endfor %}
+	chain input {
+		type filter hook input priority filter; policy drop;
+
+		iif "lo" accept
+		ct state established,related accept
+
+		# ICMP errors (path MTU among them) and a rate-limited ping.
+		icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+		icmp type echo-request limit rate 10/second burst 50 packets accept
+		# IPv6 does not work without neighbour discovery.
+		icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query } accept
+		icmpv6 type echo-request limit rate 10/second burst 50 packets accept
+		# DHCP replies, for nodes that take their address by DHCP.
+		udp sport 67 udp dport 68 accept
+		ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept
+
+{% for rule in node_firewall_rules %}
+{% for f in families %}
+{% if (sources[rule.from] | map('string') | select('search', ':') | list if f.name == 'v6'
+       else sources[rule.from] | map('string') | reject('search', ':') | list) %}
+		{{ f.match }} saddr @{{ rule.from }}_{{ f.name }} {{ rule.proto }} dport { {{ rule.ports | join(', ') }} } accept comment "{{ rule.why }}"
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% if node_firewall_vrrp | bool %}
+		# VRRP (IP protocol 112) between the servers' keepalived: only on the
+		# private interface, only from the nodes (ADR-0038, "Addresses").
+		iifname "{{ node_firewall_private_interface }}" ip saddr @nodes_v4 ip protocol 112 accept comment "nodes: VRRP (keepalived), private interface only"
+{% endif %}
+
+		# Everything else meets the policy. Broadcast and multicast quietly,
+		# the rest with a rate-limited log line (journalctl -k).
+		fib daddr type { broadcast, multicast } drop
+		counter limit rate 5/minute burst 10 packets log prefix "mainbus-firewall drop: " level info
+	}
+{% if node_firewall_vrrp | bool %}
+
+	# The one forwarded packet this table filters: VRRP from a pod, which
+	# leaves the node masqueraded as the node and would pass the input rule
+	# above on another server. Everything else is forwarded as before.
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+
+		ip saddr @pods_v4 ip protocol 112 drop comment "pods: no VRRP to the servers"
+	}
+{% endif %}
+}

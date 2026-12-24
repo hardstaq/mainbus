@@ -1,0 +1,42 @@
+---
+# How transactional-update updates the OS: up, patch or dup.
+#   up     `zypper up`: newer versions of the installed packages from the
+#          enabled repositories. What Leap Micro 6.2 configures itself
+#          (/usr/etc/transactional-update.conf sets UPDATE_METHOD=up,
+#          overriding the dup the upstream unit defaults to).
+#   patch  `zypper patch`: only released patches (updateinfo), including
+#          those that need a reboot. Only as complete as the patches the
+#          repositories publish: check them before you choose it.
+#   dup    `zypper dup`: distribution upgrade, may change vendors and
+#          downgrade. For rolling distributions; not for Leap Micro.
+node_maintenance_update_method: up
+
+# kubectl drain --timeout. Evictions that a PodDisruptionBudget refuses are
+# retried until then; afterwards the run stops with the node cordoned.
+node_maintenance_drain_timeout: 900s
+
+# After the reboot: rke2-server, the node Ready, etcd healthy.
+node_maintenance_reboot_timeout: 900
+node_maintenance_ready_timeout: 600s
+node_maintenance_etcd_retries: 30
+
+# Longhorn rebuilds the replicas of the rebooted node before the next one is
+# touched (Longhorn's own upgrade guidance). Seconds.
+node_maintenance_longhorn_timeout: 1800
+
+# hcloud and aws (group_vars mainbus_vpn_address_keepalived): after
+# keepalived stops on the node, how long each other server has to report
+# the VPN address settled (tasks/main.yml, "the VPN address leaves the
+# node"). Its reconcile runs every 15 s, and at once on becoming MASTER.
+# Seconds, read every 5.
+node_maintenance_vpn_address_timeout: 120
+
+# Longhorn volumes with one replica (environment.yml storage.replicas 1, any
+# provider; on aws the default, ADR-0046 "Storage"): the node's replicas are
+# rebuilt on the other nodes before its drain, so no volume loses its only
+# copy's node for the reboot (tasks/main.yml). How long that copy may take,
+# in seconds, read every 10: about 1 to 2 minutes for the 5 to 15 GiB a lab
+# node holds at gp3's 125 MiB/s, so 30 minutes is ample; past it the run
+# stops with the node cordoned and its eviction still requested.
+node_maintenance_storage_replicas: "{{ mainbus_env.storage.replicas | default(3) }}"
+node_maintenance_longhorn_evict_timeout: 1800

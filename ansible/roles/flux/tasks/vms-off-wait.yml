@@ -1,0 +1,39 @@
+---
+# Where the VM component is off: Flux no longer has the Kustomizations vms
+# and vms-operators (platform/vms/README.md, "Turning the VM component on
+# and off"). Twice in mainbus up: before main.yml publishes the ConfigMap
+# mainbus-environment, so virtualization_infra_replicas never goes while
+# vms still substitutes it (strict substitution: it would fail until the
+# environment repository is pushed); and at the start of vms-off.yml. Before
+# Flux is installed there is no Kustomization CRD, and nothing to wait for.
+
+- name: Wait for Flux to delete the Kustomizations vms and vms-operators
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} -n flux-system get kustomizations.kustomize.toolkit.fluxcd.io
+      vms vms-operators --ignore-not-found -o name
+  register: flux_vms_off_ks
+  until: >-
+    (flux_vms_off_ks.rc == 0 and flux_vms_off_ks.stdout | trim | length == 0)
+    or flux_vms_off_ks.stderr is search("doesn't have a resource type")
+  retries: "{{ flux_vms_off_retries }}"
+  delay: "{{ flux_vms_off_delay }}"
+  failed_when: false
+  changed_when: false
+
+- name: Stop while Flux still applies the VM component
+  ansible.builtin.assert:
+    that: >-
+      (flux_vms_off_ks.rc == 0 and flux_vms_off_ks.stdout | trim | length == 0)
+      or flux_vms_off_ks.stderr is search("doesn't have a resource type")
+    fail_msg: >-
+      environment.yml has no virtualization section, but Flux still applies the
+      VM component ({{ flux_vms_off_ks.stdout_lines | default([]) | join(', ') }}
+      {{- flux_vms_off_ks.stderr | default('') }}).
+      Push the environment repository with clusters/{{ mainbus_environment }}/platform.yaml
+      without ../components/vms, wait until the Kustomizations vms and vms-operators are gone
+      (flux -n flux-system get kustomizations), then run mainbus up again. Push only once
+      both show deletionPolicy Orphan (the code of this release): before, Flux deletes the
+      operators while they uninstall and leaves KubeVirt and CDI half removed
+      (platform/vms/README.md, "Turning the VM component on and off").
+    quiet: true

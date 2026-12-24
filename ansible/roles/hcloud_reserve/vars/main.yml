@@ -1,0 +1,84 @@
+---
+# What mainbus reserve builds, from environment.yml's hcloud and firewall
+# sections and the inventory's nodes (ADR-0038). Fixed by the ADR, so vars,
+# not defaults; the API's health check is a default (defaults/main.yml).
+hcloud_reserve_env: "{{ mainbus_environment }}"
+hcloud_reserve_cfg: "{{ mainbus_env.hcloud | default({}) }}"
+hcloud_reserve_location: "{{ hcloud_reserve_cfg.location | default('') }}"
+hcloud_reserve_net: "{{ hcloud_reserve_cfg.network | default({}) }}"
+# The allowed locations are all in eu-central (ADR-0038, facts table).
+hcloud_reserve_zone: "{{ {'fsn1': 'eu-central', 'nbg1': 'eu-central', 'hel1': 'eu-central'}[hcloud_reserve_location]
+                         | default('') }}"
+hcloud_reserve_nodes: "{{ groups['mainbus_nodes'] | default([]) }}"
+
+# What mainbus reserve refuses the environment for, each with its fix
+# (ansible/filter_plugins/mainbus_env.py); empty when nothing is. The Load
+# Balancer's type only when it creates (mainbus purge deletes whatever it is).
+hcloud_reserve_problems: >-
+  {{ (['mainbus reserve runs only on Hetzner Cloud, and ' ~ mainbus_env_file ~ ' has no hcloud section'
+       ~ ' (or a libvirt one too; ADR-0038).'] if mainbus_provider != 'hcloud' else [])
+     + (mainbus_env | default({}) | mainbus_hcloud_reserve_problems(mainbus_env_file, mainbus_node_ips))
+     + ((mainbus_env | default({}) | mainbus_hcloud_size_problems)
+        if hcloud_reserve_state == 'present' else []) }}
+
+# Every object carries the environment's label, and nothing without it is
+# ever changed or deleted (tasks/guard.yml).
+hcloud_reserve_labels:
+  mainbus/env: "{{ hcloud_reserve_env }}"
+hcloud_reserve_prefix: mainbus-{{ hcloud_reserve_env }}
+hcloud_reserve_names:
+  network: "{{ hcloud_reserve_prefix }}"
+  firewall: "{{ hcloud_reserve_prefix }}-nodes"
+  placement_group: "{{ hcloud_reserve_prefix }}"
+  ssh_key: "{{ mainbus_hcloud_ssh_key }}"
+  floating_ip: "{{ hcloud_reserve_prefix }}-vpn"
+  load_balancer: "{{ hcloud_reserve_prefix }}-ingress"
+# Each node's Primary IPv4 is named like the node, which its server
+# of the same name takes (roles/hcloud_nodes).
+
+# The Load Balancer's targets: the servers of this environment, over the
+# private Network. roles/hcloud_nodes labels each server so; 6443 must reach
+# servers only, and an LB's targets are the same for every service.
+hcloud_reserve_target_selector: mainbus/env={{ hcloud_reserve_env }},mainbus/role=server
+
+# Hetzner Cloud Firewall mainbus-<env>-nodes, attached in each server's
+# create call (roles/hcloud_nodes and hcloud_image). Inbound only; outbound stays open.
+# Nothing else: 80, 443 and 6443 reach the nodes only from the Load
+# Balancer over the private Network, which Cloud Firewalls do not filter.
+hcloud_reserve_anywhere: [0.0.0.0/0, "::/0"]
+hcloud_reserve_firewall_rules:
+  - description: SSH from firewall.operator_sources
+    direction: in
+    protocol: tcp
+    port: "22"
+    source_ips: "{{ mainbus_env.firewall.operator_sources | default([]) }}"
+  # The public port of the VPN Floating IP, never flannel's 51820.
+  - description: The VPN (wg-portal)
+    direction: in
+    protocol: udp
+    port: "51821"
+    source_ips: "{{ hcloud_reserve_anywhere }}"
+  - description: ICMP
+    direction: in
+    protocol: icmp
+    source_ips: "{{ hcloud_reserve_anywhere }}"
+
+# The Load Balancer's three tcp services (ADR-0038, "Addresses"): ingress
+# with PROXY protocol to Traefik's hostPorts 80 and 443, the API without it
+# (kube-apiserver does not read it). Each health check is on the service's
+# own destination port. A service on any other listen port is deleted by
+# mainbus reserve (tasks/present.yml): no Git over SSH on 22
+# (ADR-0038).
+hcloud_reserve_services:
+  - listen_port: 80
+    destination_port: 80
+    proxyprotocol: true
+    health_check: {protocol: tcp, port: 80, interval: 5, timeout: 3, retries: 2}
+  - listen_port: 443
+    destination_port: 443
+    proxyprotocol: true
+    health_check: {protocol: tcp, port: 443, interval: 5, timeout: 3, retries: 2}
+  - listen_port: 6443
+    destination_port: 6443
+    proxyprotocol: false
+    health_check: "{{ hcloud_reserve_api_health_check }}"

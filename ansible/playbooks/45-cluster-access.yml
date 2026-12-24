@@ -1,0 +1,29 @@
+---
+# Cluster access through authentik (ADR-0017, platform/cluster-access/README.md):
+# the Kubernetes API server trusts authentik as an OIDC token issuer.
+# After Flux, because the API server reaches authentik through Traefik with a
+# certificate from mainbus-ca, which only exists once Flux has deployed
+# cert-manager. No restart: the API server has read its authentication
+# configuration since its first start (rke2_server) and reloads it. Each
+# server waits until its API server has applied the configuration, which
+# needs authentik to answer: on a new environment up to 30 minutes, then the run
+# fails; on a later run up to 3 minutes, then a warning (the API server keeps
+# the previous one). Skips with a message if mainbus-ca does not appear in
+# time.
+- name: Read the platform CA
+  hosts: "{{ groups['rke2_servers'] | first }}"
+  gather_facts: false
+  tasks:
+    - name: Read mainbus-ca from the cluster
+      ansible.builtin.include_role:
+        name: cluster_access
+        tasks_from: ca
+
+- name: Make the API servers trust authentik, one server at a time
+  hosts: rke2_servers
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+  max_fail_percentage: 0
+  roles:
+    - cluster_access

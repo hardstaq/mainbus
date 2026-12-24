@@ -1,0 +1,238 @@
+---
+# Judgement of tasks/check_no_self_update.yml on the JSON of
+# files/self-update-state.sh; tests/node_base/judgements.yml feeds it
+# fixtures. Empty list: the node cannot update or reboot by itself.
+node_base_self_update: "{{ node_base_self_update_cmd.stdout | from_json }}"
+node_base_unit_off: ['disabled', 'masked', '']
+node_base_unit_running: ['active', 'activating', 'reloading', 'refreshing']
+node_base_self_update_problems: >-
+  {{ (['transactional-update.timer is ' ~ node_base_self_update.timer_enabled]
+       if node_base_self_update.timer_enabled not in node_base_unit_off else [])
+     + (['transactional-update.timer is ' ~ node_base_self_update.timer_active]
+       if node_base_self_update.timer_active in node_base_unit_running else [])
+     + (['transactional-update.service is running (an update started by the timer?)']
+       if node_base_self_update.update_active in node_base_unit_running else [])
+     + (['rebootmgr.service is ' ~ node_base_self_update.rebootmgr_enabled]
+       if node_base_self_update.rebootmgr_enabled not in node_base_unit_off else [])
+     + (['rebootmgr.service is ' ~ node_base_self_update.rebootmgr_active]
+       if node_base_self_update.rebootmgr_active in node_base_unit_running else [])
+     + (['REBOOT_METHOD is ' ~ (node_base_self_update.reboot_method or 'empty') ~ ', not none']
+       if node_base_self_update.reboot_method != 'none' else []) }}
+
+# Where RKE2's images are, and so what node_base does with the images disk
+# (tasks/main.yml), from what it read before changing anything:
+#   mounted   node_base_rke2_images_dir is mounted already: kept
+#   new       the disk is there, the directory absent or empty: formatted
+#             (if it has no filesystem) and mounted, before RKE2's first start
+#   legacy    no images disk, and RKE2 has run with its images on /: a node
+#             created before the images disk existed. Left as it is, with a
+#             warning: `mainbus rebuild` gives it one (https://docs.hardstaq.com/mainbus/maintenance.html)
+#   missing   no images disk and RKE2 never ran here: refused, the node
+#             would put its images on /
+#   occupied  the disk is there, but RKE2's images are already on / under the
+#             directory: refused, never mounted over them
+# tests/node_base/judgements.yml feeds it fixtures.
+node_base_images_mount: >-
+  {{ ansible_facts.mounts | selectattr('mount', 'equalto', node_base_rke2_images_dir) | first | default({}) }}
+node_base_images_disk_present: "{{ node_base_images_disk_stat.stat.exists | default(false) }}"
+# RKE2 has run here: its containerd directory holds something, on whichever
+# filesystem it is.
+node_base_rke2_ran: "{{ node_base_rke2_images_entries.matched | default(0) | int > 0 }}"
+node_base_images_state: >-
+  {{ 'mounted' if node_base_images_mount
+     else (('legacy' if node_base_rke2_ran | bool else 'missing') if not node_base_images_disk_present | bool
+           else ('occupied' if node_base_rke2_ran | bool else 'new')) }}
+# How a node gets its images disk, by provider: libvirt_vm gives every VM
+# one with the serial; on hcloud the first boot of mainbus up formats the
+# images Volume with the label (ADR-0038, "Servers, image and first boot");
+# on aws mainbus up formats the instance's images volume after its first
+# boot (ADR-0046, aws_nodes).
+node_base_images_disk_fix: >-
+  {{ ('Give the node a disk with serial ' ~ mainbus_node_images_disk_serial
+      ~ ' (libvirt_vm does for every VM it creates; a VM created before is rebuilt: mainbus rebuild --node '
+      ~ inventory_hostname ~ ')') if mainbus_provider == 'libvirt'
+     else ('Give the instance an images volume with an XFS filesystem labelled ' ~ node_base_images_label
+           ~ ' (mainbus up creates it with the instance and formats it after the first boot: run mainbus up'
+           ~ ' again, ADR-0046)') if mainbus_provider == 'aws'
+     else ('Give the server an images Volume with an XFS filesystem labelled ' ~ node_base_images_label
+           ~ ' (the first boot of mainbus up formats it; a server without one is rebuilt: mainbus rebuild --node '
+           ~ inventory_hostname ~ ')') }}
+node_base_images_refusals: >-
+  {{ (['no disk for container images at ' ~ node_base_images_disk ~ ': RKE2 would keep its images on /,'
+       ~ ' next to etcd. ' ~ node_base_images_disk_fix] if node_base_images_state == 'missing' else [])
+     + (['the images disk ' ~ node_base_images_disk ~ ' is there, but ' ~ node_base_rke2_images_dir
+         ~ ' is not mounted from it and already holds the images of an RKE2 that ran on /. Not mounting'
+         ~ ' a disk over them: mainbus rebuild --node ' ~ inventory_hostname ~ ' brings the node back on it'
+         ~ ' (https://docs.hardstaq.com/mainbus/maintenance.html)'] if node_base_images_state == 'occupied' else []) }}
+
+# The images disk once mounted (tasks/main.yml reads the mounts again): from
+# that disk, XFS with ftype=1 (d_type, for the overlayfs snapshotter), and
+# before RKE2's first start room for its images. Nothing on a legacy node.
+# "From that disk" is judged by the filesystem label of the mounted device,
+# never by kernel names: /dev/sdX (and /dev/vdX) can change at every boot,
+# and on Hetzner a reboot swapped the two Volumes' names.
+node_base_images_mount_label_read: "{{ node_base_images_mount_label.stdout | default('') | trim }}"
+node_base_images_problems: >-
+  {{ [] if node_base_images_state == 'legacy'
+     else ([node_base_rke2_images_dir ~ ' is not mounted'] if not node_base_images_mount
+     else (([node_base_rke2_images_dir ~ ' is mounted from ' ~ node_base_images_mount.device ~ ', labelled '
+             ~ (node_base_images_mount_label_read or 'nothing') ~ ', not from the images disk (label '
+             ~ node_base_images_label ~ ')']
+            if node_base_images_mount_label_read != node_base_images_label else [])
+           + ([node_base_rke2_images_dir ~ ' is ' ~ node_base_images_mount.fstype ~ ', not xfs']
+              if node_base_images_mount.fstype != 'xfs' else [])
+           + ([node_base_rke2_images_dir ~ ' has no ftype=1 (d_type), which the overlayfs snapshotter needs']
+              if node_base_images_mount.fstype == 'xfs'
+                 and node_base_images_xfs_info.stdout | default('') is not search('ftype=1') else [])
+           + (['only ' ~ (node_base_images_mount.size_available | int | human_readable) ~ ' free on '
+               ~ node_base_rke2_images_dir ~ ', below ' ~ (node_base_min_images_free_bytes | int | human_readable)
+               ~ ' (RKE2 needs room for its container images)']
+              if not node_base_rke2_ran | bool
+                 and node_base_images_mount.size_available | int < node_base_min_images_free_bytes | int
+              else []))) }}
+
+# Judgement of the root filesystem (tasks/main.yml); tests/node_base feeds
+# it fixtures. Empty: fine. The volume size, where the environment knows it
+# (libvirt; on hcloud the server type sets it, and environment.yml has no
+# such key), must show in the filesystem (the image grew to the disk); free
+# space needs room for what RKE2 keeps on / (etcd, its binaries, logs)
+# before its first start, and only a floor once it runs. Its images are on
+# their own disk (node_base_images_state), except on a legacy node, where
+# RKE2 already runs and the floor is all that is checked.
+node_base_root: "{{ ansible_facts.mounts | selectattr('mount', 'equalto', '/') | first }}"
+node_base_root_min_free: >-
+  {{ (node_base_min_root_free_bytes_running if node_base_rke2_ran | bool
+      else node_base_min_root_free_bytes) | int }}
+node_base_root_problems: >-
+  {{ (['/ is ' ~ (node_base_root.size_total | int | human_readable) ~ ', the volume is '
+       ~ mainbus_node_root_disk_gib ~ ' GiB: the image did not grow to the volume size']
+      if (mainbus_provider == 'libvirt' and mainbus_node_root_disk_gib is defined
+          and node_base_root.size_total | int < (mainbus_node_root_disk_gib | int) * 1024 ** 3 * 0.9) else [])
+     + (['only ' ~ (node_base_root.size_available | int | human_readable) ~ ' free on /, below '
+         ~ (node_base_root_min_free | int | human_readable)
+         ~ (' (RKE2 runs here: free space or grow the disk)' if node_base_rke2_ran | bool
+            else ' (RKE2 needs room for etcd and its own files)')]
+        if node_base_root.size_available | int < node_base_root_min_free | int else []) }}
+
+# The packages node_base installs: the provider's on top of the common ones.
+node_base_install_packages: >-
+  {{ node_base_packages + (node_base_hcloud_packages if mainbus_provider == 'hcloud'
+                           else (node_base_aws_packages if mainbus_provider == 'aws' else [])) }}
+
+# The disk for Longhorn, looked for before any change (tasks/main.yml), and
+# refused when missing rather than left to the filesystem task's "device not
+# found": on hcloud a Volume that is not attached or has no label.
+node_base_data_disk_present: "{{ node_base_data_disk_stat.stat.exists | default(false) }}"
+node_base_data_disk_refusals: >-
+  {{ [] if node_base_data_disk_present | bool
+     else ['no disk for Longhorn at ' ~ node_base_data_disk ~ '. '
+           ~ ('Give the VM its data disk (libvirt_vm does for every VM it creates)' if mainbus_provider == 'libvirt'
+              else ('Give the instance a data volume with an ext4 filesystem labelled longhorn (mainbus up formats'
+                    ~ ' it after the first boot: run mainbus up again, ADR-0046)') if mainbus_provider == 'aws'
+              else 'Give the server a data Volume with an ext4 filesystem labelled longhorn (the first boot of'
+                   ~ ' mainbus up formats it; a server without one is rebuilt: mainbus rebuild --node '
+                   ~ inventory_hostname ~ ')')] }}
+
+# >>> hcloud: the private interface (ADR-0038, "Network") >>>
+# The NIC of the private Network is the one interface backed by a device (a
+# NIC: veth, bridge, VXLAN and WireGuard interfaces have no pciid in the
+# facts) that does not hold ansible_host, the Primary IPv4 SSH uses.
+# Exactly one, else refused. tests/node_base/judgements.yml feeds it fixtures.
+node_base_nics: >-
+  {{ ansible_facts.interfaces | default([]) | reject('equalto', 'lo') | map('regex_replace', '[-:]', '_')
+     | select('in', ansible_facts)
+     | map('extract', ansible_facts) | selectattr('pciid', 'defined') | selectattr('type', 'defined')
+     | selectattr('type', 'equalto', 'ether') | list }}
+node_base_nics_with_host: >-
+  {{ node_base_nics | selectattr('ipv4', 'defined') | selectattr('ipv4.address', 'equalto', ansible_host)
+     | map(attribute='device') | list }}
+node_base_private_nics: "{{ node_base_nics | rejectattr('device', 'in', node_base_nics_with_host) | list }}"
+node_base_private_nic: "{{ node_base_private_nics | first | default({}) }}"
+node_base_private_nic_problems: >-
+  {{ (['no network interface holds ansible_host ' ~ ansible_host ~ ' (interfaces: '
+       ~ (node_base_nics | map(attribute='device') | join(', ') or 'none') ~ ')']
+      if node_base_nics_with_host | length == 0 else [])
+     + (['no second network interface for the private Network, only ' ~ (node_base_nics_with_host | join(', '))
+         ~ ': is the server attached to the Network (mainbus up, ADR-0038)?']
+        if node_base_nics_with_host | length > 0 and node_base_private_nics | length == 0 else [])
+     + (['more than one interface could be the private one: '
+         ~ (node_base_private_nics | map(attribute='device') | join(', '))]
+        if node_base_private_nics | length > 1 else []) }}
+# Whether the private interface holds mainbus_node_ip/32 before the keyfile
+# is applied (tasks/hcloud.yml), and so whether NetworkManager must load
+# and apply it: after a change to the keyfile, or while the address is not
+# there.
+node_base_private_address_held: >-
+  {{ node_base_private_address_before.stdout | default('')
+     is search('inet ' ~ (mainbus_node_ip | regex_escape) ~ '/32 ') }}
+node_base_private_reconfigure: >-
+  {{ node_base_nm_keyfile_written is changed or not node_base_private_address_held | bool }}
+# <<< hcloud <<<
+
+# >>> hcloud and aws: keepalived between the servers (ADR-0038, "Addresses";
+# ADR-0046, "VPN address") >>>
+# The interface VRRP speaks on: the one that holds mainbus_node_ip. On hcloud
+# the private Network's NIC (node_base_private_nic above); on aws the
+# instance's one network interface, whose primary address mainbus_node_ip is
+# (ansible_host, its Elastic IP, is on no interface: AWS translates it).
+node_base_keepalived_interface: >-
+  {{ node_base_private_nic.device | default('') if mainbus_provider == 'hcloud'
+     else (ansible_facts | default({}) | mainbus_interface_of(mainbus_node_ip)) }}
+# Each server's priority by inventory order: with every server starting as
+# BACKUP and nopreempt, it only decides who wins an election; a MASTER keeps
+# the role until its etcd check fails or keepalived stops.
+node_base_vrrp_priority: "{{ 200 - groups['rke2_servers'].index(node_base_node) }}"
+node_base_vrrp_peers: >-
+  {{ groups['rke2_servers'] | reject('equalto', node_base_node) | map('extract', hostvars, 'mainbus_node_ip') | list }}
+# The local etcd member's health, where RKE2 serves etcd's metrics
+# (etcd-expose-metrics in rke2_server's config.yaml.j2: the node-ip, port
+# 2381, plain HTTP; etcd serves /health on that listener).
+node_base_etcd_health_url: http://{{ mainbus_node_ip }}:2381/health
+# Whether mainbus up or mainbus rebuild handed the playbook the failover token
+# (bin/mainbus: cluster_failover as MAINBUS_HCLOUD_FAILOVER_TOKEN) in the
+# shape of a Hetzner token. Only this yes or no is a variable: the token
+# itself is read by the one task that writes it, with no_log.
+node_base_failover_token_given: >-
+  {{ lookup('ansible.builtin.env', 'MAINBUS_HCLOUD_FAILOVER_TOKEN') is match('^[A-Za-z0-9]{64}$') }}
+# <<< hcloud and aws <<<
+
+# >>> aws: the VPN address (ADR-0046, "VPN address"; tasks/aws.yml) >>>
+# What tasks/aws.yml refuses before it changes anything: no interface
+# holding the node's address (VRRP would have none to speak on), no Elastic
+# IP allocation of the VPN in provider.yml (mainbus reserve writes it), or
+# a floating address that is a node's own. No credential is checked: the
+# nodes use their instance profile's role, never a key of the run.
+# tests/node_base/aws.yml feeds it fixtures.
+node_base_aws_problems: >-
+  {{ (['no single network interface holds ' ~ mainbus_node_ip ~ ' (mainbus_node_ip, the primary address of the'
+       ~ " instance's network interface), so keepalived has none to speak on"]
+      if not node_base_keepalived_interface else [])
+     + (['provider.yml names no Elastic IP allocation for the VPN (mainbus_provider_aws.vpn_allocation_id):'
+         ~ ' run mainbus reserve -e ' ~ mainbus_environment]
+        if mainbus_aws_vpn_allocation_id is not match('^eipalloc-[0-9a-f]{8,17}$') else [])
+     + (['the VPN address ' ~ mainbus_addresses.vpn ~ " (aws.network.vpn_private_ip) is a node's own address"]
+        if mainbus_addresses.vpn in mainbus_node_ips.values() else []) }}
+# <<< aws <<<
+
+# >>> Node recovery (tasks/recovery.yml) >>>
+# What the node runs with after tasks/recovery.yml, against what it should:
+# the kernel's hung task timeout, hung task panic and panic timeout (sysctl
+# -n, one per line), and the watchdog systemd feeds, in microseconds
+# (busctl's "t <n>"). tests/node_base/judgements.yml feeds it fixtures.
+node_base_recovery_sysctl_expected:
+  - "{{ mainbus_node_recovery_hung_task_secs | string }}"
+  - "{{ '1' if node_base_recovery | bool else '0' }}"
+  - "{{ mainbus_node_recovery_panic_secs | string }}"
+node_base_recovery_watchdog_expected: >-
+  t {{ (mainbus_node_recovery_watchdog_secs | int * 1000000) if node_base_recovery | bool else 0 }}
+node_base_recovery_problems: >-
+  {{ (['the kernel runs with hung_task_timeout_secs, hung_task_panic and panic '
+       ~ (node_base_recovery_sysctl_now.stdout_lines | default([]) | join(', ')) ~ ', not '
+       ~ node_base_recovery_sysctl_expected | join(', ')]
+      if node_base_recovery_sysctl_now.stdout_lines | default([]) | map('trim') | list
+         != node_base_recovery_sysctl_expected else [])
+     + (['systemd feeds the watchdog with ' ~ (node_base_recovery_watchdog_usec.stdout | default('') | trim)
+         ~ ', not ' ~ node_base_recovery_watchdog_expected ~ ' (RuntimeWatchdogUSec)']
+        if node_base_recovery_watchdog_usec.stdout | default('') | trim != node_base_recovery_watchdog_expected
+        else []) }}
+# <<< Node recovery <<<

@@ -1,0 +1,34 @@
+---
+# On the workstation: every kubelet's cgroup driver, read from the running
+# kubelet (configz through the API, as rke2_server reads it), must be
+# release_drill_etcd_cgroup_driver. A kubelet on another driver than the
+# one its node's containers were made with kills and recreates every pod
+# there, the Longhorn instance manager and its engines included
+# (https://docs.hardstaq.com/mainbus/drills.html). Before the drill and after the restore.
+# release_drill_etcd_kubelets_why: when.
+
+- name: Read the nodes {{ release_drill_etcd_kubelets_why }}
+  ansible.builtin.command:
+    cmd: "{{ release_drill_kubectl }} get nodes -o name"
+  register: release_drill_kubelet_nodes_cmd
+  changed_when: false
+  failed_when: false
+
+- name: Read each kubelet's configuration {{ release_drill_etcd_kubelets_why }}
+  ansible.builtin.command:
+    cmd: "{{ release_drill_kubectl }} get --raw /api/v1/nodes/{{ item }}/proxy/configz"
+  loop: "{{ release_drill_kubelet_nodes }}"
+  register: release_drill_kubelet_configz_cmd
+  until: release_drill_kubelet_configz_cmd.rc == 0
+  retries: 12
+  delay: 10
+  changed_when: false
+  failed_when: false
+
+- name: Check every kubelet's cgroup driver {{ release_drill_etcd_kubelets_why }}
+  ansible.builtin.assert:
+    that: release_drill_kubelet_problems | length == 0
+    fail_msg: "etcd drill: {{ release_drill_kubelet_problems | join('; ') }} ({{ release_drill_etcd_kubelets_why }})."
+    success_msg: >-
+      Every kubelet uses the {{ release_drill_etcd_cgroup_driver }} cgroup driver
+      {{ release_drill_etcd_kubelets_why }}.

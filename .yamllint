@@ -1,0 +1,29 @@
+---
+extends: default
+
+ignore: |
+  .venv/
+  .collections/
+  tests/render/out/
+  # Written by sops, not by hand (long ENC[...] values, its own indentation).
+  # tests/render/validate.py checks they parse and are encrypted.
+  *.sops.yaml
+  # Upstream release manifests (KubeVirt, CDI), vendored byte for byte;
+  # tests/render/validate.py checks their sha256 against the release file.
+  platform/vms/operators/kubevirt/kubevirt-operator.yaml
+  platform/vms/operators/cdi/cdi-operator.yaml
+
+rules:
+  line-length:
+    max: 120
+  truthy:
+    allowed-values: ["true", "false"]
+    check-keys: false
+  comments:
+    min-spaces-from-content: 1
+  comments-indentation: false
+  braces:
+    max-spaces-inside: 1
+  octal-values:
+    forbid-implicit-octal: true
+    forbid-explicit-octal: true

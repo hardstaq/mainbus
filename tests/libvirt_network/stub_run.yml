@@ -1,0 +1,161 @@
+---
+# Runs libvirt_network's network.yml (what `up` runs once the domains are
+# selected) and pending.yml (what `start` runs before it activates the
+# network) with a stub virsh, so mainbus test checks without libvirt that:
+# - an absent network is defined and started;
+# - an unchanged definition is left alone (nothing reported changed, no
+#   restart), whether VMs run or not;
+# - a changed definition replaces the old one, and the network restarts
+#   when no VM of the environment runs;
+# - with VMs running it does not restart, and warns, on that run and the
+#   next;
+# - `start`, once the VMs are off, restarts the network so it comes up with
+#   the new definition, but not while the backup store it was given still
+#   runs (it warns then, as with VMs running);
+# - every definition carries the metadata naming this environment, and a
+#   network defined before it existed (this environment's domain and
+#   bridge, no metadata) gets it without a restart;
+# - another environment's network, or one without metadata and with
+#   another domain or bridge, is refused by up and start before virsh is
+#   asked anything but to read it (refuse.yml).
+# The stub keeps the persistent definition and the running one as files and
+# behaves as virsh 12.7 does where it matters: net-define of a network that
+# exists, without its uuid, is refused ("already exists with uuid", seen with
+# the test driver), a definition without uuid or mac gets them, and the
+# running definition carries connections='N'. It stores what it is given
+# verbatim; the real one reformats, the same way every time.
+- name: Libvirt network with a stub virsh
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    stub: "{{ stub_dir }}/virsh"
+    calls: "{{ stub_dir }}/calls"
+    persistent: "{{ stub_dir }}/persistent.xml"
+    live: "{{ stub_dir }}/live.xml"
+    stub_uuid: 0f0f0f0f-1111-2222-3333-444444444444
+    domains: [mainbus-node-1, mainbus-node-2, mainbus-node-3]
+    store: mainbus-backup-store
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-libvirt-network-test-
+      register: stub_tmp
+
+    - name: Create the domain state directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}/doms"
+        state: directory
+        mode: "0700"
+
+    - name: Write the stub virsh
+      ansible.builtin.copy:
+        dest: "{{ stub }}"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          D="{{ stub_dir }}"
+          echo "$*" >> "$D/calls"
+          cmd=$1; shift
+          case "$cmd" in
+            net-dumpxml)
+              if [ "$1" = --inactive ] || [ ! -f "$D/live.xml" ]; then
+                [ "$1" = --inactive ] && shift
+                if [ ! -f "$D/persistent.xml" ]; then
+                  echo "error: failed to get network '$1'" >&2
+                  echo "error: Network not found: no network with matching name '$1'" >&2
+                  exit 1
+                fi
+                cat "$D/persistent.xml"
+              else
+                n=$(grep -lx running "$D"/doms/* 2>/dev/null | wc -l)
+                sed "1s/>\$/ connections='$n'>/" "$D/live.xml"
+              fi ;;
+            net-define)
+              cp "$1" "$D/new.xml"
+              if [ -f "$D/persistent.xml" ]; then
+                uuid=$(grep -o '<uuid>[^<]*</uuid>' "$D/persistent.xml")
+                if ! grep -qF "$uuid" "$D/new.xml"; then
+                  echo "error: operation failed: network already exists with ${uuid}" >&2
+                  exit 1
+                fi
+              fi
+              grep -q '<uuid>' "$D/new.xml" || sed -i 's|</name>|</name>\n  <uuid>{{ stub_uuid }}</uuid>|' "$D/new.xml"
+              mac="<mac address='52:54:00:aa:bb:cc'/>"
+              grep -q '<mac address=' "$D/new.xml" || sed -i "s|\(<bridge [^>]*/>\)|\1\n  $mac|" "$D/new.xml"
+              mv "$D/new.xml" "$D/persistent.xml"
+              echo "Network defined from $1" ;;
+            net-info)
+              [ -f "$D/persistent.xml" ] || { echo "error: Network not found" >&2; exit 1; }
+              if [ -f "$D/live.xml" ]; then echo "Active:         yes"; else echo "Active:         no"; fi
+              echo "Autostart:      $(cat "$D/autostart")" ;;
+            net-destroy) rm "$D/live.xml" ;;
+            net-start) cp "$D/persistent.xml" "$D/live.xml" ;;
+            net-autostart) [ "$1" = --disable ] && echo no > "$D/autostart" ;;
+            domstate) cat "$D/doms/$1" ;;
+            *) echo "stub virsh: unexpected $cmd" >&2; exit 2 ;;
+          esac
+
+    # What env_teardown's targets task sets in a real run.
+    - name: The environment's domains
+      ansible.builtin.set_fact:
+        env_teardown_targets: "{{ domains }}"
+
+    - name: Run each case
+      ansible.builtin.include_tasks: case.yml
+      loop:
+        - {name: absent, running: false, stale: false, autostart: "no",
+           changed: true, destroy: false, start: true, warn: false, disable: false}
+        - {name: same definition with VMs running, running: true, stale: false, autostart: "yes",
+           changed: false, destroy: false, start: false, warn: false, disable: true}
+        - {name: same definition without VMs, running: false, stale: false, autostart: "no",
+           changed: false, destroy: false, start: false, warn: false, disable: false}
+        - {name: changed without VMs, running: false, stale: true, autostart: "no",
+           changed: true, destroy: true, start: true, warn: false, disable: false}
+        - {name: changed with VMs running, running: true, stale: true, autostart: "no",
+           changed: true, destroy: false, start: false, warn: true, disable: false}
+        - {name: again with VMs running, running: true, stale: false, autostart: "no",
+           changed: false, destroy: false, start: false, warn: true, disable: false}
+        # What `start` runs (env_power) with the nodes off and the backup
+        # store still running (a stop that failed before its last step):
+        # a restart would cut the store, so it warns and leaves the network.
+        - {name: start with the store running, tasks_from: pending, running: false, store: running,
+           stale: false, autostart: "no", changed: false, destroy: false, start: false, warn: true,
+           disable: false}
+        # What `start` runs (env_power) once `stop` shut the VMs down, the
+        # store as well.
+        - {name: start after stop, tasks_from: pending, running: false, store: shut off, stale: false,
+           autostart: "no", changed: false, destroy: true, start: false, warn: false, disable: false}
+        # A network defined before the metadata existed, with this
+        # environment's domain and bridge: taken as this environment's, the
+        # metadata written, and no restart for it alone.
+        - {name: legacy network stopped, legacy: true, running: false, stale: false, autostart: "no",
+           changed: true, destroy: false, start: true, warn: false, disable: false}
+        - {name: legacy network with VMs running, legacy: true, running: true, stale: false, autostart: "no",
+           changed: true, destroy: false, start: false, warn: false, disable: false}
+      loop_control:
+        loop_var: case
+        label: "{{ case.name }}"
+
+    # Another environment's network, or one MainBus did not define: up and
+    # start refuse it before any define, restart or start.
+    - name: Run each refusal
+      ansible.builtin.include_tasks: refuse.yml
+      loop:
+        - {name: another environment's network, tasks_from: network, owner: other, domain: "{{ mainbus_domain }}",
+           bridge: "{{ mainbus_network.bridge }}", says: "is environment other's"}
+        - {name: another environment's network at start, tasks_from: pending, owner: other,
+           domain: "{{ mainbus_domain }}", bridge: "{{ mainbus_network.bridge }}", says: "is environment other's"}
+        - {name: a network without metadata and another domain, tasks_from: network, owner: "",
+           domain: elsewhere.test, bridge: "{{ mainbus_network.bridge }}", says: "carries no MainBus metadata"}
+        - {name: a network without metadata and another bridge, tasks_from: pending, owner: "",
+           domain: "{{ mainbus_domain }}", bridge: virbr-elsewhere, says: "carries no MainBus metadata"}
+      loop_control:
+        loop_var: case
+        label: "{{ case.name }}"
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

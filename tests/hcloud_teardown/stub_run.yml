@@ -1,0 +1,191 @@
+---
+# mainbus down and mainbus purge on Hetzner Cloud (roles/hcloud_teardown,
+# playbooks/down.yml) against the stub Hetzner API (tests/hcloud_stub, as a
+# process: serve.py), with examples/environments/hcloud-sample's inventory, its
+# provider.yml and .secrets in a temporary directory. mainbus reserve's
+# playbook makes the stable objects; the servers, Volumes and snapshot mainbus
+# up would make are made by hand, protected. In
+# order: without the typed code's variable nothing is called; a server not
+# labelled for the environment stops down and purge before any write; down
+# deletes the servers and Volumes, each protection lifted just before, and
+# keeps the addresses, the Load Balancer, the Network, the snapshot and
+# provider.yml; a second down changes nothing; purge deletes everything of
+# the environment, an assigned address only after its unassign or its
+# server's delete, with no must_be_unassigned from the stub, leaves what is
+# not the environment's, removes provider.yml and .secrets but the age key
+# and the root CA; a second purge changes nothing. mainbus purge
+# --logs-bucket (mainbus_purge_logs_bucket) runs against tests/object_store's
+# stub of Hetzner Object Storage, as a process: refused while servers are
+# there, without purge and on libvirt, before any call; after the down,
+# against a dead endpoint, it fails before any write to the Hetzner API (the
+# bucket goes first, so a failure keeps everything); and, with the pinned sops
+# (else those cases are skipped and said so) and a throwaway age key, it
+# deletes the logs bucket and only that, with the logs key; a plain purge
+# sends no S3 request. Run by mainbus test; the tokens are throwaways, and no
+# run prints them.
+- name: The mainbus down and mainbus purge runs on the stub API
+  hosts: localhost
+  gather_facts: false
+  vars:
+    repo: "{{ playbook_dir | dirname | dirname }}"
+    teardown_dir: "{{ teardown_tmp.path }}"
+    # objects.yml (tests/hcloud_reserve) reads provider_file.
+    provider_file: "{{ teardown_dir }}/provider.yml"
+    secrets_dir: "{{ teardown_dir }}/.secrets"
+    env: hcloud-sample
+    nodes: [mainbus-node-1, mainbus-node-2, mainbus-node-3]
+    ours: {mainbus/env: hcloud-sample}
+    api_headers:
+      Authorization: Bearer {{ write_token }}
+  tasks:
+    - name: Create the test directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-hcloud-teardown-test-
+      register: teardown_tmp
+
+    - name: Two throwaway tokens, the project's Write and Read
+      ansible.builtin.set_fact:
+        write_token: "{{ lookup('ansible.builtin.password', '/dev/null', chars=token_chars, length=64) }}"
+        read_token: "{{ lookup('ansible.builtin.password', '/dev/null', chars=token_chars, length=64) }}"
+      vars:
+        token_chars: [ascii_letters, digits]
+
+    - name: Start the stub API
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ repo }}/tests/hcloud_stub/serve.py", "{{ teardown_dir }}/stub.json"]
+      environment:
+        STUB_TOKEN: "{{ write_token }}"
+        STUB_READ_TOKEN: "{{ read_token }}"
+      async: 600
+      poll: 0
+      changed_when: false
+
+    - name: Wait for the stub API
+      ansible.builtin.wait_for:
+        path: "{{ teardown_dir }}/stub.json"
+        timeout: 30
+
+    - name: Where the stub API answers
+      ansible.builtin.set_fact:
+        stub: "{{ lookup('ansible.builtin.file', teardown_dir ~ '/stub.json') | from_json }}"
+
+    # The stub Object Storage (tests/object_store/stub_s3.py): a logs bucket in
+    # the cluster project, a backup bucket in the backup project.
+    - name: The stub Object Storage's state
+      ansible.builtin.copy:
+        dest: "{{ teardown_dir }}/s3-state.json"
+        mode: "0600"
+        content: >-
+          {{ {'region': 'hel1', 'log': [],
+              'keys': {'AKBACKUPPROJECT': {'secret': 'backup-secret', 'project': 'backup'},
+                       'AKCLUSTERPROJECT': {'secret': 'cluster-secret', 'project': 'cluster'}},
+              'buckets': {'mainbushcloudsample': {'project': 'backup', 'lock_enabled': false, 'lock': none,
+                                                  'objects': {'b/one': {'modified': 'x', 'size': 7}}},
+                          'mainbushcloudsamplelogs': {'project': 'cluster', 'lock_enabled': false, 'lock': none,
+                                                      'objects': {'loki/a': {'modified': 'x', 'size': 5},
+                                                                  'loki/b': {'modified': 'x', 'size': 6}},
+                                                      'uploads': {'u1': 'loki/up'}}}} | to_json }}
+
+    - name: Start the stub Object Storage
+      ansible.builtin.shell: |
+        nohup "{{ ansible_playbook_python }}" "{{ repo }}/tests/object_store/stub_s3.py" \
+          "{{ teardown_dir }}/s3-state.json" > "{{ teardown_dir }}/s3-url.txt" 2> /dev/null < /dev/null &
+        echo $! > "{{ teardown_dir }}/s3.pid"
+      changed_when: false
+
+    - name: Wait for the stub Object Storage
+      ansible.builtin.wait_for:
+        path: "{{ teardown_dir }}/s3-url.txt"
+        search_regex: 'http://127\.0\.0\.1:[0-9]+'
+        timeout: 30
+
+    - name: The pinned tools
+      ansible.builtin.set_fact:
+        pinned_bin: >-
+          {{ lookup('ansible.builtin.env', 'MAINBUS_BIN')
+             or lookup('ansible.builtin.pipe', repo ~ '/scripts/tools-bin.sh') }}
+
+    - name: The pinned sops and age-keygen
+      ansible.builtin.stat:
+        path: "{{ pinned_bin }}/{{ item }}"
+      loop: [sops, age-keygen]
+      register: pinned_tools
+
+    - name: What the logs bucket's cases run with
+      ansible.builtin.set_fact:
+        have_sops: "{{ pinned_tools.results | map(attribute='stat.exists') | min }}"
+        s3:
+          url: "{{ lookup('ansible.builtin.file', teardown_dir ~ '/s3-url.txt') | trim }}"
+          state_file: "{{ teardown_dir }}/s3-state.json"
+
+    - name: The logs-store Secret, as mainbus secret-new writes it
+      ansible.builtin.copy:
+        dest: "{{ teardown_dir }}/logs-store.plain.yaml"
+        mode: "0600"
+        content: >-
+          {{ {'apiVersion': 'v1', 'kind': 'Secret',
+              'metadata': {'name': 'logs-store', 'namespace': 'mainbus-monitoring'},
+              'stringData': {'access-key-id': 'AKCLUSTERPROJECT', 'secret-access-key': 'cluster-secret'}}
+             | to_json }}
+      when: have_sops
+
+    - name: A throwaway age key and the logs-store key encrypted to it
+      ansible.builtin.shell: |
+        set -e
+        "{{ pinned_bin }}/age-keygen" -o "{{ teardown_dir }}/s3-age.key" 2> /dev/null
+        recipient=$("{{ pinned_bin }}/age-keygen" -y "{{ teardown_dir }}/s3-age.key")
+        "{{ pinned_bin }}/sops" encrypt --age "$recipient" --input-type yaml --output-type yaml \
+          "{{ teardown_dir }}/logs-store.plain.yaml" > "{{ teardown_dir }}/logs-store.sops.yaml"
+        rm "{{ teardown_dir }}/logs-store.plain.yaml"
+      changed_when: false
+      when: have_sops
+
+    # The environments the logs bucket's runs use (run_tree): the sample's inventory with the store's
+    # address in its environment.yml, and the logs-store key where the role looks for it: the file, not
+    # a variable, says which store and which key.
+    - name: The logs bucket's environments, one per address of the store
+      ansible.builtin.include_tasks: tree.yml
+      loop:
+        - {name: live, endpoint: "{{ s3.url }}"}
+        - {name: dead, endpoint: "http://127.0.0.1:9"}
+        # Both permissions of the logs bucket set to true by a group_vars entry nobody passed on the command
+        # line: the CLI states them false on every run, and an extra var beats the entry.
+        - name: stray
+          endpoint: "{{ s3.url }}"
+          group_vars: {mainbus_purge_logs_bucket: true, mainbus_purge_logs_bucket_pre: true}
+
+    # What a run that deletes the logs bucket needs on top of the run's own:
+    # the pinned tools and the waits; s3_key_vars its age key.
+    - name: The logs bucket's variables
+      ansible.builtin.set_fact:
+        s3_vars:
+          mainbus_bin_dir: "{{ pinned_bin }}"
+          object_store_delete_interval: 0.05
+          object_store_delete_wait: 3
+        # Only where the key is read: purge keeps the file mainbus_age_key
+        # names, so with this the age.key of .secrets would go.
+        s3_key_vars:
+          mainbus_age_key: "{{ teardown_dir }}/s3-age.key"
+
+    - name: The cases
+      block:
+        - name: The cases
+          ansible.builtin.include_tasks: cases.yml
+      always:
+        - name: Stop the stub Object Storage
+          ansible.builtin.shell: kill "$(cat "{{ teardown_dir }}/s3.pid")"
+          changed_when: false
+          failed_when: false
+
+        - name: Stop the stub API
+          ansible.builtin.uri:
+            url: "{{ stub.control }}/quit"
+            method: POST
+            body_format: json
+            body: {}
+
+        - name: Remove the test directory
+          ansible.builtin.file:
+            path: "{{ teardown_dir }}"
+            state: absent

@@ -1,0 +1,132 @@
+---
+# Pinned static binaries for the workstation (sops, age, kubectl, helm,
+# virtctl, the Rust toolchain, promtool, amtool and Alloy), from
+# release.toolchain.workstation. Each version lands in its own
+# directory under
+# ~/.cache/mainbus/tools and is checked against its sha256 on download;
+# ~/.cache/mainbus/bin/<release> holds symlinks to that release's versions
+# (mainbus_bin_dir, scripts/tools-bin.sh). No sudo, nothing
+# system-wide, nothing on PATH unless you add it.
+
+- name: Check the workstation architecture
+  ansible.builtin.command: uname -m
+  register: workstation_tools_arch
+  changed_when: false
+
+- name: Stop on an architecture the release file has no binaries for
+  ansible.builtin.assert:
+    that: workstation_tools_arch.stdout == 'x86_64'
+    fail_msg: >-
+      The release file pins linux/amd64 binaries only; this machine is
+      {{ workstation_tools_arch.stdout }}.
+    quiet: true
+
+- name: Create the bin directory
+  ansible.builtin.file:
+    path: "{{ mainbus_bin_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Create one directory per tool version
+  ansible.builtin.file:
+    path: "{{ mainbus_tools_dir }}/{{ item.key }}-{{ item.value.version }}"
+    state: directory
+    mode: "0755"
+  loop: "{{ release.toolchain.workstation | dict2items }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value.version }}"
+
+- name: Download the pinned tools
+  ansible.builtin.get_url:
+    url: "{{ item.value.url }}"
+    dest: "{{ mainbus_tools_dir }}/{{ item.key }}-{{ item.value.version }}/{{ item.value.url | basename }}"
+    checksum: "sha256:{{ item.value.sha256 }}"
+    mode: "0755"
+    timeout: "{{ workstation_tools_download_timeout }}"
+  loop: "{{ release.toolchain.workstation | dict2items }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value.version }}"
+
+# Alloy is the one tool of a zip archive; Ansible unpacks a zip with unzip.
+- name: Check that unzip is installed, for the tools that come as a zip archive
+  ansible.builtin.command:
+    argv: [sh, -c, command -v unzip]
+  register: workstation_tools_unzip
+  changed_when: false
+  failed_when: false
+  when: release.toolchain.workstation | dict2items | selectattr('value.url', 'search', '[.]zip$') | list | length > 0
+
+- name: Stop when a zip archive cannot be unpacked
+  ansible.builtin.assert:
+    that: workstation_tools_unzip.rc | default(0) == 0
+    fail_msg: >-
+      unzip is not installed, and the release's Alloy comes as a zip archive. Install it
+      (Arch Linux: sudo pacman -S unzip) and run this again.
+    quiet: true
+
+- name: Unpack the archives
+  ansible.builtin.unarchive:
+    src: "{{ mainbus_tools_dir }}/{{ item.key }}-{{ item.value.version }}/{{ item.value.url | basename }}"
+    dest: "{{ mainbus_tools_dir }}/{{ item.key }}-{{ item.value.version }}"
+    remote_src: true
+    # Only the binaries, unless the entry names what to unpack (Rust's
+    # installer needs its install.sh and the components it installs).
+    include: "{{ item.value.unpack | default(item.value.binaries | map(attribute='path') | list) }}"
+    creates: "{{ mainbus_tools_dir }}/{{ item.key }}-{{ item.value.version }}/{{ item.value.binaries[0].path }}"
+  loop: >-
+    {{ release.toolchain.workstation | dict2items
+       | selectattr('value.url', 'search', '[.](tar[.](gz|xz)|zip)$') }}
+  loop_control:
+    label: "{{ item.key }} {{ item.value.version }}"
+
+# The entries of a zip archive keep the mode they were zipped with, which is not
+# executable for Alloy's.
+- name: Make the binaries of the zip archives executable
+  ansible.builtin.file:
+    path: "{{ mainbus_tools_dir }}/{{ item.0.key }}-{{ item.0.value.version }}/{{ item.1.path }}"
+    mode: "0755"
+  loop: >-
+    {{ release.toolchain.workstation | dict2items
+       | selectattr('value.url', 'search', '[.]zip$') | subelements('value.binaries') }}
+  loop_control:
+    label: "{{ item.1.name }} {{ item.0.value.version }}"
+
+# Rust's standalone installer: its install.sh copies the listed components
+# into one prefix of the version's directory, as this user, without
+# ldconfig. The unpacked archive is removed afterwards.
+- name: Run the installers of the archives that have one
+  ansible.builtin.command:
+    argv:
+      - bash
+      - "{{ mainbus_tools_dir }}/{{ item.key }}-{{ item.value.version }}/{{ item.value.install.script }}"
+      - "--prefix={{ mainbus_tools_dir }}/{{ item.key }}-{{ item.value.version }}/{{ item.value.install.prefix }}"
+      - --disable-ldconfig
+      - "--components={{ item.value.install.components | join(',') }}"
+    creates: "{{ mainbus_tools_dir }}/{{ item.key }}-{{ item.value.version }}/{{ item.value.binaries[0].path }}"
+  loop: "{{ release.toolchain.workstation | dict2items | selectattr('value.install', 'defined') }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value.version }}"
+
+- name: Remove the unpacked installers
+  ansible.builtin.file:
+    path: "{{ mainbus_tools_dir }}/{{ item.key }}-{{ item.value.version }}/{{ item.value.install.script | dirname }}"
+    state: absent
+  loop: "{{ release.toolchain.workstation | dict2items | selectattr('value.install', 'defined') }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value.version }}"
+
+- name: Link the pinned versions into the bin directory
+  ansible.builtin.file:
+    src: "{{ mainbus_tools_dir }}/{{ item.0.key }}-{{ item.0.value.version }}/{{ item.1.path }}"
+    dest: "{{ mainbus_bin_dir }}/{{ item.1.name }}"
+    state: link
+    force: true
+  loop: "{{ release.toolchain.workstation | dict2items | subelements('value.binaries') }}"
+  loop_control:
+    label: "{{ item.1.name }} {{ item.0.value.version }}"
+
+- name: Show where the tools are
+  ansible.builtin.debug:
+    msg: >-
+      Pinned tools in {{ mainbus_bin_dir }}. The mainbus commands use them
+      directly; to use them in your shell: export PATH={{ mainbus_bin_dir }}:$PATH

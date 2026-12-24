@@ -1,0 +1,12 @@
+---
+# How the role runs virsh; tests/libvirt_network/stub_run.yml points it at a
+# stub.
+libvirt_network_virsh: virsh --connect {{ mainbus_libvirt_uri }}
+
+# Domains besides env_teardown_targets that a restart of the network must
+# not cut while they run (tasks/pending.yml). env_power's `start` passes
+# the backup store; `up` passes nothing: after `mainbus down` it restarts the
+# network for a new definition under a running store, so the nodes it
+# creates get the new reservations, and backup_store_vm then fails saying
+# the store needs a reboot (https://docs.hardstaq.com/mainbus/backups.html#the-store).
+libvirt_network_pending_also: []

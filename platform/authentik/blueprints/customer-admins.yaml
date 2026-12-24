@@ -1,0 +1,91 @@
+---
+# The customer's administrators in authentik (ADR-0024, option B): the role
+# customer-admin, bound to the group customer-admins, and the permissions its
+# members get on what they create.
+#
+# What a customer admin can do: open the admin interface, create users, see
+# every user and group (the operator's included: visible, not editable), and
+# manage the users it or another customer admin created; and fill the three
+# groups of customer-groups.yaml. It creates NO group
+# (a group made with mainbus-vpn-users, mainbus-admins
+# or customer-admins as its parent hid its members inside those groups; an
+# operator creates a group when one is needed). What it never holds globally
+# (make test refuses the role otherwise): add_group (authentik's and Django's),
+# change_user, delete_user, reset_user_password, impersonate, change_group,
+# delete_group, any role or initial permissions permission, group membership
+# or superuser permissions, and system settings.
+# Impersonation is also off for everyone (the tenant setting, ../support).
+#
+# The group starts empty, like every group here. Its first member is added
+# by the operator, by hand; no user is created or put in it by automation.
+# Users who arrive any other way than created by a customer admin (the first
+# customer admin, invitations) get no object rights from this: ADR-0024,
+# "Operator objects are visible, not editable".
+#
+# Permission codenames checked in authentik 2026.8.4: authentik/core/models.py
+# (User and Group Meta.permissions), authentik/rbac/models.py
+# (SystemPermission.access_admin_interface), and the role's permission enum
+# in blueprints/schema.json. A role entry only adds permissions
+# (authentik/rbac/api/roles.py, RoleSerializer.update calls assign_perms):
+# one removed here, or added by hand in the UI, stays until removed in the UI.
+# That is why add_group, which older versions had in the list below, stays
+# on an installation that already had it, until the operator runs
+# scripts/authentik_customer_rights.py revoke (platform/authentik/README.md,
+# "Customer admins create no groups"); the list of initial permissions
+# below, a many to many field the importer sets exactly, does shrink by
+# itself. mainbus smoke fails while the live role holds anything not listed
+# here.
+version: 1
+metadata:
+  name: MainBus - Customer admins
+  labels:
+    blueprints.goauthentik.io/description: >-
+      The customer-admin role, its group customer-admins and its initial
+      permissions (ADR-0024). Managed in Git (platform/authentik/blueprints);
+      changes made in the UI are reverted, removed permissions excepted.
+entries:
+  - model: authentik_rbac.role
+    id: customer-admin
+    state: present
+    identifiers:
+      name: customer-admin
+    attrs:
+      # Global permissions. Only these; make test keeps the list to an
+      # allowlist and refuses the forbidden ones.
+      permissions:
+        - authentik_rbac.access_admin_interface
+        - authentik_core.add_user
+        - authentik_core.view_user
+        - authentik_core.view_group
+
+  - model: authentik_core.group
+    state: present
+    identifiers:
+      name: customer-admins
+    attrs:
+      is_superuser: false
+      roles:
+        - !KeyOf customer-admin
+
+  # Initial permissions: when a member of the role creates a user,
+  # authentik gives the role these permissions on that object
+  # (authentik/rbac/permissions.py, assign_initial_permissions: to the
+  # InitialPermissions' role, so every customer admin manages it). A
+  # permission of another model is ignored for the object. Users only: a
+  # customer admin creates no group, and change_group or
+  # delete_group on a group it made would let it set the group's parents
+  # again, which is the hole. Never a group, impersonate, superuser or role
+  # permission; make test checks it. Groups made before that day keep what
+  # they were given (scripts/authentik_customer_rights.py).
+  - model: authentik_rbac.initialpermissions
+    state: present
+    identifiers:
+      name: customer-admin-created-objects
+    attrs:
+      role: !KeyOf customer-admin
+      # Django's Permission rows, found by codename within authentik's core
+      # app (Django's own auth app has view_group and change_group as well).
+      permissions:
+        - !Find [auth.permission, [codename, change_user], [content_type__app_label, authentik_core]]
+        - !Find [auth.permission, [codename, delete_user], [content_type__app_label, authentik_core]]
+        - !Find [auth.permission, [codename, reset_user_password], [content_type__app_label, authentik_core]]

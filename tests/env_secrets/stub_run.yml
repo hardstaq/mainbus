@@ -1,0 +1,127 @@
+---
+# Runs env_secrets' check of the irreplaceable files (tasks/records.yml,
+# https://docs.hardstaq.com/mainbus/operator-records.html) against a stub
+# virsh and a temporary secrets directory. Whether the environment's
+# nodes exist comes from the libvirt domains with MainBus's metadata for
+# it, or from a node answering on its SSH port (here a socket this test
+# opens):
+# - no nodes: missing files are fine (a new environment generates them);
+# - nodes exist and id_ed25519 or rke2-token is missing: refused (the
+#   judgement env_secrets_records_problem the preflight reports), naming
+#   the file and https://docs.hardstaq.com/mainbus/operator-records.html;
+# - both there: fine;
+# - a domain with the prefix but without the metadata is not a node;
+# - a rebuild may replace a lost SSH key, never a lost token;
+# - with nodes, a lost root CA key is refused (ADR-0030), unless asked for
+#   with env_secrets_allow_new_ca, or unless mainbus-ca.crt is the copy of
+#   the old in-cluster CA (the migration's first run);
+# - only the backup store VM (after a purge): a missing SSH key is refused
+#   (the store accepts only the key of its first boot), a missing token
+#   is fine; another environment's store under the same prefix (its
+#   <backup:installation>) needs nothing of this one.
+# Then the RKE2 token (tasks/rke2_token.yml) over a first mainbus up stopped
+# after the nodes exist and before RKE2 (token_case.yml): made before the
+# first node, kept by the resumed run, never made while nodes exist.
+- name: Irreplaceable files with a stub virsh
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    mainbus_secrets_dir: "{{ stub_dir }}/secrets"
+    env_secrets_virsh: "{{ stub_dir }}/virsh"
+    env_secrets_node_addresses: []
+    env_secrets_probe_timeout: 1
+    ours: >-
+      <domain type='kvm'><name>mbsample-node-1</name><metadata><mainbus:node xmlns:mainbus='{{ mainbus_vm_namespace }}'>
+      <mainbus:environment>{{ mainbus_environment }}</mainbus:environment></mainbus:node></metadata></domain>
+    theirs: "<domain type='kvm'><name>mbsample-node-1</name></domain>"
+    store: >-
+      <domain type='kvm'><name>mbsample-backup-store</name><metadata><backup:store
+      xmlns:backup="{{ mainbus_backup_store_vm_namespace }}">
+      <backup:installation>{{ mainbus_environment }}</backup:installation></backup:store></metadata></domain>
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-records-test-
+      register: stub_tmp
+
+    - name: Write the stub virsh
+      ansible.builtin.copy:
+        dest: "{{ env_secrets_virsh }}"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          case "$*" in
+            *"list --all --name"*) cat "{{ stub_dir }}/domains" 2>/dev/null ;;
+            *"dumpxml "*) cat "{{ stub_dir }}/domain.xml" ;;
+            *) exit 2 ;;
+          esac
+
+    - name: Run the cases
+      ansible.builtin.include_tasks: records_case.yml
+      loop:
+        - {name: a new environment, domains: "", key: false, token: false, refused: ""}
+        - {name: libvirt nodes and no SSH key, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: false, token: true,
+           refused: "id_ed25519"}
+        - {name: libvirt nodes and no token, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: true, token: false,
+           refused: "rke2-token"}
+        - {name: libvirt nodes and both files, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: true, token: true,
+           refused: ""}
+        - {name: a domain that is not MainBus's, domains: "mbsample-node-1\n", xml: "{{ theirs }}", key: false,
+           token: false, refused: ""}
+        - {name: a rebuild replaces a lost key, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: false,
+           token: true, allow_new_key: true, refused: ""}
+        - {name: a rebuild never replaces a lost token, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: false,
+           token: false, allow_new_key: true, refused: "rke2-token"}
+        - {name: a node answering on SSH and no key, domains: "", key: false, token: true, listen: true,
+           refused: "id_ed25519"}
+        - {name: libvirt nodes and a lost root CA key, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: true,
+           token: true, ca: lost, refused: "mainbus-ca.key.age"}
+        - {name: libvirt nodes and no CA at all, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: true,
+           token: true, ca: none, refused: "mainbus-ca.key.age"}
+        - {name: the old in-cluster CA's copy is migrated, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: true,
+           token: true, ca: legacy, refused: ""}
+        - {name: a new root CA asked for, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: true, token: true,
+           ca: lost, allow_new_ca: true, refused: ""}
+        - {name: a new environment without a CA, domains: "", key: false, token: false, ca: none, refused: ""}
+        - {name: only the backup store and no SSH key, domains: "mbsample-backup-store\n", xml: "{{ store }}",
+           key: false, token: false, refused: "backup store.*id_ed25519"}
+        - {name: only the backup store and the SSH key, domains: "mbsample-backup-store\n", xml: "{{ store }}",
+           key: true, token: false, ca: none, refused: ""}
+        # Another environment's store under this prefix needs no key of this one.
+        - {name: only another environment's backup store, domains: "mbsample-other-backup-store\n",
+           xml: "{{ store | replace('>' ~ mainbus_environment ~ '<', '>other<') }}",
+           key: false, token: false, ca: none, refused: ""}
+      loop_control:
+        loop_var: case
+        label: "{{ case.name }}"
+
+    - name: Start the token's sequence from an empty secrets directory
+      ansible.builtin.file:
+        path: "{{ mainbus_secrets_dir }}"
+        state: "{{ item }}"
+        mode: "0700"
+      loop: [absent, directory]
+
+    # The RKE2 token over a first mainbus up that stops after the nodes exist
+    # and before RKE2: env_secrets makes it before the first node, the
+    # resumed run (libvirt's domains, or hcloud's rescue system and first
+    # boot answering on SSH) passes with it, and with nodes and no token
+    # the run is still refused and none is made.
+    - name: Run the token's sequence
+      ansible.builtin.include_tasks: token_case.yml
+      loop:
+        - {name: a fresh environment gets the token before any node, token: new, refused: ""}
+        - {name: its first run is stopped there, token: kept, refused: ""}
+        - {name: the resumed run with the libvirt domains, domains: "mbsample-node-1\n", xml: "{{ ours }}",
+           files: [id_ed25519, mainbus-ca.key.age], token: kept, refused: ""}
+        - {name: the resumed run with a node answering on SSH, listen: true, token: kept, refused: ""}
+        - {name: nodes answering and the token lost, listen: true, remove_token: true, token: absent,
+           refused: "rke2-token"}
+        - {name: libvirt nodes and the token lost, domains: "mbsample-node-1\n", xml: "{{ ours }}",
+           token: absent, refused: "rke2-token"}
+        - {name: no node left and no token gets a new one, token: new, refused: ""}
+      loop_control:
+        loop_var: case
+        label: "{{ case.name }}"

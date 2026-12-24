@@ -1,0 +1,41 @@
+---
+# firewall.enabled false: the node goes back to no host firewall. Only for an
+# environment that has the provider's firewall in front instead
+# (https://docs.hardstaq.com/mainbus/node-firewall.html); the drop-in goes first, so RKE2 never waits for a
+# table that is no longer loaded at boot.
+
+- name: Remove RKE2's dependency on the firewall
+  ansible.builtin.file:
+    path: "{{ node_firewall_rke2_dropin }}"
+    state: absent
+  register: node_firewall_dropin_removed
+
+- name: Remove the boot unit and its link
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: ["{{ node_firewall_unit_wants }}", "{{ node_firewall_unit }}"]
+  register: node_firewall_unit_removed
+
+- name: Reload systemd's units
+  ansible.builtin.command: "{{ node_firewall_systemctl }} daemon-reload"
+  when: node_firewall_dropin_removed is changed or node_firewall_unit_removed is changed
+  changed_when: true
+
+- name: Remove the ruleset files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: ["{{ node_firewall_file }}", "{{ node_firewall_candidate }}"]
+
+- name: Read whether the table is loaded
+  ansible.builtin.command: "{{ node_firewall_nft }} -t list table inet mainbus"
+  register: node_firewall_live
+  changed_when: false
+  failed_when: false
+
+- name: Remove the table
+  ansible.builtin.command:
+    argv: ["{{ node_firewall_nft }}", "{{ node_firewall_remove_statement }}"]
+  when: node_firewall_live.rc == 0
+  changed_when: true

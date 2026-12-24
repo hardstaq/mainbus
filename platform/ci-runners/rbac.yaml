@@ -1,0 +1,58 @@
+---
+# The spawner's identity in the Kubernetes API (README.md, "The spawner's
+# credential"): a Role in mainbus-ci and nothing else, no ClusterRole, and
+# only the verbs rust/src/ci/kube.rs uses. Jobs: create the one of each
+# try, list them (by label) to know what runs, delete one whose Secret
+# could not be created or whose pod never took its job. Secrets: create
+# only, the runner token of each job, owned by its Job; the spawner never
+# reads one through the API. Creating Jobs would let this token create a
+# pod that mounts any Secret of the namespace (the account mainbus-ci's
+# password, runner-spawner-forgejo, among them): the Jobs' admission policy
+# (admission.yaml) refuses every Job but the job pod's shape, whose
+# Secrets are its own runner token, the cache's secret and ci-runners-tls's
+# ca.crt.
+# Narrower than the design's first list (Secrets get, list, watch, delete;
+# pods read), which the garbage collector and the Jobs' conditions make
+# unnecessary.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: runner-spawner
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/name: runner-spawner
+    app.kubernetes.io/part-of: ci-runners
+# Mounted by the spawner's pod spec only (deployment.yaml); the job pods
+# and the cache server mount none.
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: runner-spawner
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+rules:
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create, list, delete]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: runner-spawner
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+subjects:
+  - kind: ServiceAccount
+    name: runner-spawner
+    namespace: mainbus-ci
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: runner-spawner

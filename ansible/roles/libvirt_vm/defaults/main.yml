@@ -1,0 +1,4 @@
+---
+# The nodes to create (each only if its domain does not exist yet): every
+# node of the environment for `mainbus up`, one for `mainbus rebuild`.
+libvirt_vm_nodes: "{{ groups['mainbus_nodes'] }}"

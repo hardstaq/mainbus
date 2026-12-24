@@ -1,0 +1,42 @@
+---
+# What teardown removes, from the registered env_teardown_vms and
+# env_teardown_xml; tests/env_teardown/judgements.yml checks them on fixtures.
+#
+# Both conditions, on purpose: a VM someone named "mainbus-..." by hand is
+# not removed unless MainBus created it for this environment.
+env_teardown_targets: >-
+  {{ env_teardown_xml.results
+     | selectattr('stdout', 'search', mainbus_vm_namespace)
+     | selectattr('stdout', 'search', '<mainbus:environment>' ~ mainbus_environment ~ '</mainbus:environment>')
+     | map(attribute='item') | list }}
+# Volumes of inventory nodes that have no domain at all (a teardown
+# interrupted after undefine, a domain removed by hand) are left over in
+# the environment's own pool, and `up` would reuse them. A domain with the
+# node's name that MainBus did not create still exists, so its disks are not
+# touched.
+env_teardown_volume_nodes: >-
+  {{ (env_teardown_targets
+      + (groups['mainbus_nodes'] | default([]) | select('match', '^' ~ mainbus_vm_prefix)
+         | reject('in', env_teardown_vms.list_vms) | list))
+     | unique | list }}
+# Purge deletes everything in .secrets but the age key and the root CA
+# (ADR-0030: its key is encrypted to the age key, and every client trusts
+# it, so the next `up` keeps the same CA), unless mainbus_purge_age_key is
+# set as well ("Find the generated secrets"). While the backup store VM
+# exists (down and purge leave it alone), the environment SSH key as
+# well: the store accepts only the key of its first boot, and a new one
+# would lock the next `up` out of it. This environment's store only (its
+# <backup:installation>): another environment's under the same prefix keeps
+# no key of this one. env_power boots that store first on start and shuts
+# it down last on stop (env_power_store); never among env_teardown_targets,
+# so down and purge never touch it.
+env_teardown_store: >-
+  {{ env_teardown_xml.results | default([]) | selectattr('stdout', 'defined')
+     | selectattr('stdout', 'search', mainbus_backup_store_vm_namespace | regex_escape)
+     | selectattr('stdout', 'search', mainbus_backup_store_vm_installation) | map(attribute='item') | list }}
+env_teardown_store_exists: "{{ env_teardown_store | length > 0 }}"
+env_teardown_secret_excludes: >-
+  {{ [] if env_teardown_purge_age_key
+     else ([mainbus_age_key, mainbus_ca_root_key, mainbus_ca_root_crt]
+           + ([mainbus_ssh_key, mainbus_ssh_key ~ '.pub'] if env_teardown_store_exists | bool else []))
+          | map('basename') | list }}

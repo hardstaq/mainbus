@@ -1,0 +1,74 @@
+---
+# The operator's own WireGuard peer (ADR-0026), created by `mainbus up` once
+# wg-portal is deployed (platform/wg-portal/README.md, "The operator's
+# peer"). Not an authentik user: the peer belongs to wg-portal's local admin.
+
+# Its name in wg-portal. Also how a later run finds it: a peer with this
+# display name on the interface is never created again.
+vpn_operator_peer_name: mainbus-operator
+# The client configuration, next to the kubeconfig (gitignored with the
+# whole .secrets directory). It holds the peer's private key. Named after
+# the environment: wg-quick and NetworkManager name the interface after the
+# file, so two environments' tunnels can both be imported (bin/mainbus
+# vpn-import), and the name fits Linux's 15 characters (mainbus test checks).
+vpn_operator_peer_conf: "{{ mainbus_secrets_dir }}/wg-{{ mainbus_environment }}.conf"
+
+# How the role reaches wg-portal's REST API: `kubectl exec` into the pod,
+# through the Kubernetes API (the API VIP), with the workstation's pinned
+# kubectl and the environment's kubeconfig. Never through wg-portal's
+# Ingress, which is VPN-only, and never through SSH to a node: from a cloud
+# environment only the API VIP and the VPN endpoint reach the workstation.
+vpn_operator_peer_kubectl: "{{ mainbus_bin_dir }}/kubectl --kubeconfig {{ mainbus_kubeconfig }}"
+vpn_operator_peer_namespace: mainbus-vpn
+# How long to wait for Flux to have wg-portal Ready. On a first install
+# the platform database, authentik and wg-portal come up one after the other, and the secrets
+# must have been pushed; if it is not Ready by then, the role says so and
+# `mainbus up` goes on (a later run creates the peer).
+vpn_operator_peer_ready_timeout: 1800
+# Seconds between two checks; each one prints a retry line in `mainbus up`.
+vpn_operator_peer_poll_delay: 20
+
+# The server interface, created through the API if it does not exist, and
+# put back to these values if they were changed by hand. wg-portal generates
+# and keeps its key pair (in the platform database, encrypted with the generated
+# passphrase).
+vpn_operator_peer_interface: wg0
+vpn_operator_peer_listen_port: 51820
+# What every new peer gets (ADR-0026, split tunnel): the VPN's own resolver
+# (platform/vpn-dns, not the cluster CoreDNS), with the environment's domain
+# as search domain, and only the cluster's service CIDR routed through the
+# tunnel. traefik-vpn and the resolver are in it; pod addresses are not.
+# Both from environment.yml's network.service_cidr (group_vars, "Cluster
+# networks"; with RKE2's default 10.43.0.0/16, the resolver is 10.43.0.53
+# and traefik-vpn 10.43.0.44), so the tunnels of two environments claim
+# different routes and DNS. The firewall in platform/wg-portal/deployment.yaml
+# allows the same range (${service_cidr}); mainbus test checks they agree.
+# Changing it changes the interface's defaults at the next run; existing
+# peers keep the DNS they were created with (platform/vpn-dns/README.md,
+# "Existing peers").
+#
+# Only once the resolver serves: Flux's vpn-dns and wg-portal applied at the
+# source's current revision and Ready (wg-portal's egress rule to it is in
+# that revision), and the Deployment vpn-dns available. Until then a new
+# interface gets the cluster CoreDNS (vpn_operator_peer_dns_fallback), which
+# answers the same names, and an existing one keeps its DNS: a peer handed an
+# address nothing answers on loses every name on the WireGuard apps that send
+# it every query. Polled for up to vpn_operator_peer_dns_ready_timeout
+# seconds, after wg-portal is Ready.
+vpn_operator_peer_dns: ["{{ mainbus_vpn_dns_ip }}"]
+vpn_operator_peer_dns_fallback: ["{{ mainbus_cluster_dns_ip }}"]
+vpn_operator_peer_dns_ready_timeout: 300
+vpn_operator_peer_dns_search: ["{{ mainbus_domain }}"]
+vpn_operator_peer_allowed_ips: ["{{ mainbus_service_cidr }}"]
+# What clients connect to: environment.yml, vpn.endpoint (host:port). Not
+# derived from the LoadBalancer address, which only exists where kube-vip
+# can announce one.
+vpn_operator_peer_endpoint: "{{ mainbus_env.vpn.endpoint }}"
+# 1280, the IPv6 minimum: safe on any path. The tunnel's packets leave the
+# pod through Canal's VXLAN (pod MTU 1450 on a 1500 network, 1400 on a cloud
+# private network of 1450) and may cross the internet over IPv6 (80 bytes of
+# WireGuard overhead): 1400 - 80 = 1320 would be the tightest case today,
+# 1280 leaves room for a client behind PPPoE or another tunnel.
+vpn_operator_peer_mtu: 1280
+# Keeps NAT and conntrack entries open (kube-proxy, the client's router).
+vpn_operator_peer_keepalive: 25

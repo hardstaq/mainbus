@@ -1,0 +1,67 @@
+---
+# The CDI custom resource (cluster-scoped): cdi-operator installs the
+# Containerized Data Importer 1.66.1 from it, which imports VM disks into
+# PVCs (DataVolumes). Starts from the release's cdi-cr.yaml; keys checked
+# against the CDI CRD in ../operators/cdi/cdi-operator.yaml (kubeconform).
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: CDI
+metadata:
+  name: cdi
+spec:
+  config:
+    # From cdi-cr.yaml. The Longhorn classes bind immediately, so it changes
+    # nothing today; kept so a WaitForFirstConsumer class works as expected.
+    featureGates:
+      - HonorWaitForFirstConsumer
+    # Scratch space: some imports (registry images, uploads, HTTP servers
+    # without range requests) first write to a temporary PVC that CDI always
+    # requests as Filesystem and ReadWriteOnce, whatever the DataVolume's
+    # mode. longhorn-migratable is Block and ReadWriteMany only, so scratch
+    # space must never fall back to the DataVolume's class: it is
+    # longhorn-nobackup, Longhorn's Filesystem class whose volumes are never
+    # backed up (scratch space is deleted after each import; ADR-0031).
+    scratchSpaceStorageClass: longhorn-nobackup
+  imagePullPolicy: IfNotPresent
+  # The CDI resource cannot be deleted while DataVolumes exist: CDI's
+  # webhook refuses. Unset (no default) lets it go, and the uninstall deletes
+  # the DataVolume CRD, every DataVolume and the volumes they own
+  # (release-v1.66, pkg/apiserver/webhooks/cdi-validate.go). ../README.md,
+  # "Turning the VM component on and off".
+  uninstallStrategy: BlockUninstallIfWorkloadsExist
+  # One replica of apiserver, controller and uploadproxy each: CDI's default
+  # (infra.apiServerReplicas, deploymentReplicas, uploadProxyReplicas).
+  infra:
+    nodeSelector:
+      kubernetes.io/os: linux
+  workload:
+    nodeSelector:
+      kubernetes.io/os: linux
+  # Requests sized from measurements (container working set and CPU, median over
+  # 6 h of the monitoring stack's data, rounded up), in place of the
+  # operator's built-in 100m/150Mi each. No limits, as upstream. Importer and
+  # upload pods are sized by config.podResourceRequirements (CDI's defaults
+  # kept). See ../README.md, Resources.
+  # The variables make the JSON lines longer than 120 characters; a
+  # literal block cannot be wrapped without changing the patch.
+  # yamllint disable rule:line-length
+  customizeComponents:
+    patches:
+      - resourceType: Deployment
+        resourceName: cdi-apiserver
+        type: strategic
+        patch: |
+          {"spec": {"template": {"spec": {"containers": [
+            {"name": "cdi-apiserver", "resources": {"requests": {"cpu": "${sizing_vms_cdi_apiserver_requests_cpu:=5m}", "memory": "${sizing_vms_cdi_apiserver_requests_memory:=32Mi}"}}}]}}}}
+      - resourceType: Deployment
+        resourceName: cdi-deployment
+        type: strategic
+        patch: |
+          {"spec": {"template": {"spec": {"containers": [
+            {"name": "cdi-deployment", "resources": {"requests": {"cpu": "${sizing_vms_cdi_deployment_requests_cpu:=10m}", "memory": "${sizing_vms_cdi_deployment_requests_memory:=112Mi}"}}}]}}}}
+      - resourceType: Deployment
+        resourceName: cdi-uploadproxy
+        type: strategic
+        patch: |
+          {"spec": {"template": {"spec": {"containers": [
+            {"name": "cdi-uploadproxy", "resources": {"requests": {"cpu": "${sizing_vms_cdi_uploadproxy_requests_cpu:=5m}", "memory": "${sizing_vms_cdi_uploadproxy_requests_memory:=16Mi}"}}}]}}}}
+  # yamllint enable rule:line-length

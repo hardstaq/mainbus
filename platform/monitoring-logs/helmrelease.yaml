@@ -1,0 +1,160 @@
+---
+# Loki (ADR-0012, README.md). This file holds the settings that do not
+# depend on where Loki stores its data. Storage comes from the values in
+# storage-object-store.yaml: the environment's object store.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: loki
+  namespace: mainbus-monitoring
+spec:
+  interval: 30m
+  timeout: 15m
+  chart:
+    spec:
+      chart: loki
+      # Must match releases/<version>.yaml (monitoring.loki).
+      version: 21.6.5
+      sourceRef:
+        kind: HelmRepository
+        name: grafana-community
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  # Storage settings, merged first; the inline values below win on overlap.
+  valuesFrom:
+    - kind: ConfigMap
+      name: loki-storage-values
+      valuesKey: values.yaml
+  values:
+    loki:
+      # One tenant (ADR-0012): labels separate the log streams.
+      auth_enabled: false
+      # No phone-home (architecture.md: the customer can leave).
+      analytics:
+        reporting_enabled: false
+      limits_config:
+        # Loki 3 structured metadata: high-cardinality fields (host, run_id,
+        # pod, ...) stay queryable without becoming stream labels (ADR-0012).
+        allow_structured_metadata: true
+        # The environment's logs.retention, in hours (environment.yml; the
+        # lab keeps seven days). Per customer for audit logs (ADR-0004).
+        retention_period: ${loki_retention}
+        # >>> log gates: deletes and query limits (README.md, "Deletes" and "Query limits") >>>
+        # Nobody deletes logs on request: the API (POST /loki/api/v1/delete)
+        # is unauthenticated and Loki has one tenant, so whoever reaches port
+        # 3100 could erase the trail of what happened. Retention (compactor)
+        # is not a delete request and keeps working. Disabled makes Loki log
+        # a cache generation notice (README.md, "Deletes"). tests/render/
+        # validate.py refuses filter-only, filter-and-delete and allow_deletes.
+        deletion_mode: disabled
+        # Limits so that one reader with Grafana's Explore cannot exhaust
+        # Loki (1Gi, one binary). 0 would mean unlimited, so a check refuses
+        # a zero or a missing one (tests/render/validate.py, "log gates:
+        # query limits", with the ceilings). Each comment: the value, why,
+        # what Loki 3.7.8 answered when it was measured
+        # (README.md, "Query limits" has the texts a reader sees).
+        # The longest span of one query: the retention (7 days in the lab),
+        # so Explore reaches everything kept and not a day more. 48h is the
+        # accepted alternative: change both ranges together. Refused: 169h,
+        # "the query time range exceeds the limit (query length: 169h0m0s,
+        # limit: 1w)".
+        max_query_length: 168h
+        # The longest range inside a metric query ([7d] in count_over_time):
+        # the same reason and the same alternative. Measured on the lab: a
+        # query_range whose range is [169h] is refused by max_query_length
+        # (the range counts: "query length: 170h0m0s"), but an INSTANT query
+        # with [169h] or [30d] is answered: the frontend splits it into 15
+        # minute pieces before this limit looks at it, so this limit alone
+        # refuses nothing there. What bounds such a query is
+        # max_query_bytes_read, query_timeout and the retention.
+        max_query_range: 168h
+        # Lines one query returns. Grafana asks for 1000 by default (the
+        # data source's maxLines) and no dashboard asks for more. Refused:
+        # limit=3000, "max entries limit per query exceeded, limit >
+        # max_entries_limit_per_query (3000 > 2000)".
+        max_entries_limit_per_query: 2000
+        # Series one metric query returns (Loki's default, made explicit so
+        # a change of Loki's default cannot lift it). Refused: sum by (pod)
+        # over 600 streams, "maximum number of series (500) reached for a
+        # single query".
+        max_query_series: 500
+        # Matchers in the stream selectors of one query: a few legitimate
+        # ones, never hundreds (Loki's default is 1000). Refused: a selector
+        # with 151, "max streams matchers per query exceeded, matchers-count
+        # > limit (151 > 100)".
+        max_streams_matchers_per_query: 100
+        # Chunks one query opens; a week of the lab opened 254 in a probe
+        # (Loki's default is 2 million: one query could open the whole
+        # bucket). A ceiling well above what the
+        # dashboards open.
+        max_chunks_per_query: 50000
+        # Bytes one query may read in total, judged before it runs from the
+        # index statistics, so a selector over everything for a week is
+        # refused at once instead of timing out. The dashboards read 47.5 MB
+        # at most and a 7 day probe of the lab 146 MB; an all-logs regex scan
+        # of several days on a larger installation is estimated at 5 to 9
+        # GB: to be re-measured there before tightening. Measured with the
+        # limit lowered to 1KB (2GB needs gigabytes): a metric query was
+        # refused with "the query would read too many bytes (query: 600
+        # KiB, limit: 1.0 KiB)"; a log query with limit=5 over the same
+        # data was answered, so this limit guards metric queries only.
+        max_query_bytes_read: 2GB
+        # Bytes one split sub-query (15m) may read in a querier (Loki's
+        # default is 150GB, in practice none). Measured lowered to 1KB: "shard
+        # query is too large to execute on a single querier" for log and
+        # metric queries alike.
+        max_querier_bytes_read: 256MB
+        # A query runs 60 s at most (the chart sets 300 s). Grafana's data
+        # proxy gives up at 30 s anyway
+        # (platform/monitoring-metrics/helmrelease.yaml), so this binds API
+        # clients and keeps no querier busy for minutes. Measured lowered to 1ms:
+        # HTTP 504 "request timed out, decrease the duration of the request
+        # or add more label matchers".
+        query_timeout: 60s
+        # <<< log gates <<<
+      compactor:
+        retention_enabled: true
+      querier:
+        # Queries a querier runs at once (Loki's default is 4): the rest
+        # wait in the queue, so a reader's burst cannot take every core and
+        # the memory of the single binary from the collector's pushes.
+        max_concurrent: 4
+      ui:
+        enabled: false
+
+    # Single-binary Loki needs no gateway; clients talk to loki:3100.
+    gateway:
+      enabled: false
+    # Memcached caches default to several GiB of RAM; not worth it at this
+    # size.
+    chunksCache:
+      enabled: false
+    resultsCache:
+      enabled: false
+    # The canary and its Helm test are a second log agent on every node.
+    lokiCanary:
+      enabled: false
+    test:
+      enabled: false
+    # Loki alerting rules are not part of v0.1; no rules sidecar.
+    sidecar:
+      rules:
+        enabled: false
+
+    # Alloy scrapes Loki through this ServiceMonitor.
+    monitoring:
+      serviceMonitor:
+        enabled: true
+        interval: 30s
+
+    singleBinary:
+      resources:
+        requests:
+          cpu: ${sizing_monitoring_logs_loki_requests_cpu:=100m}
+          memory: ${sizing_monitoring_logs_loki_requests_memory:=256Mi}
+        limits:
+          memory: ${sizing_monitoring_logs_loki_limits_memory:=1Gi}

@@ -1,0 +1,45 @@
+---
+# mainbus reserve (ADR-0038, "mainbus reserve"; https://docs.hardstaq.com/mainbus/hcloud.html): the Hetzner
+# objects of an environment that have a stable identity and no server. The
+# tests (tests/hcloud_reserve) set the endpoint and the file to the stub API
+# and a temporary directory.
+
+# present creates or converges them and writes provider.yml; absent deletes
+# them in order (the Load Balancer first, the SSH key last) and removes the
+# file. Servers and Volumes are not this role's: mainbus down and mainbus purge
+# delete them first.
+hcloud_reserve_state: present
+
+# Every module of hetzner.hcloud is given this endpoint (module_defaults in
+# tasks/main.yml, whichever playbook includes the role), so an HCLOUD_ENDPOINT
+# in the operator's shell never redirects the token. https only; http only to the tests' stub on loopback.
+hcloud_reserve_endpoint: https://api.hetzner.cloud/v1
+
+# The generated, committed inventory file (never edited by hand).
+hcloud_reserve_provider_file: "{{ mainbus_env_dir }}/inventory/provider.yml"
+
+# The Load Balancer's type, per environment from environment.yml's
+# hcloud.loadbalancer_type: without it LB11, 5 services and 25 targets, of
+# which the three services here use 3 (ADR-0038, "Addresses"). A changed
+# value changes an existing Load Balancer's type on the next mainbus reserve
+# (hetzner.hcloud.load_balancer calls Hetzner's change_type action).
+hcloud_reserve_lb_type: "{{ mainbus_env.hcloud.loadbalancer_type | default('lb11') }}"
+
+# The health check of the API's service (6443): http on /readyz with tls
+# (Hetzner's "Use HTTPS for health check"), which fails on a server cut off
+# from etcd's quorum, so the Load Balancer drops it; a tcp check would keep
+# it in rotation, since it still accepts TCP. The API server admits
+# anonymous requests on /readyz alone on hcloud (cluster_access,
+# cluster_access_anonymous_readyz; ADR-0038, "The API's health check").
+# 200 only: /readyz answers 500 while a
+# check fails, and a 401 or 403 would mean the anonymous stanza is gone.
+hcloud_reserve_api_health_check:
+  protocol: http
+  port: 6443
+  interval: 3
+  timeout: 2
+  retries: 2
+  http:
+    path: /readyz
+    tls: true
+    status_codes: ["200"]

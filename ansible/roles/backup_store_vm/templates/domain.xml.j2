@@ -1,0 +1,67 @@
+<domain type='kvm'>
+  <name>{{ backup_store_vm_name }}</name>
+  <!-- Not the nodes' metadata (mainbus_vm_namespace): teardown selects
+       domains by it and must never touch the backups; stop and start power
+       the store apart, by this metadata (https://docs.hardstaq.com/mainbus/backups.html#the-store). -->
+  <metadata>
+    <backup:store xmlns:backup='{{ backup_store_vm_namespace }}'>
+      <backup:installation>{{ mainbus_environment }}</backup:installation>
+      <backup:release>{{ mainbus_release }}</backup:release>
+    </backup:store>
+  </metadata>
+  <memory unit='MiB'>{{ mainbus_backup_store_vm.memory_mib }}</memory>
+  <currentMemory unit='MiB'>{{ mainbus_backup_store_vm.memory_mib }}</currentMemory>
+  <vcpu placement='static'>{{ mainbus_backup_store_vm.vcpus }}</vcpu>
+  <!-- First boot through QEMU fw_cfg, as for the nodes: a wrapper free of
+       commas, quotes and angle brackets carrying the script in base64
+       (libvirt_vm's domain.xml.j2 says why). -->
+  <sysinfo type='fwcfg'>
+    <entry name='opt/org.opensuse.combustion/script'>{{ backup_store_vm_combustion | e }}</entry>
+  </sysinfo>
+  <os>
+    <type arch='x86_64' machine='q35'>hvm</type>
+    <boot dev='hd'/>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+  </features>
+  <!-- As the nodes (libvirt_vm): with host-model and no display, the first
+       boot spins at 100% CPU and never sends a packet. -->
+  <cpu mode='host-passthrough' check='none' migratable='on'/>
+  <clock offset='utc'/>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <devices>
+    <disk type='volume' device='disk'>
+      <driver name='qemu' type='qcow2' discard='unmap'/>
+      <source pool='{{ backup_store_vm_pool.name }}' volume='{{ backup_store_vm_root_volume }}'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <!-- Garage's metadata and data. The serial names it in the guest:
+         /dev/disk/by-id/virtio-<serial> (backup_store_garage). -->
+    <disk type='volume' device='disk'>
+      <driver name='qemu' type='qcow2' discard='unmap'/>
+      <source pool='{{ backup_store_vm_pool.name }}' volume='{{ backup_store_vm_data_volume }}'/>
+      <target dev='vdb' bus='virtio'/>
+      <serial>{{ backup_store_vm_data_serial }}</serial>
+    </disk>
+    <interface type='network'>
+      <source network='{{ mainbus_network.name }}'/>
+      <mac address='{{ mainbus_backup_store_vm.mac }}'/>
+      <model type='virtio'/>
+    </interface>
+    <serial type='pty'>
+      <target port='0'/>
+    </serial>
+    <console type='pty'>
+      <target type='serial' port='0'/>
+    </console>
+    <graphics type='vnc' listen='127.0.0.1' autoport='yes'/>
+    <rng model='virtio'>
+      <backend model='random'>/dev/urandom</backend>
+    </rng>
+    <memballoon model='virtio'/>
+  </devices>
+</domain>

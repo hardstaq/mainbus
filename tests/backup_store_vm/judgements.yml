@@ -1,0 +1,89 @@
+---
+# Offline checks of the second-store guard of backup_store_vm: another
+# domain with the prefix that carries the store's MAC or a store's metadata
+# naming this environment stops the role before it changes anything
+# (vars/main.yml); another environment's store does not. Fixtures shaped
+# like the registered virsh output in, the expected selection out. Run by
+# `mainbus test` with the libvirt sample's inventory; needs no libvirt.
+- name: Second-store selection
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/backup_store_vm/defaults/main.yml
+    - ../../ansible/roles/backup_store_vm/vars/main.yml
+  vars:
+    mac: "{{ mainbus_backup_store_vm.mac }}"
+    # A node: the nodes' namespace and a MAC of its own.
+    node: >-
+      <domain type='kvm'><name>X</name><metadata><mainbus:node
+      xmlns:mainbus="https://hardstaq.com/ns/mainbus/1">
+      <mainbus:environment>{{ mainbus_environment }}</mainbus:environment>
+      </mainbus:node></metadata><devices><interface type='network'>
+      <mac address='52:54:00:00:00:01'/></interface></devices></domain>
+    # A store under an earlier namespace and another MAC, metadata in the
+    # double quotes libvirt prints it with.
+    earlier_store: >-
+      <domain type='kvm'><name>X</name><metadata><old:store
+      xmlns:old="https://hardstaq.com/ns/mainbus-old-store/1">
+      <old:installation>{{ mainbus_environment }}</old:installation>
+      </old:store></metadata><devices><interface type='network'>
+      <mac address='52:54:00:00:00:02'/></interface></devices></domain>
+    # No metadata at all, but the store's MAC (upper case).
+    same_mac: >-
+      <domain type='kvm'><name>X</name><devices><interface type='network'>
+      <mac address='{{ mac | upper }}'/></interface></devices></domain>
+    # Today's store metadata under another name.
+    current_ns: >-
+      <domain type='kvm'><name>X</name><metadata><backup:store
+      xmlns:backup='{{ backup_store_vm_namespace }}'>
+      <backup:installation>{{ mainbus_environment }}</backup:installation>
+      </backup:store></metadata></domain>
+    plain: <domain type='kvm'><name>X</name></domain>
+    # Another environment's store (a lab2's backup store,
+    # under this prefix too) with its own MAC: not this one's.
+    other_env_store: >-
+      <domain type='kvm'><name>X</name><metadata><backup:store
+      xmlns:backup="{{ backup_store_vm_namespace }}">
+      <backup:installation>{{ mainbus_environment }}2</backup:installation>
+      </backup:store></metadata><devices><interface type='network'>
+      <mac address='52:54:00:00:00:03'/></interface></devices></domain>
+    # Another environment's store, but with this one's MAC: it would clash.
+    other_env_same_mac: >-
+      <domain type='kvm'><name>X</name><metadata><backup:store
+      xmlns:backup="{{ backup_store_vm_namespace }}"><backup:installation>other</backup:installation>
+      </backup:store></metadata><devices><interface type='network'>
+      <mac address='{{ mac }}'/></interface></devices></domain>
+  tasks:
+    - name: The fixtures use the inventory's store
+      ansible.builtin.assert:
+        that:
+          - backup_store_vm_name.startswith(mainbus_vm_prefix)
+          - mac | length == 17
+        quiet: true
+
+    - name: Other stores are selected, nodes, plain domains, other environments' stores and the store itself are not
+      ansible.builtin.assert:
+        that:
+          - backup_store_vm_others == ['p-earlier', 'p-mac', 'p-current', 'p-other-mac']
+        fail_msg: "{{ backup_store_vm_others }}"
+        quiet: true
+      vars:
+        backup_store_vm_others_xml:
+          results:
+            - {item: p-node, stdout: "{{ node }}"}
+            - {item: p-earlier, stdout: "{{ earlier_store }}"}
+            - {item: p-mac, stdout: "{{ same_mac }}"}
+            - {item: p-current, stdout: "{{ current_ns }}"}
+            - {item: p-plain, stdout: "{{ plain }}"}
+            - {item: p-other-env, stdout: "{{ other_env_store }}"}
+            - {item: p-other-mac, stdout: "{{ other_env_same_mac }}"}
+            - {item: "{{ backup_store_vm_name }}", stdout: "{{ current_ns }}"}
+
+    - name: No other domain selects nothing
+      ansible.builtin.assert:
+        that:
+          - backup_store_vm_others == []
+        fail_msg: "{{ backup_store_vm_others }}"
+        quiet: true
+      vars:
+        backup_store_vm_others_xml: {results: [], skipped: true}

@@ -1,0 +1,85 @@
+---
+# How a node that hangs comes back by itself
+# (https://docs.hardstaq.com/mainbus/maintenance.html#a-node-cut-off-from-the-network;
+# group_vars mainbus_node_recovery*). Always: the
+# hung task detector, which only logs the stacks of tasks blocked in D
+# state. With environment.yml's node_recovery.enabled: those tasks panic the
+# node, which reboots, and systemd arms the hardware watchdog, which resets
+# a node whose PID 1 stops. Off: the same files, saying so, so turning it
+# off on a node that had it on takes effect too. Both are files in the
+# writable /etc, read at every boot, and applied here at once.
+
+- name: Let the kernel report tasks blocked in D state, and with node_recovery panic
+  ansible.builtin.template:
+    src: mainbus-node-recovery.sysctl.conf.j2
+    dest: "{{ node_base_recovery_sysctl_file }}"
+    mode: "0644"
+  register: node_base_recovery_sysctl
+
+# Here, not in a handler: the check below reads what the kernel runs with.
+- name: Apply the hung task settings now  # noqa: no-handler
+  ansible.builtin.command:
+    argv: [sysctl, "--load={{ node_base_recovery_sysctl_file }}"]
+  when: node_base_recovery_sysctl is changed
+  changed_when: true
+
+- name: Create systemd's drop-in directory for its own settings
+  ansible.builtin.file:
+    path: "{{ node_base_recovery_watchdog_dropin | dirname }}"
+    state: directory
+    mode: "0755"
+
+- name: Arm the hardware watchdog with node_recovery, leave it unarmed without
+  ansible.builtin.template:
+    src: mainbus-watchdog.conf.j2
+    dest: "{{ node_base_recovery_watchdog_dropin }}"
+    mode: "0644"
+  register: node_base_recovery_watchdog
+
+# PID 1 reads system.conf.d only when it starts: re-executed, which keeps
+# every unit running (what an update of systemd does). Only when the file
+# changed.
+- name: Let systemd read its watchdog setting again  # noqa: no-handler
+  ansible.builtin.systemd_service:
+    daemon_reexec: true
+  when: node_base_recovery_watchdog is changed
+
+- name: Read the hung task settings the kernel runs with
+  ansible.builtin.command:
+    argv: [sysctl, -n, kernel.hung_task_timeout_secs, kernel.hung_task_panic, kernel.panic]
+  register: node_base_recovery_sysctl_now
+  changed_when: false
+  failed_when: false
+
+- name: Read the watchdog interval systemd runs with
+  ansible.builtin.command:
+    argv: [busctl, get-property, org.freedesktop.systemd1, /org/freedesktop/systemd1,
+           org.freedesktop.systemd1.Manager, RuntimeWatchdogUSec]
+  register: node_base_recovery_watchdog_usec
+  changed_when: false
+  failed_when: false
+
+- name: Check the node's recovery settings
+  ansible.builtin.assert:
+    that: node_base_recovery_problems | length == 0
+    fail_msg: "{{ inventory_hostname }}: {{ node_base_recovery_problems | join('; ') }}"
+    quiet: true
+
+- name: Look for the watchdog device
+  ansible.builtin.stat:
+    path: "{{ node_base_recovery_watchdog_device }}"
+    get_checksum: false
+  register: node_base_recovery_device
+  when: node_base_recovery | bool
+
+# systemd arms nothing without a device and says so only in its debug log.
+# The hung task panic does not need one.
+- name: Say that this node has no watchdog device
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ inventory_hostname }} has no {{ node_base_recovery_watchdog_device }}: node_recovery
+      arms no watchdog here, only the hung task panic brings the node back
+      (https://docs.hardstaq.com/mainbus/maintenance.html#a-node-cut-off-from-the-network).
+  when:
+    - node_base_recovery | bool
+    - not (node_base_recovery_device.stat.exists | default(false))

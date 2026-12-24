@@ -1,0 +1,161 @@
+---
+# The nodes on Hetzner Cloud (ADR-0038, "Servers, image and first boot"),
+# from environment.yml's hcloud section, the inventory's nodes and the
+# objects of mainbus reserve. Fixed by the ADR, so vars, not defaults.
+hcloud_nodes_env: "{{ mainbus_environment }}"
+hcloud_nodes_cfg: "{{ mainbus_env.hcloud | default({}) }}"
+hcloud_nodes_location: "{{ hcloud_nodes_cfg.location | default('') }}"
+hcloud_nodes_server_type: "{{ hcloud_nodes_cfg.server_type | default('') }}"
+
+# mainbus reserve's objects, by the names it gives them (roles/hcloud_reserve,
+# vars/main.yml): each node's Primary IP is named like the node, and so is
+# its server.
+hcloud_nodes_prefix: mainbus-{{ hcloud_nodes_env }}
+hcloud_nodes_names:
+  network: "{{ hcloud_nodes_prefix }}"
+  firewall: "{{ hcloud_nodes_prefix }}-nodes"
+  placement_group: "{{ hcloud_nodes_prefix }}"
+  ssh_key: "{{ mainbus_hcloud_ssh_key }}"
+  # Read only by mainbus up's preflight (tasks/check.yml).
+  floating_ip: "{{ hcloud_nodes_prefix }}-vpn"
+  load_balancer: "{{ hcloud_nodes_prefix }}-ingress"
+
+# Each node's Volumes, <node>-<kind>: Longhorn's (ext4, labelled longhorn),
+# containerd's (XFS, rke2-images), both found by those labels by node_base
+# (group_vars, mainbus_node_data_disk and mainbus_node_images_disk), and
+# the seed (ext4, labelled combustion, with combustion/script), deleted
+# after the first boot.
+hcloud_nodes_volume_kinds: [data, images, seed]
+
+# mainbus node-image's snapshots of the release's OS for this environment, as
+# Hetzner is asked for them (a snapshot has no name); the judgement checks
+# the labels again, whatever the API answered.
+hcloud_nodes_snapshot_selector: mainbus/env={{ hcloud_nodes_env }},mainbus/os={{ hcloud_nodes_os_id }}
+
+# Every object carries the environment's label, and nothing without it is
+# changed or deleted. A server also carries its node and role: the Load
+# Balancer's target is mainbus/env=<env>,mainbus/role=server
+# (hcloud_reserve_target_selector). mainbus/first-boot=pending from its
+# create until its first boot is done: a run that stops in between is
+# resumed by the next one (tasks/first_boot.yml).
+hcloud_nodes_labels:
+  mainbus/env: "{{ hcloud_nodes_env }}"
+hcloud_nodes_pending: {mainbus/first-boot: pending}
+# mainbus rebuild's mark from the node's removal from the cluster
+# (roles/node_rebuild, tasks/hcloud.yml) until its disk is written again,
+# when the label becomes pending (tasks/first_boot.yml).
+hcloud_nodes_rebuilding: {mainbus/first-boot: rebuild}
+# Of the node being handled (tasks/node.yml's loop variable).
+hcloud_nodes_server_labels: >-
+  {{ hcloud_nodes_labels | combine({'mainbus/node': hcloud_nodes_node,
+     'mainbus/role': 'server' if hcloud_nodes_node in groups['rke2_servers'] | default([]) else 'agent'}) }}
+# Its labels until its disk holds the snapshot's first boot: pending, or the
+# mark of mainbus rebuild while the old disk is still there.
+hcloud_nodes_boot_labels: >-
+  {{ hcloud_nodes_server_labels | combine(hcloud_nodes_rebuilding
+     if hcloud_nodes_actions[hcloud_nodes_node] == 'rebuild' else hcloud_nodes_pending) }}
+hcloud_nodes_ip: "{{ hostvars[hcloud_nodes_node].mainbus_node_ip | default('') }}"
+hcloud_nodes_public_ip: "{{ hostvars[hcloud_nodes_node].ansible_host | default('') }}"
+
+# What the API holds (tasks/lookup.yml sets hcloud_nodes_found) judged:
+# each node's action, the snapshot a create uses, and what stops the run
+# before any change (ansible/filter_plugins/mainbus_hcloud_nodes.py).
+hcloud_nodes_spec:
+  env: "{{ hcloud_nodes_env }}"
+  state: "{{ hcloud_nodes_state }}"
+  nodes: "{{ hcloud_nodes_nodes }}"
+  node_ips: "{{ mainbus_node_ips }}"
+  public_ips: "{{ dict(hcloud_nodes_nodes | zip(hcloud_nodes_nodes | map('extract', hostvars, 'ansible_host'))) }}"
+  location: "{{ hcloud_nodes_location }}"
+  server_type: "{{ hcloud_nodes_server_type }}"
+  os_id: "{{ hcloud_nodes_os_id }}"
+  network: "{{ hcloud_nodes_names.network }}"
+  volume_kinds: "{{ hcloud_nodes_volume_kinds }}"
+  volume_gb: "{{ hcloud_nodes_volume_gb }}"
+  rebuild: "{{ hcloud_nodes_rebuild }}"
+hcloud_nodes_plan: "{{ hcloud_nodes_found | mainbus_hcloud_nodes_plan(hcloud_nodes_spec) }}"
+
+# What stops the run before any call: the environment, as mainbus reserve
+# judges it (it builds what the servers take), with the Volumes' sizes
+# when it creates, and each node in the inventory and in provider.yml.
+hcloud_nodes_problems: >-
+  {{ (['The nodes on Hetzner Cloud need an hcloud section in ' ~ mainbus_env_file
+       ~ ' (and no libvirt one; ADR-0038).'] if mainbus_provider != 'hcloud' else [])
+     + (mainbus_env | default({}) | mainbus_hcloud_reserve_problems(mainbus_env_file, mainbus_node_ips))
+     + ((mainbus_env | default({}) | mainbus_hcloud_size_problems) if hcloud_nodes_state == 'present' else [])
+     + (hcloud_nodes_nodes | reject('in', groups['mainbus_nodes'] | default([]))
+        | map('regex_replace', '^(.*)$', '\1 is not a host of mainbus_nodes.') | list)
+     + (hcloud_nodes_nodes | select('in', groups['mainbus_nodes'] | default([]))
+        | map('extract', hostvars) | rejectattr('ansible_host', 'defined')
+        | map(attribute='inventory_hostname') | map('regex_replace', '^(.*)$',
+          '\1 has no ansible_host: provider.yml, which mainbus reserve writes, gives each node its Primary IP.')
+        | list) }}
+
+# How the controller reaches a server, as mainbus hcloud-smoke does: the
+# environment's key only, a known_hosts file of its own (the rescue
+# system's, a temporary file; the node's, the environment's known_hosts,
+# where the node's old entry is forgotten first), root.
+hcloud_nodes_ssh_argv: >-
+  {{ [hcloud_nodes_ssh, '-F', '/dev/null', '-i', mainbus_ssh_key, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
+      '-o', 'UserKnownHostsFile=' ~ hcloud_nodes_known_hosts, '-o', 'StrictHostKeyChecking=accept-new',
+      '-o', 'ConnectTimeout=5', 'root@' ~ hcloud_nodes_public_ip] }}
+
+# mainbus up's preflight on Hetzner Cloud (tasks/check.yml):
+# what it reads and how it judges it, every problem with its fix.
+#
+# The tokens bin/mainbus decrypts for mainbus up and hands to its playbook
+# only; their values never leave the lookup but as a length.
+hcloud_nodes_check_missing_tokens: >-
+  {{ (['HCLOUD_TOKEN (cluster_write)'] if lookup('ansible.builtin.env', 'HCLOUD_TOKEN') | length == 0 else [])
+     + (['MAINBUS_HCLOUD_FAILOVER_TOKEN (cluster_failover)']
+        if lookup('ansible.builtin.env', 'MAINBUS_HCLOUD_FAILOVER_TOKEN') | length == 0 else []) }}
+hcloud_nodes_check_endpoint_ok: >-
+  {{ hcloud_nodes_endpoint is match('https://')
+     or hcloud_nodes_endpoint is match('http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/') }}
+# Whether anything is looked up: not while environment.yml or provider.yml
+# is wrong or incomplete (mainbus_env_problems says why, or, when it finds
+# nothing, hcloud_nodes_problems does), since what to look for (the names,
+# the release's OS, the addresses) comes from them. The next run, once they
+# are fixed, asks Hetzner.
+hcloud_nodes_check_ready: >-
+  {{ hcloud_nodes_check_missing_tokens | length == 0 and hcloud_nodes_check_endpoint_ok | bool
+     and mainbus_env_problems | length == 0 and hcloud_nodes_problems | length == 0 }}
+hcloud_nodes_check_spec: >-
+  {{ hcloud_nodes_spec | combine({'names': hcloud_nodes_names,
+                                  'addresses': mainbus_provider_addresses | default({})}) }}
+# The VPN Floating IP's id as the Write token sees it, and as the servers'
+# failover token does (none when Hetzner refused that token).
+hcloud_nodes_check_vpn_id: >-
+  {{ (hcloud_nodes_check_floating_ip.hcloud_floating_ip_info | default([]) | select | first | default({})).id
+     | default('') | string }}
+hcloud_nodes_check_failover_ids: >-
+  {{ hcloud_nodes_check_failover.hcloud_floating_ip_info | default([]) | select | map(attribute='id')
+     | map('string') | list }}
+hcloud_nodes_check_judged: >-
+  {{ (['The Hetzner tokens mainbus up needs are not in this run' ~ "'" ~ 's environment: '
+       ~ hcloud_nodes_check_missing_tokens | join(', ') ~ '. Run mainbus up -e ' ~ hcloud_nodes_env
+       ~ ': bin/mainbus decrypts them from environments/' ~ hcloud_nodes_env ~ '/secrets/hcloud.sops.yaml and'
+       ~ ' hands them to this run only (https://docs.hardstaq.com/mainbus/hcloud.html#how-a-run-gets-the-token).']
+      if hcloud_nodes_check_missing_tokens | length > 0 else [])
+     + (['hcloud_nodes_endpoint must be https://, or http:// to a loopback address. Found: '
+         ~ hcloud_nodes_endpoint] if not hcloud_nodes_check_endpoint_ok | bool else [])
+     + (hcloud_nodes_problems if hcloud_nodes_check_missing_tokens | length == 0
+                                 and hcloud_nodes_check_endpoint_ok | bool
+                                 and mainbus_env_problems | length == 0 else [])
+     + (['Hetzner did not answer the lookups of mainbus up' ~ "'" ~ 's preflight (' ~ hcloud_nodes_endpoint
+         ~ ') with the Write token (HCLOUD_TOKEN): ' ~ hcloud_nodes_check_error | trim | regex_replace('[.]$', '')
+         ~ '. Unauthorized means that the token stored as cluster_write is not this project' ~ "'" ~ 's or was'
+         ~ ' revoked: make a new Read & Write token in the console of project '
+         ~ hcloud_nodes_cfg.projects.cluster | default('?') ~ ', then mainbus hcloud-token-set -e ' ~ hcloud_nodes_env
+         ~ ' --project cluster --force.']
+        if hcloud_nodes_check_error | length > 0 else [])
+     + ((hcloud_nodes_found | mainbus_hcloud_up_problems(hcloud_nodes_check_spec))
+        if hcloud_nodes_check_ready | bool and hcloud_nodes_check_error | length == 0 else [])
+     + (['Hetzner refused the servers' ~ "'" ~ ' failover token (cluster_failover, MAINBUS_HCLOUD_FAILOVER_TOKEN)'
+         ~ ' when asked for the VPN Floating IP ' ~ hcloud_nodes_names.floating_ip ~ ', or it sees another one:'
+         ~ ' mainbus up writes it to every server, and keepalived could not move the VPN address with it. Make a'
+         ~ ' Read & Write token in the console of project ' ~ hcloud_nodes_cfg.projects.cluster | default('?')
+         ~ ', then mainbus hcloud-token-set -e ' ~ hcloud_nodes_env ~ ' --project cluster --kind failover --force.']
+        if hcloud_nodes_check_ready | bool and hcloud_nodes_check_error | length == 0
+           and hcloud_nodes_check_vpn_id | length > 0
+           and hcloud_nodes_check_vpn_id not in hcloud_nodes_check_failover_ids else []) }}

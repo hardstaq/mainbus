@@ -1,0 +1,73 @@
+---
+# Removes what the PITR drill creates, by the drill's label only, so it
+# never touches an object of the platform: the recovered copy (its volumes
+# and the plugin's Role go with it, by owner reference), the scratch
+# Database (reclaim policy delete: CloudNativePG drops the database on the
+# live cluster) and a base backup's object the drill took (the backup's
+# data stays in the archive until the retention policy drops it). Run
+# before the drill (leftovers of a run that stopped) and after it.
+
+# The recovered copy's Longhorn volumes, by their PersistentVolumes' names:
+# once the claims are gone Longhorn still removes its engines and replicas
+# for a while, and the etcd drill that follows refuses a snapshot taken
+# while they go.
+- name: Read the recovered copy's volumes
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} -n {{ release_drill_cnpg_namespace }} get pvc
+      -l cnpg.io/cluster={{ release_drill_pitr_cluster }}
+      -o jsonpath={.items[*].spec.volumeName}
+  register: release_drill_pitr_volumes
+  changed_when: false
+
+- name: Delete the drill's Clusters, Databases and Backups
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} -n {{ release_drill_cnpg_namespace }} delete
+      {{ item }} -l {{ release_drill_label }}=pitr --ignore-not-found --wait
+      --timeout={{ release_drill_pitr_cleanup_timeout }}s
+  loop:
+    - clusters.postgresql.cnpg.io
+    - databases.postgresql.cnpg.io
+    - backups.postgresql.cnpg.io
+  register: release_drill_pitr_deleted
+  changed_when: "'deleted' in release_drill_pitr_deleted.stdout"
+
+- name: Wait until the recovered copy's volumes are gone
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} -n {{ release_drill_cnpg_namespace }} get pvc
+      -l cnpg.io/cluster={{ release_drill_pitr_cluster }} -o name
+  register: release_drill_pitr_pvcs
+  until: release_drill_pitr_pvcs.rc == 0 and release_drill_pitr_pvcs.stdout | trim | length == 0
+  retries: "{{ (release_drill_pitr_cleanup_timeout | int / 10) | round(0, 'ceil') | int }}"
+  delay: 10
+  changed_when: false
+
+- name: Wait until Longhorn has removed the recovered copy's volumes
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} -n longhorn-system get
+      volumes.longhorn.io,engines.longhorn.io,replicas.longhorn.io
+      -l 'longhornvolume in ({{ release_drill_pitr_volumes.stdout.split() | join(",") }})' -o name
+  register: release_drill_pitr_longhorn
+  until: release_drill_pitr_longhorn.rc == 0 and release_drill_pitr_longhorn.stdout | trim | length == 0
+  retries: "{{ (release_drill_pitr_cleanup_timeout | int / 10) | round(0, 'ceil') | int }}"
+  delay: 10
+  changed_when: false
+  when: release_drill_pitr_volumes.stdout | trim | length > 0
+
+# Asked on the live primary, which this run read before writing to it.
+- name: Wait until the scratch database is dropped
+  ansible.builtin.command:
+    argv: >-
+      {{ release_drill_kubectl.split()
+         + ['-n', release_drill_cnpg_namespace, 'exec', release_drill_cnpg_primary, '-c', 'postgres', '--',
+            'psql', '-qAt', '-d', 'postgres', '-c',
+            "select count(*) from pg_database where datname = '" ~ release_drill_pitr_database ~ "'"] }}
+  register: release_drill_pitr_dropped
+  until: release_drill_pitr_dropped.rc == 0 and release_drill_pitr_dropped.stdout | trim == '0'
+  retries: 30
+  delay: 5
+  changed_when: false
+  when: release_drill_cnpg_primary | default('', true) | length > 0

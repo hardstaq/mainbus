@@ -1,0 +1,7 @@
+---
+# Cluster UI (Headlamp, ADR-0017). Stateless and holds no volume, so the
+# namespace can be pruned.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mainbus-headlamp

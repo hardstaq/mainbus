@@ -1,0 +1,12 @@
+---
+# The docker-postfix project's own chart ("mail"), a classic Helm repository
+# on GitHub Pages; no OCI artifact is published. The version is pinned in the
+# HelmRelease and must match releases/<version>.yaml (mail_relay.postfix).
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: bokysan
+  namespace: mainbus-mail-relay
+spec:
+  url: https://bokysan.github.io/docker-postfix/
+  interval: 12h

@@ -1,0 +1,17 @@
+---
+# An operator's custom resource: its operands sized by customizeComponents.
+apiVersion: kubevirt.io/v1
+kind: KubeVirt
+metadata:
+  name: kubevirt
+  namespace: kubevirt
+spec:
+  customizeComponents:
+    patches:
+      - resourceType: Deployment
+        resourceName: virt-api
+        type: strategic
+        patch: |
+          {"spec": {"template": {"spec": {"containers": [{"name": "virt-api", "resources": {"requests":
+            {"cpu": "${sizing_vms_virt_api_requests_cpu:=5m}",
+             "memory": "${sizing_vms_virt_api_requests_memory:=224Mi}"}}}]}}}}

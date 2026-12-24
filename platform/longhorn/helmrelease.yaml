@@ -1,0 +1,178 @@
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: longhorn
+  namespace: longhorn-system
+spec:
+  interval: 30m
+  # Helm's default of 5 minutes covers pulling the manager, UI and engine
+  # images on three fresh nodes only on a fast link. A timed-out install is
+  # remediated by uninstalling, and Longhorn's pre-delete hook refuses that
+  # unless deleting-confirmation-flag is set: the release would stay failed
+  # until fixed by hand. The Flux Kustomization allows 15 minutes.
+  timeout: 10m
+  chart:
+    spec:
+      chart: longhorn
+      # Must match releases/<version>.yaml (storage.longhorn).
+      version: 1.12.2
+      sourceRef:
+        kind: HelmRepository
+        name: longhorn
+  # The chart ships its CRDs as templates (templates/crds.yaml), not in crds/, so
+  # Helm upgrades them like any other resource; install.crds does not apply.
+  install:
+    remediation:
+      retries: 3
+  # No automatic rollback of a storage upgrade (README.md, "Upgrading
+  # Longhorn"): Flux remediates between each retry, by rolling back, and
+  # once a new manager has upgraded Longhorn's resources the old managers
+  # refuse to start (no downgrade). With 0 a failed upgrade stays where it
+  # is, the HelmRelease Stalled (MainBusFluxNotReady after 20 minutes), until
+  # the operator fixes the cause and resets the retries (README.md has the
+  # commands).
+  # Every other HelmRelease keeps 3. remediateLastFailure is false with 0
+  # already (helm-controller's default); written out so that it stays so.
+  upgrade:
+    remediation:
+      retries: 0
+      remediateLastFailure: false
+  values:
+    # The chart says to disable this when installing through GitOps.
+    preUpgradeChecker:
+      jobEnabled: false
+    persistence:
+      defaultClass: true
+      # Per environment (environment.yml storage.replicas), ADR-0015 default 3.
+      defaultClassReplicaCount: ${storage_replicas}
+      reclaimPolicy: Delete
+      # Every volume made from the default class joins the recurring job
+      # group "backup" (backup/recurringjobs.yaml): backed up daily and
+      # weekly to the backup store (ADR-0031). What must not be backed up asks
+      # for longhorn-nobackup (storageclass-nobackup.yaml). Longhorn reads
+      # the selector when it creates a volume: volumes that already exist
+      # keep their groups (README.md, "Backups by class"). The chart writes
+      # jobList verbatim between single quotes, so it is the JSON text.
+      recurringJobSelector:
+        enable: true
+        jobList: '[{"name":"backup","isGroup":true}]'
+      # CDI picks the snapshot clone strategy for a class whose driver has a
+      # VolumeSnapshotClass (CDI 1.66.1, pkg/controller/clone/planner.go),
+      # and longhorn-offsite (backup/volumesnapshotclass.yaml) is a backup to
+      # the store: every DataVolume clone would become a backup and a
+      # restore. copy keeps CDI's host-assisted copy, its pick before the
+      # class existed. The chart writes these on the class longhorn
+      # (templates/storageclass.yaml, beside is-default-class, which it
+      # writes itself); longhorn-manager recreates the class when its
+      # ConfigMap changes (README.md, "Backups by class").
+      annotations:
+        cdi.kubevirt.io/clone-strategy: copy
+    defaultSettings:
+      # The dedicated data disk node_base mounts.
+      defaultDataPath: /var/lib/longhorn
+      defaultReplicaCount: ${storage_replicas}
+      # Keep room on the data disk; Longhorn refuses new replicas below it.
+      # This is the guard on the disk's real free space (statfs's free
+      # blocks), checked before every replica is placed.
+      storageMinimalAvailablePercentage: 15
+      # How much may be promised: the claims' sizes on a disk may add up to
+      # this share of the disk less its reserve
+      # (storage-reserved-percentage-for-default-disk, Longhorn's default
+      # 30%, left unset: it applies to new nodes' disks only). Longhorn's
+      # default 100 let a disk promise only 70% of itself, to claims that
+      # are mostly empty: 3 x CPX42 with 100 GB
+      # data Volumes, about 5 GiB really used per node, refused a replica
+      # with 60 to 69 GiB promised of 68.5 per node (101 GiB of claims x 2
+      # replicas), which left two volumes degraded.
+      # 200 lets a disk promise 1.4 times itself: its real free space is
+      # still guarded by the 15% above, and MainBusLonghornDiskFillingUp
+      # warns at 25% free, before Longhorn's 15% is reached
+      # (platform/monitoring-alerts). A running installation applies it
+      # within a minute of the upgrade (README.md, "Disk space").
+      storageOverProvisioningPercentage: 200
+      # A node that dies: let Kubernetes reschedule its pods with their
+      # volumes instead of waiting forever.
+      nodeDownPodDeletionPolicy: delete-both-statefulset-and-deployment-pod
+      # Requests for the CSI pods longhorn-manager creates (README.md,
+      # "Resources"): the setting system-managed-csi-components-resource-limits,
+      # a JSON object of ResourceRequirements by container name, the seven
+      # names Longhorn 1.12.1 supports. Requests only, no limits. The plugin
+      # DaemonSet (longhorn-csi-plugin, node-driver-registrar,
+      # longhorn-liveness-probe) measured
+      # 47 to 48 MiB working set and under 2m CPU per
+      # pod, idle and under load, split between its containers by estimate.
+      # The four sidecar Deployments (3 replicas each, one leader) were not
+      # measured: 5m and 32Mi each is an estimate. A change restarts the CSI
+      # pods; mounted volumes stay usable, attach and provisioning wait.
+      systemManagedCSIComponentsResourceLimits: >-
+        {"csi-attacher": {"requests": {"cpu": "${sizing_longhorn_csi_attacher_requests_cpu:=5m}",
+        "memory": "${sizing_longhorn_csi_attacher_requests_memory:=32Mi}"}},
+        "csi-provisioner": {"requests": {"cpu": "${sizing_longhorn_csi_provisioner_requests_cpu:=5m}",
+        "memory": "${sizing_longhorn_csi_provisioner_requests_memory:=32Mi}"}},
+        "csi-resizer": {"requests": {"cpu": "${sizing_longhorn_csi_resizer_requests_cpu:=5m}",
+        "memory": "${sizing_longhorn_csi_resizer_requests_memory:=32Mi}"}},
+        "csi-snapshotter": {"requests": {"cpu": "${sizing_longhorn_csi_snapshotter_requests_cpu:=5m}",
+        "memory": "${sizing_longhorn_csi_snapshotter_requests_memory:=32Mi}"}},
+        "longhorn-csi-plugin": {"requests": {"cpu": "${sizing_longhorn_longhorn_csi_plugin_requests_cpu:=10m}",
+        "memory": "${sizing_longhorn_longhorn_csi_plugin_requests_memory:=48Mi}"}},
+        "node-driver-registrar": {"requests": {"cpu": "${sizing_longhorn_node_driver_registrar_requests_cpu:=5m}",
+        "memory": "${sizing_longhorn_node_driver_registrar_requests_memory:=16Mi}"}},
+        "longhorn-liveness-probe": {"requests": {"cpu": "${sizing_longhorn_longhorn_liveness_probe_requests_cpu:=5m}",
+        "memory": "${sizing_longhorn_longhorn_liveness_probe_requests_memory:=16Mi}"}}}
+      # After a chart upgrade, move every volume to the new engine image by
+      # itself, one volume per node at a time: a live upgrade for an
+      # attached healthy volume, an offline one for a detached volume
+      # (Longhorn 1.12 docs, "Automatically Upgrading Longhorn Engine").
+      # Longhorn's default 0 leaves each volume on the engine it started
+      # with until someone upgrades it by hand, so a fix in the engine (the
+      # data path: longhorn-engine's controller and replica) would reach no
+      # running volume. Longhorn suggests 3; 1 keeps a failing upgrade to
+      # one volume per node. Disaster recovery volumes are never upgraded
+      # automatically (none here).
+      concurrentAutomaticEngineUpgradePerNodeLimit: 1
+      # Remove the snapshot of an on-demand backup (not a RecurringJob's)
+      # once the backup has completed (longhorn-manager v1.12.2,
+      # controller/backup_controller.go, deleteSnapshotAfterBackupCompleted;
+      # Longhorn's default false). A customer's VolumeSnapshot of the class
+      # longhorn-offsite is such a backup: without it each one would also
+      # keep a snapshot on the node data disks. It also removes the
+      # snapshots of the operator's own on-demand backups (mainbus
+      # backup, the Longhorn UI), which nothing reads after their
+      # backup completes. README.md, "Snapshots (VolumeSnapshots)".
+      autoCleanupSnapshotAfterOnDemandBackupCompleted: true
+    # Volume backups go to the backup store (ADR-0031): the bucket "longhorn"
+    # of the encrypting gateway in mainbus-backup, which encrypts before
+    # anything reaches the object store. The Secret (gateway key and
+    # AWS_ENDPOINTS) is generated by `mainbus secrets-init` and applied by
+    # backup-secrets. The region is not checked by the gateway. Which
+    # volumes and when: platform/longhorn/backup.
+    defaultBackupStore:
+      backupTarget: s3://longhorn@us-east-1/
+      backupTargetCredentialSecret: longhorn-backup
+      pollInterval: 300
+    # The only workload of the chart that takes resources. Sized from the
+    # lab: median working set 161 to 221 MiB and 9 to 12m CPU per node over
+    # 6 h, rounded up; 191 to 196 MiB and 12 to
+    # 25m per pod, idle and at the load test's 2x step
+    # (measured on the local lab). No limits, as the
+    # chart's. The CSI pods get theirs through
+    # defaultSettings.systemManagedCSIComponentsResourceLimits (above).
+    # instance-manager gets CPU only, as upstream intends: 12% of the node,
+    # the default of defaultSettings.guaranteedInstanceManagerCPU, left
+    # unset (480m on a node with 4 vCPU). Longhorn has no setting for its memory
+    # (README.md, "Resources"). Without requests, and no key to give them
+    # any: longhorn-ui, longhorn-driver-deployer, the manager's
+    # pre-pull-share-manager-image container, the post-upgrade and uninstall
+    # Jobs, engine-image and share-manager.
+    # longhorn-manager CPU 50m: its p95 was 40m at rest and 47m under
+    # a load test on Hetzner Cloud.
+    longhornManager:
+      resources:
+        requests:
+          cpu: ${sizing_longhorn_longhorn_manager_requests_cpu:=50m}
+          memory: ${sizing_longhorn_longhorn_manager_requests_memory:=224Mi}
+    # Off until validated with Canal (ADR-0015).
+    networkPolicies:
+      enabled: false
+      type: rke2

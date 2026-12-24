@@ -1,0 +1,19 @@
+---
+# wg-portal on AWS (ADR-0046, "The VPN address"): the hcloud Component,
+# shared, not copied. The VPN keeps its own address apart from the load
+# balancer, as on Hetzner: the Elastic IP mainbus-<env>-vpn is associated
+# with a floating secondary private IP (aws.network.vpn_private_ip,
+# ${vpn_ip} here), which every node holds on lo (mainbus-addresses.service)
+# and keepalived's reconcile assigns to the holder's network interface.
+# wg-portal-wireguard becomes a ClusterIP Service listing that private
+# address in externalIPs: kube-proxy matches it on whichever node AWS
+# delivers the packet to (the EIP's 1:1 NAT leaves the private address as
+# the destination) and forwards it to wherever wg-portal runs. Public port
+# 51821, which the nodes' security group opens for udp, never flannel's
+# 51820. The patch in ../hcloud names nothing of Hetzner, so one Component
+# serves both providers.
+# Selected by `components: [aws]` in layouts/aws/wg-portal.yaml.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+components:
+  - ../hcloud

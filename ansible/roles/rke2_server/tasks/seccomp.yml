@@ -1,0 +1,62 @@
+---
+# The seccomp profile of the CI job pods (vars/main.yml,
+# rke2_server_ci_seccomp_profile; ADR-0042, "The CI seccomp profile"), on
+# every node: a pod lands on any of them. Only a file: the kubelet and
+# containerd read it when a container that names it is created, so nothing
+# restarts, and pods that do not name it are not touched. The kubelet's
+# seccompDefault stays off: turning it on would give every pod that names no
+# profile containerd's RuntimeDefault, which no pod running today was checked
+# against.
+#
+# The profile is built for x86_64 (ADR-0042, "The CI seccomp profile", "Two
+# limits"): on another architecture runc would still load it, filtering by
+# an allowlist made for amd64, with no error. Refused here instead.
+- name: Check that the node is x86_64, the CI seccomp profile's architecture
+  ansible.builtin.assert:
+    that:
+      - rke2_server_node_arch == rke2_server_ci_seccomp_arch
+    fail_msg: >-
+      {{ inventory_hostname }} is {{ rke2_server_node_arch }}, and {{ rke2_server_ci_seccomp_profile }} is for
+      {{ rke2_server_ci_seccomp_arch }} only: another architecture needs a profile of its own, generated and run as
+      ADR-0042, "The CI seccomp profile", says.
+    quiet: true
+
+- name: Create the kubelet's seccomp directory
+  ansible.builtin.file:
+    path: "{{ rke2_server_seccomp_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Install the CI seccomp profile
+  ansible.builtin.copy:
+    src: "{{ rke2_server_ci_seccomp_profile }}"
+    dest: "{{ rke2_server_seccomp_dir }}/{{ rke2_server_ci_seccomp_profile }}"
+    mode: "0644"
+  register: rke2_server_ci_seccomp_result
+
+# containerd reads the file (CRI, Localhost): it gets the label RKE2's
+# policy gives the kubelet's directory, read and restored as containerd's
+# own directory is in tasks/main.yml, so a correct node is left as it is.
+- name: Read the SELinux label of the seccomp directory and its profile
+  ansible.builtin.command:
+    argv: [stat, -c, "%C", "{{ rke2_server_seccomp_dir }}",
+           "{{ rke2_server_seccomp_dir }}/{{ rke2_server_ci_seccomp_profile }}"]
+  register: rke2_server_seccomp_label
+  changed_when: false
+  when: rke2_server_seccomp_relabel | bool
+
+- name: Read the labels RKE2's policy gives them
+  ansible.builtin.command:
+    argv: [matchpathcon, -n, "{{ rke2_server_seccomp_dir }}",
+           "{{ rke2_server_seccomp_dir }}/{{ rke2_server_ci_seccomp_profile }}"]
+  register: rke2_server_seccomp_policy_label
+  changed_when: false
+  when: rke2_server_seccomp_relabel | bool
+
+- name: Label the seccomp directory as RKE2's policy says
+  ansible.builtin.command:
+    argv: [restorecon, -R, "{{ rke2_server_seccomp_dir }}"]
+  when:
+    - rke2_server_seccomp_relabel | bool
+    - rke2_server_seccomp_label.stdout != rke2_server_seccomp_policy_label.stdout
+  changed_when: true

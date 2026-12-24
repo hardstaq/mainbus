@@ -1,0 +1,102 @@
+# Managed by MainBus. Changes here are overwritten.
+{% if not rke2_server_is_first %}
+server: {{ rke2_server_join_url }}
+{% endif %}
+token: {{ mainbus_rke2_token }}
+{#
+  Two addresses per node where the provider gives two (ADR-0038, "Network"):
+  mainbus_node_ip, on the nodes' own network, is the node's address for
+  everything; ansible_host, the address SSH uses, is node-external-ip and in
+  tls-san, nowhere else (mainbus test checks it). On libvirt both are the same,
+  and neither node-external-ip nor a second tls-san entry is written.
+  advertise-address goes with node-external-ip: without it RKE2 advertises
+  node-external-ip as the API server's address (k3s pkg/cli/server/server.go,
+  the commit RKE2 v1.36.5 pins), so the kubernetes Service's endpoints, and
+  the supervisor addresses the nodes' agents take from them, would be the
+  public addresses, where Hetzner's Firewall closes 6443 and 9345. Neither
+  makes flannel use the public address: RKE2's Canal runs its own flannel,
+  and k3s sets flannel's public-ip-overwrite only for its embedded one with
+  flannel-external-ip (pkg/agent/flannel/setup.go).
+#}
+node-ip: {{ mainbus_node_ip }}
+{% if ansible_host != mainbus_node_ip %}
+node-external-ip: {{ ansible_host }}
+advertise-address: {{ mainbus_node_ip }}
+{% endif %}
+tls-san:
+  - {{ mainbus_api_endpoint }}
+  - {{ mainbus_api_name }}
+{% for node in groups['rke2_servers'] %}
+  - {{ hostvars[node].mainbus_node_ip }}
+{% if hostvars[node].ansible_host != hostvars[node].mainbus_node_ip %}
+  - {{ hostvars[node].ansible_host }}
+{% endif %}
+  - {{ node }}
+{% endfor %}
+{#
+  The cluster's own networks (environment.yml network.service_cidr and
+  network.pod_cidr; ADR-0026). Written only
+  where they differ from RKE2's defaults (mainbus_network_defaults), so a
+  cluster on the defaults keeps the file it started with. cluster-dns is
+  CoreDNS's pinned ClusterIP, .10 of the service CIDR, which RKE2 would
+  derive the same; written so that the peers' DNS and RKE2 read one value.
+  Fixed at the cluster's first start: tasks/main.yml refuses a change.
+#}
+{% if mainbus_service_cidr != mainbus_network_defaults.service_cidr
+      or mainbus_pod_cidr != mainbus_network_defaults.pod_cidr %}
+# The cluster's networks, fixed at its first start.
+service-cidr: {{ mainbus_service_cidr }}
+cluster-cidr: {{ mainbus_pod_cidr }}
+cluster-dns: {{ mainbus_cluster_dns_ip }}
+{% endif %}
+# Canal plus Multus for secondary networks, as in Harvester (ADR-0013).
+cni:
+{% for cni in release.kubernetes.rke2.cni %}
+  - {{ cni }}
+{% endfor %}
+# Traefik is RKE2's default from 1.36, but only by detection: with this key
+# unset, RKE2 keeps whichever ingress HelmChart it finds and falls back to
+# Traefik. Set explicitly so a rebuild never depends on that. Configured by
+# Flux through a HelmChartConfig (platform/traefik).
+ingress-controller:
+  - {{ release.networking.traefik.ingress_controller }}
+selinux: true
+write-kubeconfig-mode: "0600"
+{% if mainbus_pod_nameservers | default([]) | length > 0 %}
+# Pods resolve without the node's search domains (resolv.conf.j2).
+resolv-conf: {{ rke2_server_resolv_conf }}
+{% endif %}
+# Monitoring (ADR-0012): expose control-plane metrics so Alloy can scrape them.
+# etcd serves plain HTTP metrics on the node address, port 2381.
+etcd-expose-metrics: true
+# Scheduler and controller manager serve metrics on their secure ports
+# (10259, 10257), behind authentication and authorisation. 0.0.0.0, not the
+# node address: RKE2 probes them on localhost.
+kube-scheduler-arg:
+  - bind-address=0.0.0.0
+kube-controller-manager-arg:
+  - bind-address=0.0.0.0
+# Pods leave a node that stopped answering after {{ rke2_server_pod_eviction_seconds }} s, not 300 (the
+# role's defaults/main.yml says why). cluster_access's drop-in appends its
+# own argument to this list (kube-apiserver-arg+), so this key stays here
+# without a +, and no other file sets it without one.
+kube-apiserver-arg:
+  - default-not-ready-toleration-seconds={{ rke2_server_pod_eviction_seconds }}
+  - default-unreachable-toleration-seconds={{ rke2_server_pod_eviction_seconds }}
+# etcd snapshots for backups (ADR-0031): daily at 02:00 (UTC, the
+# nodes' clock), compressed, the environment's backups.etcd.daily kept on
+# each node (environment.yml; the lab keeps seven). They go through the
+# encrypting gateway in the cluster: every S3 setting, the S3 retention
+# included, is in the Secret kube-system/{{ mainbus_etcd_s3_secret }}, read
+# at every snapshot, so RKE2 starts before Flux has created it. Any other
+# etcd-s3-* key here (even etcd-s3-retention) makes RKE2 ignore the Secret
+# (k3s pkg/etcd/s3). The weekly tier is the CronJob etcd-weekly
+# (platform/backup).
+etcd-snapshot-schedule-cron: "0 2 * * *"
+etcd-snapshot-retention: {{ mainbus_env.backups.etcd.daily | int }}
+etcd-snapshot-compress: true
+etcd-s3: true
+etcd-s3-config-secret: {{ mainbus_etcd_s3_secret }}
+# kube-proxy metrics are plain HTTP; bound to the node address only.
+kube-proxy-arg:
+  - metrics-bind-address={{ mainbus_node_ip }}:10249

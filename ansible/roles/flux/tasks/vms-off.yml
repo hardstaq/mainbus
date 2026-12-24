@@ -1,0 +1,169 @@
+---
+# The VM component turned off on a running installation (platform/vms/README.md,
+# "Turning the VM component on and off"): environment.yml has no virtualization
+# section (mainbus_vm_component false), so clusters/<env>/platform.yaml no
+# longer selects layouts/components/vms and Flux has deleted the
+# Kustomizations vms and vms-operators. Their deletionPolicy is Orphan, so
+# KubeVirt and CDI are still installed and their operators still run. Removed
+# here, in the order upstream documents: the KubeVirt and CDI resources first,
+# while the operators uninstall what they installed (the VM CRDs, the
+# webhooks, the APIServices, their own monitoring); then what vms and
+# vms-operators applied (the operators, their CRDs and RBAC, the
+# StorageClass longhorn-migratable, the namespaces kubevirt and cdi), found
+# by the labels Flux put on it.
+#
+# Never while a VM or anything the uninstall would take with it exists (VM
+# instances, replica sets and pools, VM snapshots and their contents, whose
+# VolumeSnapshots can be Longhorn backups in the store, VM exports,
+# DataVolumes with the disks they own, DataImportCrons): nothing is deleted
+# then, and the run stops naming them. On an installation that never had the
+# component, four reads and nothing else.
+
+# Flux has let go of vms and vms-operators (also checked before main.yml
+# publishes the ConfigMap).
+- name: Wait for Flux to let go of the VM component
+  ansible.builtin.include_tasks: vms-off-wait.yml
+
+- name: Read what of KubeVirt and CDI is installed
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} get {{ item }} -o name"
+  loop:
+    - customresourcedefinitions
+    - namespaces kubevirt cdi --ignore-not-found
+  register: flux_vms_off_found
+  changed_when: false
+
+# KubeVirt's and CDI's own CRDs (group kubevirt.io and its subgroups) and
+# their two namespaces.
+- name: Keep the CRDs and namespaces of the VM component
+  ansible.builtin.set_fact:
+    flux_vms_off_crds: >-
+      {{ flux_vms_off_found.results[0].stdout_lines | map('regex_replace', '^[^/]*/', '')
+         | select('search', '(^|\.)kubevirt\.io$') | list }}
+    flux_vms_off_namespaces: >-
+      {{ flux_vms_off_found.results[1].stdout_lines | map('regex_replace', '^[^/]*/', '') | list }}
+
+- name: Remove KubeVirt and CDI
+  when: flux_vms_off_crds | length > 0 or flux_vms_off_namespaces | length > 0
+  block:
+    - name: List the VMs, their snapshots, DataVolumes and the rest the uninstall would delete
+      ansible.builtin.command:
+        cmd: >-
+          {{ mainbus_rke2_kubectl }} get {{ flux_vms_off_workload_kinds | join(',') }} -A
+          -o 'jsonpath={range .items[*]}{.kind} {.metadata.namespace}/{.metadata.name}{"\n"}{end}'
+      vars:
+        flux_vms_off_workload_kinds: >-
+          {{ ['virtualmachines.kubevirt.io', 'virtualmachineinstances.kubevirt.io',
+              'virtualmachineinstancereplicasets.kubevirt.io', 'virtualmachinepools.pool.kubevirt.io',
+              'virtualmachinesnapshots.snapshot.kubevirt.io', 'virtualmachinesnapshotcontents.snapshot.kubevirt.io',
+              'virtualmachineexports.export.kubevirt.io',
+              'datavolumes.cdi.kubevirt.io', 'dataimportcrons.cdi.kubevirt.io']
+             | select('in', flux_vms_off_crds) | list }}
+      when: flux_vms_off_workload_kinds | length > 0
+      register: flux_vms_off_workloads
+      changed_when: false
+
+    - name: Stop while VMs, their snapshots or DataVolumes exist
+      ansible.builtin.assert:
+        that: flux_vms_off_workloads.stdout_lines | default([]) | length == 0
+        fail_msg: >-
+          environment.yml has no virtualization section, but the cluster still has
+          {{ flux_vms_off_workloads.stdout_lines | join(', ') }}. Removing KubeVirt and CDI
+          deletes them, the disks the DataVolumes own and the volume snapshots (Longhorn
+          backups) the VM snapshots own, so nothing was removed.
+          Delete them (after keeping what is needed), or put the virtualization section
+          and ../components/vms back, then run mainbus up again.
+        quiet: true
+
+    # Each operator deletes everything it installed, then lets its resource
+    # go; kubectl waits for that. Upstream's order: the resource first, the
+    # operator after (kubevirt.io user guide, "Updating and deletion").
+    - name: Delete the KubeVirt and CDI resources and wait for the operators to uninstall
+      ansible.builtin.command:
+        cmd: >-
+          {{ mainbus_rke2_kubectl }} delete {{ flux_vms_off_crs | join(',') }} --all -A
+          --wait=true --timeout={{ flux_vms_off_timeout }}
+      vars:
+        flux_vms_off_crs: >-
+          {{ ['kubevirts.kubevirt.io', 'cdis.cdi.kubevirt.io'] | select('in', flux_vms_off_crds) | list }}
+      when: flux_vms_off_crs | length > 0
+      register: flux_vms_off_crs_deleted
+      failed_when: false
+      changed_when: "'deleted' in flux_vms_off_crs_deleted.stdout"
+
+    - name: Stop if the operators did not uninstall
+      ansible.builtin.assert:
+        that: flux_vms_off_crs_deleted is skipped or flux_vms_off_crs_deleted.rc == 0
+        fail_msg: >-
+          The KubeVirt or CDI resource {{ flux_vms_off_timed_out | ternary('is still there after '
+          + flux_vms_off_timeout | string, 'was not deleted') }}:
+          {{ flux_vms_off_crs_deleted.stderr | default('') }}
+          {{ flux_vms_off_timed_out | ternary(flux_vms_off_why_timeout, flux_vms_off_why_refused) }}
+          Nothing else was removed (platform/vms/README.md, "Turning the VM component on and off").
+        quiet: true
+      vars:
+        flux_vms_off_timed_out: "{{ flux_vms_off_crs_deleted.stderr | default('') is search('timed out') }}"
+        flux_vms_off_why_timeout: >-
+          Their operators uninstall them and must be running (kubectl -n kubevirt get deploy
+          virt-operator; kubectl -n cdi get deploy cdi-operator); their logs say what blocks.
+        flux_vms_off_why_refused: >-
+          A refusal by their webhooks is uninstallStrategy BlockUninstallIfWorkloadsExist finding
+          a workload of KubeVirt or CDI still there: delete it, then run mainbus up again.
+
+    # What vms and vms-operators applied carries Flux's labels; the
+    # Kustomizations are gone, their objects are not (deletionPolicy Orphan).
+    # The namespaces last, with what the operators left in them.
+    - name: Delete what vms and vms-operators applied
+      ansible.builtin.command:
+        cmd: >-
+          {{ mainbus_rke2_kubectl }} delete {{ flux_vms_off_kinds | join(',') }} -A
+          -l 'kustomize.toolkit.fluxcd.io/name in (vms,vms-operators),kustomize.toolkit.fluxcd.io/namespace=flux-system'
+          --ignore-not-found --wait=true --timeout={{ flux_vms_off_timeout }}
+      vars:
+        flux_vms_off_kinds: [storageclasses, priorityclasses, clusterrolebindings, clusterroles,
+                             customresourcedefinitions, deployments, serviceaccounts, rolebindings, roles, namespaces]
+      register: flux_vms_off_rest
+      changed_when: "'deleted' in flux_vms_off_rest.stdout"
+
+    - name: Read the CRDs and namespaces again
+      ansible.builtin.command:
+        cmd: "{{ mainbus_rke2_kubectl }} get {{ item }} -o name"
+      loop:
+        - customresourcedefinitions
+        - namespaces kubevirt cdi --ignore-not-found
+      register: flux_vms_off_after
+      changed_when: false
+
+    - name: Keep what is left
+      ansible.builtin.set_fact:
+        flux_vms_off_crds: >-
+          {{ flux_vms_off_after.results[0].stdout_lines | map('regex_replace', '^[^/]*/', '')
+             | select('search', '(^|\.)kubevirt\.io$') | list }}
+        flux_vms_off_namespaces: >-
+          {{ flux_vms_off_after.results[1].stdout_lines | map('regex_replace', '^[^/]*/', '') | list }}
+
+# Always, also where nothing was removed today: an APIService or webhook of
+# KubeVirt or CDI without its pods breaks the API for their groups, and an
+# unavailable APIService blocks every namespace deletion in the cluster.
+- name: Read the APIServices and admission webhooks
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} get
+      apiservices,validatingwebhookconfigurations,mutatingwebhookconfigurations -o name
+  register: flux_vms_off_hooks
+  changed_when: false
+
+- name: Stop on anything of KubeVirt or CDI left
+  ansible.builtin.assert:
+    that:
+      - flux_vms_off_crds | length == 0
+      - flux_vms_off_namespaces | length == 0
+      - flux_vms_off_left_hooks | length == 0
+    fail_msg: >-
+      KubeVirt or CDI left {{ (flux_vms_off_crds + flux_vms_off_namespaces + flux_vms_off_left_hooks) | join(', ') }}
+      on a cluster without the VM component (platform/vms/README.md, "Turning the VM component on and off").
+    quiet: true
+  vars:
+    flux_vms_off_left_hooks: >-
+      {{ flux_vms_off_hooks.stdout_lines | map('regex_replace', '^[^/]*/', '')
+         | select('search', 'kubevirt|(^|[.-])cdi[.-]|^virt-') | list }}

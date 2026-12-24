@@ -1,0 +1,9 @@
+---
+# mainbus hcloud-sweep: what earlier smoke tests of this environment left
+# (a run killed before its deletes, a delete that failed). Only objects
+# labelled mainbus/env=<env> and mainbus/smoke, whatever the run.
+- name: Delete every smoke object of the environment
+  ansible.builtin.include_tasks: delete.yml
+  vars:
+    hcloud_smoke_selector: mainbus/env={{ hcloud_smoke_env }},mainbus/smoke
+    hcloud_smoke_owner_run: ""

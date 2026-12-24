@@ -1,0 +1,155 @@
+---
+# `mainbus rebuild`, the provider seam on Hetzner Cloud (ADR-0038, "Rebuild
+# in place"): tasks/main.yml includes <mainbus_provider>.yml
+# at each of its phases (node_rebuild_phase), as tasks/libvirt.yml on
+# libvirt. The server through Hetzner's API with the Write token
+# (HCLOUD_TOKEN, which bin/mainbus decrypts for this run only), never the
+# node itself, so a lost key or a broken sshd does not stop it. The server
+# stays: playbooks/rebuild.yml then writes its disk again in place with
+# hcloud_nodes (the rebuild action from the snapshot, after the rescue
+# system formatted its Volumes and wrote the seed), so its id, its slot,
+# its Primary IP, private IP, Firewall, placement group and Load Balancer
+# target are kept. A server that is gone is created again there, on its
+# Primary IP.
+#   check   step 1, before any change, judged with the cluster's checks
+#           (tasks/main.yml, vars/main.yml node_rebuild_hcloud_refusals): the
+#           server, if it exists, is this environment's and not protected
+#           against a rebuild; if it holds the VPN Floating IP, another
+#           server of the environment runs; the project's SSH key, which the
+#           rescue system takes, is the environment's (after a lost key, a
+#           new one: mainbus reserve uploads it once the old one is deleted)
+#   off     step 4: the server powered off, and the VPN Floating IP off it,
+#           judged again then: the drain and Longhorn's wait before it take
+#           minutes, in which keepalived may have moved the address
+#   remove  step 7: the server marked mainbus/first-boot=rebuild, which
+#           every hcloud_nodes run but mainbus rebuild's refuses (mainbus up)
+#
+# The VPN address: the ADR stops the node's keepalived first, but this run
+# never connects to the node, so it powers the server off instead, which
+# stops keepalived just as surely. The other servers' keepalived elects a
+# MASTER, whose reconcile (node_base, mainbus-vpn-address) assigns the
+# Floating IP to itself within seconds. If Hetzner still names this server
+# after node_rebuild_vpn_retries times node_rebuild_vpn_delay seconds, the
+# run assigns it to another server that runs then, the peer the rebuild
+# works through when it does; the MASTER's next reconcile then takes it.
+
+- name: Hetzner Cloud, every module on node_rebuild_hcloud_endpoint
+  module_defaults:
+    group/hetzner.hcloud.all:
+      api_endpoint: "{{ node_rebuild_hcloud_endpoint }}"
+  block:
+    - name: Read the server, before any change
+      when: node_rebuild_phase == 'check'
+      block:
+        - name: Stop without a token
+          ansible.builtin.assert:
+            that: lookup('ansible.builtin.env', 'HCLOUD_TOKEN') | length > 0
+            fail_msg: >-
+              No Hetzner API token: HCLOUD_TOKEN is empty. Run mainbus rebuild -e {{ mainbus_environment }}
+              --node {{ node_rebuild_node }}, which decrypts the cluster project's Write token
+              (https://docs.hardstaq.com/mainbus/hcloud.html#how-a-run-gets-the-token).
+            quiet: true
+
+        - name: Stop unless the token goes over https (http only to a stub on loopback)
+          ansible.builtin.assert:
+            that: >-
+              node_rebuild_hcloud_endpoint is match('https://')
+              or node_rebuild_hcloud_endpoint is match('http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/')
+            fail_msg: >-
+              node_rebuild_hcloud_endpoint must be https://, or http:// to a loopback address.
+              Found: {{ node_rebuild_hcloud_endpoint }}
+            quiet: true
+
+        - name: Look up the server of {{ node_rebuild_node }}
+          hetzner.hcloud.server_info:
+            name: "{{ node_rebuild_node }}"
+          register: node_rebuild_server_info
+
+        - name: Look up the environment's servers
+          hetzner.hcloud.server_info:
+            label_selector: mainbus/env={{ mainbus_environment }},mainbus/role=server
+          register: node_rebuild_servers_info
+
+        - name: Look up the VPN Floating IP
+          hetzner.hcloud.floating_ip_info:
+            name: "{{ mainbus_hcloud_vpn_floating_ip }}"
+          register: node_rebuild_vpn_info
+
+        # The rescue system takes only this key, mainbus reserve's copy of the
+        # environment's: after a lost key it is the old one.
+        - name: Look up the project's SSH key
+          hetzner.hcloud.ssh_key_info:
+            name: "{{ node_rebuild_hcloud_ssh_key }}"
+          register: node_rebuild_ssh_key_info
+
+        # Kept as facts: a later phase skips the tasks above, and a skipped
+        # task registers too. tasks/main.yml judges them with the cluster's
+        # checks (node_rebuild_hcloud_refusals), in one message.
+        - name: Keep what Hetzner holds
+          ansible.builtin.set_fact:
+            node_rebuild_project_key: >-
+              {{ (node_rebuild_ssh_key_info.hcloud_ssh_key_info | default([]) | select | first
+                  | default({})).public_key | default('', true) }}
+            node_rebuild_server: >-
+              {{ node_rebuild_server_info.hcloud_server_info | default([]) | select | first | default(none) }}
+            node_rebuild_vpn_holder: >-
+              {{ (node_rebuild_vpn_info.hcloud_floating_ip_info | default([]) | select | first | default({})).server
+                 | default('', true) }}
+
+    - name: Power off the server, and move the VPN address off it
+      when: node_rebuild_phase == 'off'
+      block:
+        # A hard power off, as virsh destroy on libvirt: the node is
+        # drained, and its etcd member goes next.
+        - name: Power off the server of {{ node_rebuild_node }}
+          hetzner.hcloud.server:
+            name: "{{ node_rebuild_node }}"
+            state: stopped
+          when: node_rebuild_server is not none
+
+        # Read again now, whoever held it in step 1: its first read passes
+        # at once unless the address is on this server.
+        - name: The VPN Floating IP off {{ node_rebuild_node }}
+          block:
+            - name: Wait until the VPN Floating IP is not on {{ node_rebuild_node }}
+              hetzner.hcloud.floating_ip_info:
+                name: "{{ mainbus_hcloud_vpn_floating_ip }}"
+              register: node_rebuild_vpn_now
+              until: >-
+                (node_rebuild_vpn_now.hcloud_floating_ip_info | default([]) | select | first
+                 | default({})).server | default('', true) != node_rebuild_node
+              retries: "{{ node_rebuild_vpn_retries }}"
+              delay: "{{ node_rebuild_vpn_delay }}"
+          rescue:
+            # The servers that run now (node_rebuild_vpn_targets reads this),
+            # not those of step 1: one may have stopped since.
+            - name: Look up the environment's servers again
+              hetzner.hcloud.server_info:
+                label_selector: mainbus/env={{ mainbus_environment }},mainbus/role=server
+              register: node_rebuild_servers_info
+
+            - name: Stop unless another server runs to take the VPN Floating IP
+              ansible.builtin.assert:
+                that: node_rebuild_vpn_targets | length > 0
+                fail_msg: >-
+                  The server {{ node_rebuild_node }} is off and still holds the VPN Floating IP
+                  {{ mainbus_hcloud_vpn_floating_ip }}, and no other server of environment {{ mainbus_environment }}
+                  runs to take it. Start one, then run mainbus rebuild -e {{ mainbus_environment }}
+                  --node {{ node_rebuild_node }} again.
+                quiet: true
+
+            # force: the module only warns, and changes nothing, when the
+            # address is assigned to another server.
+            - name: Assign the VPN Floating IP to {{ node_rebuild_vpn_targets | first }}
+              hetzner.hcloud.floating_ip:
+                name: "{{ mainbus_hcloud_vpn_floating_ip }}"
+                server: "{{ node_rebuild_vpn_targets | first }}"
+                force: true
+
+    # The server's own labels kept, the mark added; still off.
+    - name: Mark for its rebuild in place the server of {{ node_rebuild_node }}
+      hetzner.hcloud.server:
+        name: "{{ node_rebuild_node }}"
+        labels: "{{ node_rebuild_server_labels | combine(node_rebuild_hcloud_mark) }}"
+        state: stopped
+      when: node_rebuild_phase == 'remove' and node_rebuild_server is not none

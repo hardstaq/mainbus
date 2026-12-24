@@ -1,0 +1,26 @@
+---
+# `mainbus status -e <env>` on AWS (ADR-0046; https://docs.hardstaq.com/mainbus/aws.html#status-drift-and-failover):
+# the stack and its protection, the instances, who holds the VPN
+# address, the load balancer's targets and their health, and CloudTrail's
+# last events that touch the environment, with the cluster_read key. Changes
+# nothing, so bin/mainbus takes no lock.
+- name: AWS, the environment's status
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  tasks:
+    - name: Stop unless the environment is on AWS
+      ansible.builtin.assert:
+        that: mainbus_provider == 'aws'
+        fail_msg: >-
+          aws-status.yml is for an environment on AWS, and {{ mainbus_env_file }} is on
+          {{ mainbus_provider or 'no single provider' }} (ADR-0046). Nothing was called.
+        quiet: true
+
+    - name: The status
+      ansible.builtin.include_role:
+        name: aws_ops
+        tasks_from: status

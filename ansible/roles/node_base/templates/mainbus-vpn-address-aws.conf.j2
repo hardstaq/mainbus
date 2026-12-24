@@ -1,0 +1,14 @@
+# Managed by MainBus (node_base, ADR-0046 "VPN address"). Changes here are
+# overwritten. Read by mainbus-vpn-address (shell assignments). No secret:
+# the reconcile takes the node role's temporary key from the instance
+# metadata service at each run and keeps it nowhere.
+MAINBUS_AWS_REGION={{ mainbus_aws_region }}
+MAINBUS_EC2_ENDPOINT={{ node_base_aws_ec2_endpoint }}
+MAINBUS_IMDS_ENDPOINT={{ mainbus_aws_imds_endpoint }}
+MAINBUS_VPN_ALLOCATION_ID={{ mainbus_aws_vpn_allocation_id }}
+MAINBUS_VPN_ADDRESS={{ mainbus_addresses.vpn }}
+MAINBUS_ETCD_HEALTH_URL={{ node_base_etcd_health_url }}
+MAINBUS_ETCD_HEALTH={{ node_base_keepalived_dir }}/etcd-health
+MAINBUS_TEXTFILE={{ node_base_vpn_address_textfile }}
+MAINBUS_RUN_DIR=/run/mainbus
+MAINBUS_KEEPALIVED_UNIT=keepalived.service

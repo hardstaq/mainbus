@@ -1,0 +1,29 @@
+---
+# Reads the platform CA, mainbus-ca, from the cluster: cert-manager creates it
+# once Flux has applied the Kustomization mainbus-ca, so this runs after Flux.
+# Run on one server. Sets cluster_access_ca (PEM) when the CA exists, and
+# leaves it unset when it does not appear in time.
+
+- name: Wait for the platform CA (Flux Kustomization mainbus-ca)
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} -n cert-manager get secret mainbus-ca -o 'jsonpath={.data.ca\\.crt}'"
+  register: cluster_access_ca_cmd
+  until: cluster_access_ca_cmd.rc == 0 and cluster_access_ca_cmd.stdout | length > 0
+  retries: "{{ cluster_access_ca_retries }}"
+  delay: 10
+  changed_when: false
+  failed_when: false
+
+- name: Keep the platform CA
+  ansible.builtin.set_fact:
+    cluster_access_ca: "{{ cluster_access_ca_cmd.stdout | b64decode }}"
+  when: cluster_access_ca_cmd.rc == 0 and cluster_access_ca_cmd.stdout | length > 0
+
+- name: Check that the platform CA is a certificate
+  ansible.builtin.assert:
+    that:
+      - cluster_access_ca is search('^-----BEGIN CERTIFICATE-----')
+      - cluster_access_ca | trim is search('-----END CERTIFICATE-----$')
+    fail_msg: "Secret cert-manager/mainbus-ca has no PEM certificate in ca.crt."
+    quiet: true
+  when: cluster_access_ca is defined

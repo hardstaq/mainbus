@@ -1,0 +1,69 @@
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: cloudnative-pg
+  namespace: cnpg-system
+spec:
+  interval: 30m
+  chart:
+    spec:
+      chart: cloudnative-pg
+      # Must match releases/<version>.yaml (db.cloudnative_pg).
+      # Chart 0.29.2 ships operator 1.30.2 (its appVersion, used as the image tag).
+      version: 0.29.2
+      sourceRef:
+        kind: HelmRepository
+        name: cnpg
+  # The chart ships its CRDs as templates (templates/crds/), not in crds/, so
+  # Helm upgrades them like any other resource; install.crds does not apply.
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  values:
+    # The chart renders its CRDs as templates (annotated
+    # helm.sh/resource-policy: keep), so they follow every chart upgrade and
+    # survive an uninstall.
+    crds:
+      create: true
+    # Watches every namespace: customer database clusters get their own
+    # Cluster in their own namespace, reconciled by this one operator.
+    config:
+      clusterWide: true
+    # One replica: running PostgreSQL clusters keep serving while the
+    # operator restarts; only reconciliation and failover pause. So it
+    # leaves a lost node 10 s after the node is marked NotReady, not after
+    # the cluster's 60 s (rke2_server_pod_eviction_seconds): failover waits
+    # for it (platform/db/README.md, "Node
+    # loss and failover"). Two replicas were
+    # weighed and not taken: failover also waits for the Barman Cloud
+    # plugin, which could not run two before v0.16.0 and still runs one
+    # (platform/barman-cloud/helmrelease.yaml).
+    replicaCount: 1
+    tolerations:
+      - key: node.kubernetes.io/not-ready
+        operator: Exists
+        effect: NoExecute
+        tolerationSeconds: 10
+      - key: node.kubernetes.io/unreachable
+        operator: Exists
+        effect: NoExecute
+        tolerationSeconds: 10
+    # Sized for the 36 GiB local lab; the operator is a single Go process.
+    resources:
+      requests:
+        cpu: ${sizing_cnpg_manager_requests_cpu:=50m}
+        memory: ${sizing_cnpg_manager_requests_memory:=128Mi}
+      limits:
+        memory: ${sizing_cnpg_manager_limits_memory:=512Mi}
+    # Off: a PodMonitor without the Prometheus Operator CRDs would fail the
+    # whole release, and cnpg must not wait for monitoring. The operator's
+    # PodMonitor is in monitoring/, applied by cnpg-monitoring after
+    # monitoring-metrics.
+    monitoring:
+      podMonitorEnabled: false
+      grafanaDashboard:
+        create: false

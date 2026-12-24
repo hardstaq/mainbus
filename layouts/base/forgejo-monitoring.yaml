@@ -1,0 +1,30 @@
+---
+# Alloy scrapes Forgejo (platform/forgejo/README.md, "Configuration choices",
+# Metrics): its ServiceMonitor, after monitoring-metrics has installed the CRD
+# and after forgejo, whose chart creates the Service forgejo-http it selects.
+# Its own Kustomization so that Forgejo, which the support organisation and
+# the customer repository wait for, never waits for the monitoring stack.
+# Nothing depends on it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: forgejo-monitoring
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: forgejo
+    - name: monitoring-metrics
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/forgejo/monitoring
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

@@ -1,0 +1,10 @@
+---
+# The platform database's base backups (README.md, "Backups"). Its own Flux Kustomization,
+# db-backup, applies this after db and the backup gateway, so the
+# first base backup (immediate) finds the gateway, and db, which authentik,
+# Forgejo, Vaultwarden and the VPN wait for, never waits for the backup
+# target.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - scheduledbackup.yaml

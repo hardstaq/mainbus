@@ -1,0 +1,25 @@
+---
+# Forgejo's Ingress certificate, declared here and applied by its own Flux
+# Kustomization (forgejo-certificate) instead of by cert-manager's
+# ingress-shim from an annotation on the Ingress. Forgejo's pod mounts the
+# ca.crt of this Secret (its trust in authentik, README.md "Sign-in through
+# authentik"), so the Secret must exist before the pod: forgejo depends on
+# forgejo-certificate, which waits for this Certificate to be Ready. The same
+# move as Grafana's and Headlamp's: created by ingress-shim, it would come
+# with the Helm release, after the pod.
+#
+# The same name, Secret and spec ingress-shim produced. ${mainbus_domain} is
+# substituted by Flux from the ConfigMap mainbus-environment.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: forgejo-tls
+  namespace: mainbus-forgejo
+spec:
+  secretName: forgejo-tls
+  dnsNames:
+    - ${forgejo_host}
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: mainbus-ca

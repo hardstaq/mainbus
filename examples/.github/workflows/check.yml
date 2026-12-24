@@ -1,0 +1,132 @@
+---
+# The check of an environment repository (ADR-0040; the code's
+# https://docs.hardstaq.com/mainbus/environments.html#checking-an-environment-repository), on every
+# push and pull request, on GitHub's runners: yamllint, and the code's
+# mainbus check of every environment with the code at the ref its
+# environment.yml names (code.ref). One job per ref: a customer's pre and
+# prod may name two tags. With one ref (the labs) that job runs
+# `mainbus check --repo env --all`; with several each checks its own
+# environments and the first also runs the uniqueness pass (--unique).
+#
+# One secret: MAINBUS_CODE_KEY, a read-only deploy key of the code
+# repository (an administrator of that repository adds it,
+# https://docs.hardstaq.com/mainbus/environments.html). Nothing is
+# decrypted, no key of an environment is read, nothing is deployed.
+# Third-party actions are pinned to full commit SHAs, as in the code's
+# workflows.
+name: check
+
+"on":
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  refs:
+    name: The code refs the environments name
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.refs.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      # Each environment's code.url and code.ref, grouped by ref: the
+      # GitHub repository of the code and the environments that name it.
+      # Only plain values pass, they reach the next job's commands.
+      # An environment without a code section fails this job by design:
+      # every environment names the code it runs (ADR-0040).
+      - name: The refs
+        id: refs
+        run: |
+          uv run --no-project --with pyyaml python - <<'EOF' >> "$GITHUB_OUTPUT"
+          import glob, json, re, yaml
+          refs = {}
+          for f in sorted(glob.glob("environments/*/inventory/environment.yml")):
+              name = f.split("/")[1]
+              env = (yaml.safe_load(open(f)) or {})["all"]["vars"]["mainbus_env"] or {}
+              code = env.get("code") or {}
+              m = re.fullmatch(r"(?:ssh://)?git@github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?",
+                               str(code.get("url", "")))
+              ref = str(code.get("ref", ""))
+              if not m or not re.fullmatch(r"refs/(heads|tags)/[A-Za-z0-9._/-]+", ref):
+                  raise SystemExit(f"{f}: code.url must be a GitHub SSH URL and code.ref a full ref ({code})")
+              if not re.fullmatch(r"[a-z][a-z0-9-]*", name):
+                  raise SystemExit(f"{f}: not an environment name: {name!r}")
+              refs.setdefault((m[1], ref), []).append(name)
+          if not refs:
+              raise SystemExit("no environment with a code section in environments/")
+          rows = [{"repository": r, "ref": ref, "envs": " ".join(n), "all": len(refs) == 1, "first": i == 0}
+                  for i, ((r, ref), n) in enumerate(sorted(refs.items()))]
+          print("matrix=" + json.dumps({"include": rows}))
+          EOF
+
+  check:
+    name: mainbus check at ${{ matrix.ref }}
+    needs: refs
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.refs.outputs.matrix) }}
+    steps:
+      # Without the secret the code checkout falls back to anonymous HTTPS
+      # and fails with "repository not found" on a private code repository.
+      - name: The code's read key is set
+        env:
+          HAS_KEY: ${{ secrets.MAINBUS_CODE_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" != true ]; then
+            msg="The Actions secret MAINBUS_CODE_KEY is not set: add a read-only deploy key"
+            msg="$msg of the code repository and store its private half as MAINBUS_CODE_KEY"
+            site=https://docs.hardstaq.com/mainbus
+            echo "::error::$msg ($site/environments.html, $site/onboarding.html)."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: env
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          ssh-key: ${{ secrets.MAINBUS_CODE_KEY }}
+          path: code
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      # The code's pinned tools (kubectl, sops; checksummed downloads) and
+      # its Python and Ansible collections, as the checked-out code installs
+      # them: older code, whose Makefile has the target and whose
+      # bin/mainbus has no tools command, runs make; any other runs
+      # bin/mainbus.
+      - name: The code's tools
+        run: |
+          if grep -qs '^tools:' code/Makefile; then make -C code tools; else code/bin/mainbus tools; fi
+      - name: yamllint
+        working-directory: env
+        run: uv run --quiet --project ../code yamllint .
+      # Ubuntu 24.04 runners restrict unprivileged user namespaces through
+      # AppArmor; mainbus check loads the node firewall's rulesets into the
+      # kernel inside `unshare -r -n`, which then fails with "write failed
+      # /proc/self/uid_map" and takes every firewall check with it.
+      - name: Allow unprivileged user namespaces for the firewall check
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # This repository is the only one registered: the uniqueness pass
+      # compares its environments with each other.
+      - name: mainbus check
+        env:
+          MAINBUS_REPOS: ${{ github.workspace }}/env
+          ENVS: ${{ matrix.envs }}
+          ALL: ${{ matrix.all }}
+          FIRST: ${{ matrix.first }}
+        run: |
+          if [[ $ALL == true ]]; then
+            code/bin/mainbus check --repo env --all
+          else
+            read -ra names <<< "$ENVS"
+            code/bin/mainbus check --repo env "${names[@]}"
+            if [[ $FIRST == true ]]; then code/bin/mainbus check --repo env --unique; fi
+          fi

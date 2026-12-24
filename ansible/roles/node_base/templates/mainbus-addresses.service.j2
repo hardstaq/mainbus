@@ -1,0 +1,39 @@
+{% if mainbus_provider == 'aws' %}
+# Managed by MainBus (node_base, ADR-0046 "VPN address"). Changes here are
+# overwritten.
+#
+# The VPN's floating private address (aws.network.vpn_private_ip) on lo, on
+# every node and at every boot, before RKE2: AWS delivers the VPN Elastic
+# IP's packets, translated to this address, to the network interface it is
+# assigned to, and that node takes them as its own (kube-proxy sends them on
+# to wg-portal, whose Service lists the address in externalIPs). On lo of
+# every node, not only the holder's, so a move is two AWS calls and nothing
+# to change on any node; inside the VPC AWS answers ARP itself, so the other
+# nodes' copies claim nothing (ADR-0046). `replace`, so a second start finds it there and succeeds. No
+# ExecStop: keepalived and the reconcile never touch it.
+[Unit]
+Description=MainBus provider addresses on lo (the VPN's floating private address)
+{% else %}
+# Managed by MainBus (node_base, ADR-0038 "Addresses"). Changes here are
+# overwritten.
+#
+# The VPN Floating IP on lo, on every server and at every boot, before
+# RKE2: Hetzner routes it to whichever server holds it, and that server
+# then takes the packets as its own (kube-proxy sends them on to wg-portal,
+# whose Service lists the address in externalIPs). On lo of every server,
+# not only the holder's, so a move is one Hetzner call and nothing to
+# change on any server. `replace`, so a second start finds it there and
+# succeeds. No ExecStop: keepalived and the reconcile never touch it.
+[Unit]
+Description=MainBus provider addresses on lo (the VPN Floating IP)
+{% endif %}
+After=NetworkManager.service
+Before=rke2-server.service keepalived.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ip address replace {{ mainbus_addresses.vpn }}/32 dev lo
+
+[Install]
+WantedBy=multi-user.target

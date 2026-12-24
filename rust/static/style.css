@@ -1,0 +1,185 @@
+/* The MainBus UI: one stylesheet, no framework. Colours keep at least 4.5:1
+   contrast for text (WCAG 2.2 AA) in both schemes; focus is always visible. */
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --text: #1b1f24;
+  --muted: #4a535e;
+  --accent: #0b5cad;
+  --border: #d5dae0;
+  --warn: #8a4b00;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171b;
+    --surface: #1d2127;
+    --text: #e8ebef;
+    --muted: #aeb6c0;
+    --accent: #7db7f0;
+    --border: #353b44;
+    --warn: #f5b25c;
+  }
+}
+* { box-sizing: border-box; }
+html { font-size: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 1rem/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+a { color: var(--accent); }
+a:focus-visible, button:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+.skip {
+  position: absolute;
+  left: -999px;
+}
+.skip:focus { left: 1rem; top: 1rem; background: var(--surface); padding: .5rem 1rem; z-index: 1; }
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+  justify-content: space-between;
+  padding: .75rem 1.5rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+/* The lockup (README.md here) carries its clear space inside the file: it sits
+   edge to edge, 40px high (the original mark, only resized). */
+.brand { display: block; line-height: 0; }
+.brand img { display: block; height: 2.5rem; width: auto; }
+/* The installation and, unless prod, its stage (ADR-0027). */
+.where { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; }
+.installation { color: var(--muted); }
+.installation strong { color: var(--text); }
+.stage {
+  padding: .1rem .6rem;
+  border: 2px solid var(--warn);
+  border-radius: 6px;
+  color: var(--warn);
+}
+nav { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; }
+nav form { margin: 0; }
+.who { color: var(--muted); }
+button {
+  font: inherit;
+  padding: .35rem .9rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+}
+main { max-width: 64rem; margin: 0 auto; padding: 2rem 1.5rem 3rem; }
+h1 { font-size: 1.75rem; margin: 0 0 .5rem; }
+h2 { font-size: 1.2rem; margin: 0 0 .5rem; }
+.lead { color: var(--muted); margin: 0 0 1.75rem; }
+.tools {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 2rem;
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
+}
+.tool a {
+  display: block;
+  height: 100%;
+  padding: 1rem 1.1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  text-decoration: none;
+}
+.tool a:hover { border-color: var(--accent); }
+.tool .name { display: block; font-weight: 600; font-size: 1.1rem; color: var(--accent); }
+.tool .function { display: block; color: var(--muted); margin-top: .25rem; }
+/* A tool reachable through the VPN only (ADR-0026). */
+.tool .access {
+  display: inline-block;
+  margin-top: .5rem;
+  padding: 0 .45rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: .85rem;
+}
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem 1.25rem;
+  margin-bottom: 1rem;
+}
+.panel p:last-child { margin-bottom: 0; }
+.note { color: var(--muted); font-size: .95rem; }
+.foot { text-align: center; color: var(--muted); font-size: .9rem; padding: 1.5rem; }
+/* Namespaces (namespaces.html). */
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid var(--border); }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; margin: 0 0 1rem; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+.message { overflow-wrap: anywhere; }
+.notice { padding: .75rem 1rem; border: 1px solid var(--accent); border-radius: 6px; background: var(--surface); }
+.create label { display: block; font-weight: 600; margin-bottom: .25rem; }
+.prefixed { display: flex; align-items: center; gap: .25rem; }
+.prefixed input { font: inherit; padding: .35rem .5rem; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface); color: var(--text); width: 100%; max-width: 24rem; }
+.create select { font: inherit; padding: .35rem .5rem; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface); color: var(--text); max-width: 24rem; }
+.create select + .help { margin-top: .5rem; }
+.help { color: var(--muted); }
+.error { font-weight: 600; }
+/* Backups (backup_pages.rs). The YAML a write sends: text and background
+   are the page's own pair (at least 4.5:1 in both schemes); long lines wrap,
+   a long document scrolls inside its block. */
+pre.yaml {
+  margin: 0 0 1rem;
+  padding: .75rem 1rem;
+  max-height: 32rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: .9rem/1.45 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+pre.yaml:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+/* The command line page (kubectl.rs): without JavaScript there is no copy
+   button, so one click selects the whole command. */
+.command { user-select: all; -webkit-user-select: all; }
+.scroll { overflow-x: auto; margin: 0 0 1rem; }
+td, th { vertical-align: top; }
+td code, dd code { overflow-wrap: anywhere; }
+h3 { font-size: 1.05rem; margin: 1.25rem 0 .5rem; }
+/* A refusal, verbatim: the API server's words, as long as they are. */
+p.message {
+  margin: .5rem 0;
+  padding: .5rem .75rem;
+  border-left: 4px solid var(--warn);
+  background: var(--bg);
+  color: var(--text);
+  white-space: pre-wrap;
+}
+.alerts { margin: 0 0 1rem; }
+.outcomes { padding-left: 1.25rem; }
+.outcomes li { margin-bottom: .5rem; }
+.create input[type="text"], .create input[type="number"], .create input[type="datetime-local"] {
+  display: block; font: inherit; padding: .35rem .5rem; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface); color: var(--text); width: 100%; max-width: 24rem; }
+.create input:focus-visible, .create select:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.create .check { display: flex; gap: .5rem; align-items: center; }
+.create .check label { display: inline; margin: 0; }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; margin: 0 0 1rem; }
+.visually-hidden {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}

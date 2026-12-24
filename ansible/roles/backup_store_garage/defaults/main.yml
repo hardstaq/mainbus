@@ -1,0 +1,32 @@
+---
+# Garage on the backup store VM (ADR-0031, https://docs.hardstaq.com/mainbus/backups.html): one node,
+# one copy (replication_factor 1), the S3 API on the environment's network.
+# The backups' safety is the client side encryption and their being outside
+# the cluster, not this VM's redundancy (https://docs.hardstaq.com/mainbus/backups.html).
+backup_store_garage_binary: /usr/local/bin/garage
+backup_store_garage_config: /etc/garage.toml
+backup_store_garage_dir: /var/lib/garage
+# The data disk, by the serial backup_store_vm gives it.
+backup_store_garage_disk: /dev/disk/by-id/virtio-backup-store-data
+# The S3 API port, on the environment's network.
+backup_store_garage_s3_port: 3900
+# What Garage may store of the 50 GiB disk: room for the filesystem and its
+# own metadata. 45G is 41.9 GiB.
+backup_store_garage_capacity: 45G
+# The zone Garage puts its one node in.
+backup_store_garage_zone: lab
+# The store's key: the Secret backup-store, decrypted in memory with
+# the environment's age key. A command that prints the Secret's YAML.
+backup_store_garage_key_cmd: >-
+  env SOPS_AGE_KEY_FILE={{ mainbus_age_key | quote }}
+  {{ mainbus_bin_dir }}/sops decrypt {{ mainbus_backup_store_secret_file | quote }}
+# The name Garage gives the imported key.
+backup_store_garage_key_name: mainbus-{{ mainbus_environment }}
+# environment.yml backup_store.bucket.
+backup_store_garage_bucket: "{{ mainbus_env.backup_store.bucket }}"
+# Every bucket on it: the backups' and Loki's (logs.bucket).
+backup_store_garage_buckets:
+  - "{{ backup_store_garage_bucket }}"
+  - "{{ mainbus_env.logs.bucket }}"
+# environment.yml backup_store.region.
+backup_store_garage_region: "{{ mainbus_env.backup_store.region }}"

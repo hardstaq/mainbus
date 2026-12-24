@@ -1,0 +1,22 @@
+---
+# The MainBus branding of the cluster UI (platform/headlamp/README.md,
+# "Branding"): a small Headlamp plugin, delivered as a ConfigMap that the
+# HelmRelease's init container plugin-branding copies into the plugins
+# volume. assets/ holds the brand files that main.js inlines; they are not
+# part of the ConfigMap.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: mainbus-headlamp
+generatorOptions:
+  # A fixed name, since the HelmRelease refers to it by name. The files are
+  # copied at the pod's start: its checksum/branding annotation (mainbus
+  # test checks the value) restarts the pods when they change.
+  disableNameSuffixHash: true
+  annotations:
+    # main.js is JavaScript with base64: no Flux variable lives in it.
+    kustomize.toolkit.fluxcd.io/substitute: disabled
+configMapGenerator:
+  - name: headlamp-branding
+    files:
+      - main.js
+      - package.json

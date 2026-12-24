@@ -1,0 +1,63 @@
+---
+# The platform database, the shared platform PostgreSQL (ADR-0010). Components that use it
+# depend on this Kustomization, which is Ready once the cluster has its
+# primary and at least one streaming replica (one instance, if it has only
+# one): with a node down the third instance waits, Pending, for a node of its
+# own (required anti-affinity), and GitOps must go on for everything else.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: db
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cnpg
+    - name: longhorn
+    - name: namespaces
+    # The ObjectStore's CRD and the plugin that archives (ADR-0031): the
+    # instance pods get the plugin's sidecar, configured from the
+    # ObjectStore. Not the backup gateway: an outage
+    # of the backup target must not hold GitOps for the platform database and what
+    # depends on it. WAL archiving retries until the gateway answers; the
+    # base backups are in db-backup, which waits for it.
+    - name: barman-cloud
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/db
+  # Deleting the Cluster deletes its PVCs, and the longhorn class reclaims
+  # with Delete: the data would be gone. The Cluster and its namespace are
+  # therefore annotated kustomize.toolkit.fluxcd.io/prune: disabled, so
+  # removing them from Git never deletes them; everything else is pruned.
+  prune: true
+  wait: true
+  # Three instances join one after the other, each cloning the primary.
+  timeout: 20m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment
+  healthCheckExprs:
+    # The Cluster has no kstatus-compatible status. Not its Ready condition:
+    # CloudNativePG sets it only with every instance ready, so one node down
+    # (3 instances, 2 nodes) would hold db and every Kustomization that
+    # depends on it. Healthy when the primary is the one
+    # CloudNativePG wants (no failover or switchover under way) and the
+    # primary plus one replica are ready. While it bootstraps the fields are
+    # missing or lower, which counts as in progress until the timeout.
+    - apiVersion: postgresql.cnpg.io/v1
+      kind: Cluster
+      current: >-
+        has(status.readyInstances) && has(status.currentPrimary) && has(status.targetPrimary)
+        && status.currentPrimary == status.targetPrimary
+        && status.readyInstances >= (spec.instances > 1 ? 2 : 1)
+    # A Database is healthy once the operator has applied it.
+    - apiVersion: postgresql.cnpg.io/v1
+      kind: Database
+      current: has(status.applied) && status.applied == true
+  # Role passwords are applied by db-secrets (path
+  # clusters/<env>/secrets/db), the backup gateway's key by
+  # backup-secrets; both decrypt, this does not.

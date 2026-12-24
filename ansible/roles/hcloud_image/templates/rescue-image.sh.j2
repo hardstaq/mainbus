@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# mainbus node-image (roles/hcloud_image; ADR-0038, "Servers, image and first
+# boot"), run over ssh in the Hetzner rescue system of the temporary server
+# {{ hcloud_image_server }}: the release's raw image written to the server's
+# disk, which the run then powers off and snapshots. The download is
+# streamed (the rescue system lives in RAM, the image is 1.2 GB) through
+# sha256sum and xz to the disk; the sha256 of the bytes downloaded is
+# checked before the script succeeds. A failed attempt (the mirror stalled,
+# a wrong sha256, xz found the stream corrupt) starts again from the
+# beginning, three at most; after the last the disk is wiped, so no
+# snapshot is ever taken of another image. Nothing secret in here.
+set -euo pipefail
+
+url={{ hcloud_image_raw.url | quote }}
+sha256={{ hcloud_image_raw.sha256 | quote }}
+disk={{ hcloud_image_disk | quote }}
+
+say() { printf 'mainbus node-image: %s\n' "$*"; }
+fail() { say "$*" >&2; exit 1; }
+
+# Only in the rescue system, onto a disk nothing uses: the root filesystem
+# must not be on the disk, nor any of its partitions mounted.
+[[ -b $disk ]] || fail "no disk $disk"
+root=$(findmnt --noheadings --output SOURCE / || true)
+[[ $root != "$disk"* ]] || fail "/ is on $disk ($root): this is not the rescue system"
+if awk -v d="$disk" 'index($1, d) == 1 { found = 1 } END { exit !found }' /proc/mounts; then
+  fail "a partition of $disk is mounted: this is not a fresh rescue system"
+fi
+
+# The rescue system is Debian based; xz should be there, and is installed
+# if not.
+if ! command -v xz >/dev/null; then
+  say "xz is missing: installing xz-utils"
+  DEBIAN_FRONTEND=noninteractive apt-get -qq update
+  DEBIAN_FRONTEND=noninteractive apt-get -qq install -y xz-utils >/dev/null
+fi
+for tool in curl sha256sum xz dd wipefs blockdev findmnt mkfifo; do
+  command -v "$tool" >/dev/null || fail "$tool is missing in the rescue system"
+done
+
+work=$(mktemp -d)
+sum_pid=
+# A sha256sum left waiting on the fifo would hold this ssh session open.
+trap '[[ -z $sum_pid ]] || kill "$sum_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+
+# One attempt, from the beginning: every step checked here, since set -e
+# does not apply to a function called as a condition. A stream retried
+# inside curl would repeat its first bytes, so curl never retries; this
+# loop does, with a new connection (and perhaps another mirror).
+write_once() {
+  local got
+  # The old image's signatures and partition tables, the backup GPT at the
+  # end of the disk included, so only the release image's are left.
+  wipefs --all --force "$disk" >/dev/null || { say "wipefs of $disk failed"; return 1; }
+  rm -f "$work/raw.xz" "$work/sum"
+  mkfifo "$work/raw.xz" || return 1
+  sha256sum <"$work/raw.xz" >"$work/sum" &
+  sum_pid=$!
+  # https to download.opensuse.org, which redirects to a mirror, https or
+  # http (curl's --proto holds for redirects too; the sha256 is what is
+  # trusted). A stall of a minute ends the attempt. The mirror is named on
+  # stderr, never stdout, which is the stream.
+  if ! curl --fail --silent --show-error --location --proto '=https,http' --proto-redir '=https,http' \
+      --connect-timeout 30 --speed-limit 102400 --speed-time 60 \
+      --write-out '%{stderr}mainbus node-image: downloaded from %{url_effective}\n' "$url" \
+      | tee "$work/raw.xz" \
+      | xz --decompress --stdout \
+      | dd of="$disk" bs=4M conv=fsync status=none; then
+    wait "$sum_pid" || true
+    sum_pid=
+    say "the download or its write failed"
+    return 1
+  fi
+  wait "$sum_pid" || { sum_pid=; return 1; }
+  sum_pid=
+  got=$(cut -d' ' -f1 "$work/sum")
+  if [[ $got != "$sha256" ]]; then
+    say "sha256 of the download is $got, the release pins $sha256"
+    return 1
+  fi
+  say "written and checked: sha256 $got"
+}
+
+say "writing $url to $disk"
+for attempt in 1 2 3; do
+  if write_once; then
+    sync
+    blockdev --flushbufs "$disk"
+    exit 0
+  fi
+  if ((attempt < 3)); then
+    say "attempt $attempt failed: starting again in 10 seconds"
+    sleep 10
+  fi
+done
+wipefs --all --force "$disk" >/dev/null || true
+dd if=/dev/zero of="$disk" bs=1M count=16 conv=fsync status=none || true
+fail "three attempts failed: the disk was wiped, nothing is kept"

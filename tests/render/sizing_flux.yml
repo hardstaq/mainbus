@@ -1,0 +1,30 @@
+---
+# The FluxInstance and the sizing judgement of an environment whose sizing
+# section comes from its environment.yml, as mainbus up reads it (ADR-0044):
+# through the inventory, so its strings are what Ansible makes of them, not
+# a Jinja literal. Run by tests/render/test_sizing_samples.py on a copy of a
+# sample with a sizing.flux section; never against a cluster.
+- name: Render the FluxInstance of an environment with a sizing section
+  hosts: localhost
+  gather_facts: false
+  vars:
+    render_out: "{{ playbook_dir }}/out/sizing-flux"
+    render_template: "{{ playbook_dir }}/../../ansible/roles/flux/templates/flux-instance.yaml.j2"
+  tasks:
+    - name: Create the output directory
+      ansible.builtin.file:
+        path: "{{ render_out }}"
+        state: directory
+        mode: "0755"
+
+    - name: Render the FluxInstance
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', render_template) }}"
+        dest: "{{ render_out }}/flux-instance.yaml"
+        mode: "0600"
+
+    - name: Write the sizing judgement
+      ansible.builtin.copy:
+        content: "{{ mainbus_sizing_judgement | to_nice_json }}\n"
+        dest: "{{ render_out }}/sizing-judgement.json"
+        mode: "0644"

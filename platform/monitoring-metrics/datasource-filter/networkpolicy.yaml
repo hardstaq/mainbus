@@ -1,0 +1,63 @@
+---
+# The data source filter's pods (README.md, "The data source filter"). In:
+# Grafana's pods, on the two ports of the data sources, nothing else: any
+# other pod that reached the filter would read what Loki's and Prometheus'
+# own policy (../network/policy.yaml) keeps from it. A node's probes (port
+# 8081) are always admitted. Out: CoreDNS, Loki's port and Prometheus'
+# port, nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-datasource-filter
+  namespace: mainbus-monitoring
+  labels:
+    app.kubernetes.io/name: datasource-filter
+    app.kubernetes.io/part-of: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: datasource-filter
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: grafana
+              app.kubernetes.io/instance: kube-prometheus-stack
+      ports:
+        - protocol: TCP
+          port: 3100
+        - protocol: TCP
+          port: 9090
+  egress:
+    # RKE2's CoreDNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Loki (the Service loki, port 3100 after kube-proxy).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: loki
+              app.kubernetes.io/component: single-binary
+      ports:
+        - protocol: TCP
+          port: 3100
+    # Prometheus (the Service monitoring-prometheus reaches both replicas).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+              operator.prometheus.io/name: monitoring-prometheus
+      ports:
+        - protocol: TCP
+          port: 9090

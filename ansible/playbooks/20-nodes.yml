@@ -1,0 +1,11 @@
+---
+- name: Prepare the nodes
+  hosts: mainbus_nodes
+  gather_facts: true
+  # A node that fails here stops the run: the plays after it go on with the
+  # nodes left, so without this a failed first node sent the next server
+  # to join an RKE2 that never started (node-2
+  # waited 15 min on its API server).
+  any_errors_fatal: true
+  roles:
+    - node_base

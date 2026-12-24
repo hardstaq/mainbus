@@ -1,0 +1,22 @@
+---
+# The CI runners (platform/ci-runners): a MainBus system namespace
+# isolated like a customer namespace, where customers' Forgejo Actions jobs
+# run, one pod each. Here so ci-runners-secrets (the account mainbus-ci's
+# password, the cache server's secret) can land before the spawner starts.
+# It holds the actions/cache volume, a cache that jobs rebuild, so Flux may
+# prune it.
+#
+# Pod Security baseline enforced, restricted warned and audited, as a
+# customer namespace (platform/customer-namespaces/README.md): the spawner
+# and the cache server pass restricted; a job pod cannot (rootless BuildKit
+# needs procMount Unmasked and newuidmap's file capabilities). Not the
+# customer label: the customer policies would then judge MainBus's own
+# objects here; mainbus-ci gets its own boundary (../ci-runners).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mainbus-ci
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

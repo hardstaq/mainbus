@@ -1,0 +1,79 @@
+---
+# Networking ingress. Traefik is installed by RKE2 itself (the rke2-traefik
+# HelmChart it ships, ADR-0002); this only overrides its values, the way RKE2
+# documents. Keys are those of rke2-traefik 40.1.29, the chart
+# v1.36.7+rke2r1 ships (releases/<version>.yaml, networking.traefik).
+#
+# ${ingress_ip} is substituted by Flux from the ConfigMap mainbus-environment
+# (loadbalancer.addresses.ingress in the environment's environment.yml).
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: rke2-traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    ingressClass:
+      enabled: true
+      name: traefik
+    service:
+      # Announced by kube-vip, which reads the address from this annotation.
+      annotations:
+        kube-vip.io/loadbalancerIPs: "${ingress_ip}"
+      spec:
+        type: LoadBalancer
+        # No NodePorts: kube-vip announces the address and kube-proxy
+        # forwards it; a NodePort would only add a port on every node
+        # address, past the node firewall (ADR-0028).
+        allocateLoadBalancerNodePorts: false
+    ports:
+      web:
+        http:
+          redirections:
+            entryPoint:
+              to: websecure
+              scheme: https
+              permanent: true
+      # An Ingress without the annotation
+      # traefik.ingress.kubernetes.io/router.entrypoints (a customer's
+      # application) gets both: public, and reachable from the VPN too
+      # (ADR-0026). Platform Ingresses always name theirs (make test).
+      websecure:
+        asDefault: true
+      # The VPN entrypoint (ADR-0026): TLS with the same certificates as
+      # websecure (each Ingress's own tls Secret). No hostPort, and not on
+      # the LoadBalancer Service (expose.default false): it is published only
+      # by the ClusterIP Service traefik-vpn (service-vpn.yaml), and the
+      # NetworkPolicy (networkpolicy.yaml) admits it only from the VPN
+      # gateway, authentik's in-cluster clients and customer namespaces (the
+      # customer boundary's exception vpn-entrypoint). The container port is
+      # named vpn; both refer to it by name.
+      vpn:
+        port: 8444
+        asDefault: true
+        expose:
+          default: false
+        protocol: TCP
+        http:
+          tls:
+            enabled: true
+    # The chart's defaults, written down so make test can hold them: an
+    # IngressRoute cannot reach Services in other namespaces, and no route
+    # can point at an ExternalName Service (which would proxy anywhere,
+    # around the NetworkPolicies).
+    providers:
+      kubernetesCRD:
+        allowCrossNamespace: false
+        allowExternalNameServices: false
+      kubernetesIngress:
+        allowExternalNameServices: false
+    # One pod per node (RKE2 runs it as a DaemonSet). Median working set 46
+    # to 132 MiB and under 1m CPU over 6 h, rounded
+    # up to the busiest pod's. The chart sets none. CPU for the average load
+    # of 50 people: the load tests' estimate is 120m per
+    # pod (up to 410m at three times that load), 100m so the local lab still
+    # drains a node (https://docs.hardstaq.com/mainbus/environments.html#the-kubelet-section).
+    resources:
+      requests:
+        cpu: ${sizing_traefik_traefik_requests_cpu:=100m}
+        memory: ${sizing_traefik_traefik_requests_memory:=144Mi}

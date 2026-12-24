@@ -1,0 +1,19 @@
+---
+# The backup store (ADR-0031, https://docs.hardstaq.com/mainbus/backups.html): a VM of
+# its own on the workstation, outside the cluster, running Garage. Only for
+# an environment with a host in the inventory group backup_store; one whose
+# backups go to an outside provider has none, and this does nothing.
+- name: Create and start the backup store VM
+  hosts: hypervisor
+  gather_facts: false
+  tasks:
+    - name: Create the VM
+      ansible.builtin.include_role:
+        name: backup_store_vm
+      when: groups['backup_store'] | default([]) | length > 0
+
+- name: Run Garage on it
+  hosts: backup_store
+  gather_facts: false
+  roles:
+    - backup_store_garage

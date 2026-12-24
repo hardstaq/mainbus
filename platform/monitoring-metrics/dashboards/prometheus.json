@@ -1,0 +1,1621 @@
+{
+ "title": "Prometheus and Alertmanager",
+ "uid": "mainbus-prometheus",
+ "description": "The metrics side of monitoring (platform/monitoring-metrics, platform/monitoring-alerts): alerts firing, notifications, rule failures, Prometheus's series, storage and remote write, the Prometheus Operator, kube-state-metrics (the chart's ServiceMonitors), their pods, volumes and logs. Written for MainBus (scripts/dashboard-components.py).",
+ "tags": [
+  "mainbus",
+  "prometheus"
+ ],
+ "editable": false,
+ "schemaVersion": 41,
+ "graphTooltip": 1,
+ "time": {
+  "from": "now-1h",
+  "to": "now"
+ },
+ "refresh": "1m",
+ "timezone": "utc",
+ "templating": {
+  "list": []
+ },
+ "annotations": {
+  "list": [
+   {
+    "builtIn": 1,
+    "datasource": {
+     "type": "grafana",
+     "uid": "-- Grafana --"
+    },
+    "enable": true,
+    "hide": true,
+    "iconColor": "rgba(0, 211, 255, 1)",
+    "name": "Annotations & Alerts",
+    "type": "dashboard"
+   }
+  ]
+ },
+ "links": [
+  {
+   "type": "dashboards",
+   "tags": [
+    "mainbus"
+   ],
+   "asDropdown": true,
+   "title": "MainBus",
+   "includeVars": false,
+   "keepTime": true,
+   "icon": "external link",
+   "targetBlank": false
+  }
+ ],
+ "panels": [
+  {
+   "id": 1,
+   "type": "row",
+   "title": "Health",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 0
+   },
+   "panels": []
+  },
+  {
+   "id": 2,
+   "type": "stat",
+   "title": "Pods running",
+   "description": "Pods of the component in phase Running now (kube-state-metrics). Red at none.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum(kube_pod_status_phase{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", phase=\"Running\"}) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "0",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 1
+   }
+  },
+  {
+   "id": 3,
+   "type": "stat",
+   "title": "Pods not ready",
+   "description": "Pods Pending, Failed or Unknown, and Running pods whose Ready condition is false (kube-state-metrics). Completed job pods are not counted.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "(sum(kube_pod_status_phase{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", phase=~\"Pending|Failed|Unknown\"}) or vector(0)) + (count((kube_pod_status_ready{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", condition=\"true\"} == 0) and on (namespace, pod) (kube_pod_status_phase{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", phase=\"Running\"} == 1)) or vector(0))",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "0",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 1
+   }
+  },
+  {
+   "id": 4,
+   "type": "stat",
+   "title": "Restarts in range",
+   "description": "Container restarts over the dashboard's time range (kube-state-metrics).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "round(sum(increase(kube_pod_container_status_restarts_total{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", container=~\".+\"}[$__range]))) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 5
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "0",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 1
+   }
+  },
+  {
+   "id": 5,
+   "type": "stat",
+   "title": "OOM kills in range",
+   "description": "Out-of-memory kills in the component's pods over the time range (cAdvisor, per pod: a container that hit its memory limit). The memory panel below says which container.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "round(sum(increase(container_oom_events_total{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\"}[$__range]))) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "0",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 12,
+    "y": 1
+   }
+  },
+  {
+   "id": 6,
+   "type": "stat",
+   "title": "Scrape targets down",
+   "description": "Targets of the scrape job(s) monitoring-prometheus, monitoring-alertmanager, monitoring-operator, kube-state-metrics that did not answer the last scrape (up is 0). No data: the job is not scraped at all.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "count(up{job=~\"monitoring-prometheus|monitoring-alertmanager|monitoring-operator|kube-state-metrics\"} == 0) or (0 * count(up{job=~\"monitoring-prometheus|monitoring-alertmanager|monitoring-operator|kube-state-metrics\"}))",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "Not scraped",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 1
+   }
+  },
+  {
+   "id": 7,
+   "type": "stat",
+   "title": "Alerts firing",
+   "description": "Alerts firing now, every severity (ALERTS).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "count(ALERTS{alertstate=\"firing\", alertname!=\"Watchdog\"}) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 5
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "0",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 1
+   }
+  },
+  {
+   "id": 8,
+   "type": "stat",
+   "title": "Notifications failed in range",
+   "description": "Notifications Alertmanager failed to send over the time range, every receiver (alertmanager_notifications_failed_total).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "round(sum(increase(alertmanager_notifications_failed_total{job=\"monitoring-alertmanager\"}[$__range]))) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "0",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 5
+   }
+  },
+  {
+   "id": 9,
+   "type": "stat",
+   "title": "Rule evaluation failures in range",
+   "description": "Rule evaluations that failed over the time range (prometheus_rule_evaluation_failures_total): an alert that cannot fire.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "round(sum(increase(prometheus_rule_evaluation_failures_total{job=\"monitoring-prometheus\"}[$__range]))) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "0",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 5
+   }
+  },
+  {
+   "id": 10,
+   "type": "timeseries",
+   "title": "Firing alerts by severity",
+   "description": "Alerts firing per severity (ALERTS), Watchdog left out.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "count by (severity) (ALERTS{alertstate=\"firing\", alertname!=\"Watchdog\"})",
+     "legendFormat": "{{severity}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 5
+   }
+  },
+  {
+   "id": 11,
+   "type": "timeseries",
+   "title": "Series and samples",
+   "description": "Series in Prometheus's head block, and samples appended per second, of one replica, the busiest (prometheus_tsdb_head_series, prometheus_tsdb_head_samples_appended_total): each replica holds every sample, so the sum would count it twice.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(prometheus_tsdb_head_series{job=\"monitoring-prometheus\"})",
+     "legendFormat": "series"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(rate(prometheus_tsdb_head_samples_appended_total{job=\"monitoring-prometheus\"}[$__rate_interval]))",
+     "legendFormat": "samples/s"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 16,
+    "y": 5
+   }
+  },
+  {
+   "id": 12,
+   "type": "timeseries",
+   "title": "Storage against the size limit",
+   "description": "Blocks and WAL on disk against the retention size limit (prometheus_tsdb_storage_blocks_bytes, _wal_storage_size_bytes, _retention_limit_bytes): at the line Prometheus deletes the oldest blocks (MainBusMetricsRetentionCutBySize).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(prometheus_tsdb_storage_blocks_bytes{job=\"monitoring-prometheus\"}) + max(prometheus_tsdb_wal_storage_size_bytes{job=\"monitoring-prometheus\"})",
+     "legendFormat": "used"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(prometheus_tsdb_retention_limit_bytes{job=\"monitoring-prometheus\"})",
+     "legendFormat": "limit"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "limit"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 12
+   }
+  },
+  {
+   "id": 13,
+   "type": "timeseries",
+   "title": "Remote write received",
+   "description": "Remote write requests per second Prometheus received from Alloy, by status (prometheus_http_requests_total, handler /api/v1/write): 4xx and 5xx are samples lost.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (code) (rate(prometheus_http_requests_total{job=\"monitoring-prometheus\", handler=\"/api/v1/write\"}[$__rate_interval]))",
+     "legendFormat": "{{code}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 12
+   }
+  },
+  {
+   "id": 14,
+   "type": "timeseries",
+   "title": "Notifications by receiver",
+   "description": "Notifications per second Alertmanager sent and failed, per integration that sent any (alertmanager_notifications_total, _failed_total).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (integration) (rate(alertmanager_notifications_total{job=\"monitoring-alertmanager\"}[$__rate_interval])) > 0",
+     "legendFormat": "{{integration}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (integration) (rate(alertmanager_notifications_failed_total{job=\"monitoring-alertmanager\"}[$__rate_interval])) > 0",
+     "legendFormat": "failed {{integration}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "failed.*"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 16,
+    "y": 12
+   }
+  },
+  {
+   "id": 15,
+   "type": "timeseries",
+   "title": "Operator reconcile errors",
+   "description": "Reconcile errors per second of the Prometheus Operator (prometheus_operator_reconcile_errors_total), per controller.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (controller) (rate(prometheus_operator_reconcile_errors_total{job=\"monitoring-operator\"}[$__rate_interval])) > 0",
+     "legendFormat": "{{controller}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 19
+   }
+  },
+  {
+   "id": 16,
+   "type": "row",
+   "title": "Resources",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 26
+   },
+   "panels": []
+  },
+  {
+   "id": 17,
+   "type": "timeseries",
+   "title": "CPU: busiest pod against request and limit",
+   "description": "Per container, the CPU of its busiest pod (the chart's 5 m recording rule over cAdvisor) against the container's request and limit (kube-state-metrics). A container without a limit draws no limit line.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", container=~\".+\"})",
+     "legendFormat": "{{container}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (kube_pod_container_resource_requests{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", container=~\".+\", resource=\"cpu\"})",
+     "legendFormat": "{{container}} request"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (kube_pod_container_resource_limits{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", container=~\".+\", resource=\"cpu\"})",
+     "legendFormat": "{{container}} limit"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "cores",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".* request"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "orange"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".* limit"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 27
+   }
+  },
+  {
+   "id": 18,
+   "type": "timeseries",
+   "title": "Memory: busiest pod against request and limit",
+   "description": "Per container, the working set of its busiest pod (cAdvisor) against the container's request and limit. At the limit, the kernel kills the container (OOM).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (node_namespace_pod_container:container_memory_working_set_bytes{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", container=~\".+\"})",
+     "legendFormat": "{{container}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (kube_pod_container_resource_requests{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", container=~\".+\", resource=\"memory\"})",
+     "legendFormat": "{{container}} request"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (kube_pod_container_resource_limits{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", container=~\".+\", resource=\"memory\"})",
+     "legendFormat": "{{container}} limit"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".* request"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "orange"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".* limit"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 27
+   }
+  },
+  {
+   "id": 19,
+   "type": "timeseries",
+   "title": "CPU throttled",
+   "description": "Share of CFS periods in which the container was throttled at its CPU limit, all its pods (cAdvisor). None without a CPU limit.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (container) (rate(container_cpu_cfs_throttled_periods_total{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", container=~\".+\"}[$__rate_interval])) / sum by (container) (rate(container_cpu_cfs_periods_total{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", container=~\".+\"}[$__rate_interval]))",
+     "legendFormat": "{{container}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 16,
+    "y": 27
+   }
+  },
+  {
+   "id": 20,
+   "type": "timeseries",
+   "title": "Restarts and OOM kills",
+   "description": "Container restarts per container (kube-state-metrics) and OOM kills in the component's pods (cAdvisor), per interval.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (container) (increase(kube_pod_container_status_restarts_total{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\", container=~\".+\"}[$__rate_interval])) > 0",
+     "legendFormat": "restarts {{container}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum(increase(container_oom_events_total{namespace=~\"mainbus-monitoring\", pod=~\"prometheus-monitoring-prometheus-.+|alertmanager-monitoring-alertmanager-.+|monitoring-operator-.+|kube-state-metrics-.+\"}[$__rate_interval])) > 0",
+     "legendFormat": "OOM kills"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 34
+   }
+  },
+  {
+   "id": 21,
+   "type": "timeseries",
+   "title": "Volumes used",
+   "description": "Each volume's used share of its capacity (kubelet volume stats).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (persistentvolumeclaim) (kubelet_volume_stats_used_bytes{namespace=~\"mainbus-monitoring\", persistentvolumeclaim=~\"prometheus-.+|alertmanager-.+\"} / kubelet_volume_stats_capacity_bytes{namespace=~\"mainbus-monitoring\", persistentvolumeclaim=~\"prometheus-.+|alertmanager-.+\"})",
+     "legendFormat": "{{persistentvolumeclaim}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 34
+   }
+  },
+  {
+   "id": 22,
+   "type": "row",
+   "title": "Logs",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 41
+   },
+   "panels": []
+  },
+  {
+   "id": 23,
+   "type": "timeseries",
+   "title": "Error lines",
+   "description": "Log lines matching `(?i)(error|fatal|panic|fail)` per interval, per container (Loki).",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum by (container) (count_over_time({namespace=\"mainbus-monitoring\", app=~\"prometheus|alertmanager|kube-prometheus-stack-prometheus-operator|kube-state-metrics\"} |~ `(?i)(error|fatal|panic|fail)` [$__auto]))",
+     "legendFormat": "{{container}}",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 24,
+    "x": 0,
+    "y": 42
+   }
+  },
+  {
+   "id": 24,
+   "type": "logs",
+   "title": "Error lines",
+   "description": "The component's log lines matching `(?i)(error|fatal|panic|fail)`, newest first, at most 500 per query (Loki). Every line is in the collapsed row below.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "{namespace=\"mainbus-monitoring\", app=~\"prometheus|alertmanager|kube-prometheus-stack-prometheus-operator|kube-state-metrics\"} |~ `(?i)(error|fatal|panic|fail)`",
+     "queryType": "range",
+     "maxLines": 500
+    }
+   ],
+   "options": {
+    "showTime": true,
+    "wrapLogMessage": true,
+    "sortOrder": "Descending",
+    "enableLogDetails": true,
+    "dedupStrategy": "none",
+    "prettifyLogMessage": false,
+    "showCommonLabels": false,
+    "showLabels": false
+   },
+   "gridPos": {
+    "h": 10,
+    "w": 24,
+    "x": 0,
+    "y": 48
+   }
+  },
+  {
+   "id": 25,
+   "type": "row",
+   "title": "All log lines",
+   "collapsed": true,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 58
+   },
+   "panels": [
+    {
+     "id": 26,
+     "type": "logs",
+     "title": "All log lines",
+     "description": "Every log line of the component, newest first, at most 500 per query (Loki).",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "targets": [
+      {
+       "refId": "A",
+       "datasource": {
+        "type": "loki",
+        "uid": "loki"
+       },
+       "expr": "{namespace=\"mainbus-monitoring\", app=~\"prometheus|alertmanager|kube-prometheus-stack-prometheus-operator|kube-state-metrics\"}",
+       "queryType": "range",
+       "maxLines": 500
+      }
+     ],
+     "options": {
+      "showTime": true,
+      "wrapLogMessage": true,
+      "sortOrder": "Descending",
+      "enableLogDetails": true,
+      "dedupStrategy": "none",
+      "prettifyLogMessage": false,
+      "showCommonLabels": false,
+      "showLabels": false
+     },
+     "gridPos": {
+      "h": 14,
+      "w": 24,
+      "x": 0,
+      "y": 59
+     }
+    }
+   ]
+  }
+ ]
+}

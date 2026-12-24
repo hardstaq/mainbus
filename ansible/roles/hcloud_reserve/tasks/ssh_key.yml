@@ -1,0 +1,43 @@
+---
+# The environment's SSH key (environments/<env>/.secrets/id_ed25519), as
+# mainbus up creates it; the project's copy lets mainbus node-image and the
+# servers' rescue system take it (ADR-0038). Hetzner lists keys by their
+# MD5 fingerprint and refuses a second key with the same one.
+- name: Look for the environment's SSH key
+  ansible.builtin.stat:
+    path: "{{ mainbus_ssh_key }}.pub"
+  register: hcloud_reserve_key_file
+
+- name: The environment's secrets directory
+  ansible.builtin.file:
+    path: "{{ mainbus_ssh_key | dirname }}"
+    state: directory
+    mode: "0700"
+  when: hcloud_reserve_state == 'present' and not hcloud_reserve_key_file.stat.exists
+
+- name: The environment's SSH key, created once as mainbus up creates it
+  ansible.builtin.command:
+    cmd: ssh-keygen -q -t ed25519 -N '' -C mainbus-{{ hcloud_reserve_env }} -f {{ mainbus_ssh_key }}
+    creates: "{{ mainbus_ssh_key }}"
+  when: hcloud_reserve_state == 'present' and not hcloud_reserve_key_file.stat.exists
+
+- name: Look for the environment's SSH key again
+  ansible.builtin.stat:
+    path: "{{ mainbus_ssh_key }}.pub"
+  register: hcloud_reserve_key_file
+
+- name: Its MD5 fingerprint, the form the API lists keys by
+  ansible.builtin.command:
+    argv: [ssh-keygen, -l, -E, md5, -f, "{{ mainbus_ssh_key }}.pub"]
+  register: hcloud_reserve_key_md5
+  changed_when: false
+  check_mode: false
+  when: hcloud_reserve_key_file.stat.exists
+
+- name: The public key and its fingerprint
+  ansible.builtin.set_fact:
+    hcloud_reserve_public_key: >-
+      {{ lookup('ansible.builtin.file', mainbus_ssh_key ~ '.pub') if hcloud_reserve_key_file.stat.exists else '' }}
+    hcloud_reserve_fingerprint: >-
+      {{ (hcloud_reserve_key_md5.stdout.split()[1] | regex_replace('^MD5:', ''))
+         if hcloud_reserve_key_file.stat.exists else '' }}

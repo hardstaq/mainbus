@@ -1,0 +1,21 @@
+---
+- name: Check for volume {{ libvirt_vm_volume.name }}
+  ansible.builtin.command:
+    cmd: >-
+      virsh --connect {{ mainbus_libvirt_uri }}
+      vol-info --pool {{ mainbus_pool.name }} {{ libvirt_vm_volume.name }}
+  register: libvirt_vm_volume_info
+  changed_when: false
+  failed_when: false
+
+- name: Create volume {{ libvirt_vm_volume.name }}
+  ansible.builtin.command:
+    cmd: >-
+      virsh --connect {{ mainbus_libvirt_uri }}
+      vol-create-as {{ mainbus_pool.name }} {{ libvirt_vm_volume.name }}
+      {{ libvirt_vm_volume.size }} --format qcow2
+      {% if libvirt_vm_volume.backing %}
+      --backing-vol {{ libvirt_vm_volume.backing }} --backing-vol-format qcow2
+      {% endif %}
+  when: libvirt_vm_volume_info.rc != 0
+  changed_when: true

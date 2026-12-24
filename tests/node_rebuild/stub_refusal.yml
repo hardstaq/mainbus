@@ -1,0 +1,38 @@
+---
+# One refusal case of stub_run.yml: the run fails with the expected message
+# and nothing was changed (only reads were called).
+- name: Set up the case "{{ case.name }}"
+  ansible.builtin.include_tasks: stub_state.yml
+  vars:
+    nodes: "{{ case.nodes }}"
+    domain: "{{ case.domain }}"
+    dumpxml_error: "{{ case.dumpxml_error | default('') }}"
+
+- name: Rebuild ({{ case.name }})
+  block:
+    - name: Run node_rebuild ({{ case.name }})
+      ansible.builtin.include_role:
+        name: node_rebuild
+
+    - name: The run was not refused
+      ansible.builtin.set_fact:
+        refusal_result: not refused
+  rescue:
+    - name: Keep the refusal
+      ansible.builtin.set_fact:
+        refusal_result: "{{ ansible_failed_result.msg | default('') }}"
+
+- name: Read the calls ({{ case.name }})
+  ansible.builtin.slurp:
+    src: "{{ calls }}"
+  register: refusal_calls
+
+- name: Refused, saying why, nothing changed ({{ case.name }})
+  vars:
+    changed: "{{ (refusal_calls.content | b64decode).splitlines() | select('search', writes) | list }}"
+  ansible.builtin.assert:
+    that:
+      - refusal_result is search(case.says)
+      - changed == []
+    fail_msg: "{{ refusal_result }} / {{ changed }}"
+    quiet: true

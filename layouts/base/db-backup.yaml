@@ -1,0 +1,31 @@
+---
+# The platform database's base backups (platform/db/README.md, "Backups"): the
+# ScheduledBackup, once the Cluster is up and the backup gateway runs,
+# so the first base backup (immediate) finds the gateway. Its own
+# Kustomization so that db, which authentik, Forgejo, Vaultwarden and the
+# VPN wait for, never waits for the backup target.
+# Nothing depends on it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: db-backup
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: db
+    - name: barman-cloud
+    - name: backup
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/db/scheduled-backup
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

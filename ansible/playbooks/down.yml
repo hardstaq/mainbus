@@ -1,0 +1,56 @@
+---
+# `mainbus down <environment>`: removes the environment's VMs and their
+# volumes. Touches only domains that carry both the name prefix and the
+# MainBus metadata for this environment; nothing else on the host.
+#
+# `-e mainbus_purge=true` also removes the base image volume, the pool, the
+# network and the generated secrets.
+- name: Tear down the environment
+  hosts: hypervisor
+  gather_facts: false
+  # Before env_teardown: on libvirt the logs bucket is in the lab's own Garage
+  # VM, which purge destroys; the option is Hetzner Cloud's.
+  pre_tasks:
+    - name: Stop on the logs bucket's option, which is for Hetzner Cloud only
+      ansible.builtin.assert:
+        that: not (mainbus_purge_logs_bucket | default(false) | bool)
+        fail_msg: >-
+          mainbus purge --logs-bucket is for Hetzner Cloud only, and environment {{ mainbus_environment }} has no
+          hcloud section: on libvirt the logs bucket is in the lab's own Garage VM, which purge destroys.
+          Nothing was changed.
+        quiet: true
+      when: mainbus_provider == 'libvirt'
+  roles:
+    - role: env_teardown
+      when: mainbus_provider == 'libvirt'
+
+# On Hetzner Cloud (ADR-0038; https://docs.hardstaq.com/mainbus/hcloud.html#mainbus-down-and-mainbus-purge):
+# the environment's servers and Volumes, and with -e mainbus_purge=true also
+# the snapshot, mainbus reserve's objects, every address and the generated
+# secrets; never the backup bucket. Only with -e mainbus_purge_logs_bucket=true
+# (mainbus purge --logs-bucket) also the environment's own logs bucket, emptied
+# and deleted first with the logs-store key, once the servers are gone. Run by
+# bin/mainbus after the typed code (-e mainbus_down_confirmed=true), with the
+# cluster project's Write token as HCLOUD_TOKEN.
+- name: Tear down the environment on Hetzner Cloud
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  tasks:
+    # Neither play runs anything for an environment with no provider (or
+    # both, which bin/mainbus refuses first).
+    - name: Stop unless the environment has one provider
+      ansible.builtin.fail:
+        msg: >-
+          {{ mainbus_env_file }} has neither a libvirt nor an hcloud section, or both: one provider per
+          environment (ADR-0038). Nothing was removed.
+      when: mainbus_provider not in ['libvirt', 'hcloud']
+
+    # Skipped on libvirt, so a lab down does what it always did.
+    - name: Remove the environment's Hetzner objects
+      ansible.builtin.include_role:
+        name: hcloud_teardown
+      when: mainbus_provider == 'hcloud'

@@ -1,0 +1,8 @@
+---
+# The VPN (wg-portal, ADR-0026). Holds no volume (its state is in the platform database),
+# so the namespace can be pruned. Traefik's vpn entrypoint admits this
+# namespace (platform/traefik/networkpolicy.yaml).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mainbus-vpn

@@ -1,0 +1,13 @@
+---
+# Monitoring (ADR-0012): metrics, logs and the collector all live here. Moved here
+# from platform/monitoring-metrics so monitoring-secrets (Grafana's OIDC client secret,
+# authentik) can land before Grafana starts.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mainbus-monitoring
+  annotations:
+    # Holds the Prometheus, Alertmanager and Loki volumes (Longhorn reclaims
+    # with Delete). Flux never prunes it; removing it is a deliberate kubectl
+    # delete.
+    kustomize.toolkit.fluxcd.io/prune: disabled

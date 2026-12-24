@@ -1,0 +1,15 @@
+---
+# The shared part of every environment's inventory. Ansible reads it first,
+# then environments/<env>/inventory, which every caller names with -i
+# (the CLI, bin/mainbus; ansible.cfg names only this one).
+#
+# The groups every environment fills with its hosts, in its environment.yml.
+# The variables of these groups, all derived from the environment's
+# mainbus_env, are in group_vars/ next to this file.
+all:
+  children:
+    hypervisor: {}
+    mainbus_nodes: {}
+    # The backup store host, where the environment runs one
+    # (ADR-0031); empty for an outside provider.
+    backup_store: {}

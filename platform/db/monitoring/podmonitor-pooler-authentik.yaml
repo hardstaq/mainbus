@@ -1,0 +1,22 @@
+---
+# Scrapes the PgBouncer exporter of authentik's Pooler (port 9127, named
+# metrics, cnpg_pgbouncer_* from SHOW LISTS, POOLS and STATS), for the
+# dashboard "authentik under load" (platform/authentik/README.md, "Under
+# load: what to read"). CloudNativePG's own recommendation, as its docs
+# give it (https://cloudnative-pg.io/documentation/current/connection_pooling/,
+# "Monitoring"): a PodMonitor
+# selecting cnpg.io/poolerName; the Pooler's spec.monitoring.enablePodMonitor
+# is deprecated upstream and stays off. The exporter is in the operator's
+# PgBouncer image already: nothing new runs. Applied by db-monitoring, after
+# monitoring has installed the Prometheus Operator CRDs.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: platform-pooler-authentik
+  namespace: mainbus-db
+spec:
+  selector:
+    matchLabels:
+      cnpg.io/poolerName: platform-pooler-authentik
+  podMetricsEndpoints:
+    - port: metrics

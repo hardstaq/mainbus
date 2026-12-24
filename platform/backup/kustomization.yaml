@@ -1,0 +1,13 @@
+---
+# Backups (ADR-0031): the encrypting gateway to the backup object store,
+# the weekly tier of the etcd snapshots, and the daily check of the backup
+# bucket's Object Lock (object-lock/). README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - configmap-tools.yaml
+  - deployment.yaml
+  - service.yaml
+  - pdb.yaml
+  - cronjob-etcd-weekly.yaml
+  - object-lock

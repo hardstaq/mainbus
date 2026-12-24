@@ -1,0 +1,18 @@
+---
+profile: production
+exclude_paths:
+  - .venv/
+  - .collections/
+  - .github/
+  # The environment repository template's CI (examples/README.md).
+  - examples/.github/
+  - releases/
+  - tests/render/out/
+  - "**/*.sops.yaml"
+  # authentik blueprints: their own YAML tags (!Find, !Env), not Ansible.
+  # tests/render/validate.py parses them.
+  - platform/authentik/blueprints/
+  # Upstream release manifests (KubeVirt, CDI), vendored byte for byte;
+  # tests/render/validate.py checks their sha256 against the release file.
+  - platform/vms/operators/kubevirt/kubevirt-operator.yaml
+  - platform/vms/operators/cdi/cdi-operator.yaml

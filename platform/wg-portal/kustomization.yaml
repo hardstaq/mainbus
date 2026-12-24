@@ -1,0 +1,18 @@
+---
+# The VPN (ADR-0026): wg-portal. The namespace is in platform/namespaces,
+# shared with wg-portal-secrets; the secrets are per environment, in
+# clusters/<env>/secrets/wg-portal; the Ingress certificate is in
+# certificate/, its own Flux step. See README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+  - networkpolicy.yaml
+# config.yaml as a ConfigMap with a hash in its name: a change rolls the pod.
+configMapGenerator:
+  - name: wg-portal-settings
+    namespace: mainbus-vpn
+    files:
+      - config.yaml

@@ -1,0 +1,9 @@
+---
+# Alloy scrapes the VPN resolver (../README.md, "Metrics"). Its own Flux
+# Kustomization, vpn-dns-monitoring, applies this after monitoring-metrics
+# has installed the ServiceMonitor CRD, so vpn-dns never waits for the
+# monitoring stack.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - servicemonitor.yaml

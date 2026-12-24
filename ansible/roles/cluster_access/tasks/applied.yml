@@ -1,0 +1,58 @@
+---
+# Waits until this server's API server runs the authentication configuration
+# that is on disk. The API server reports the sha256 of the configuration it
+# applied, at start and after each reload, in the metric
+# apiserver_authentication_config_controller_last_config_info{hash=...}
+# (Kubernetes v1.36.5, apiserver authenticationconfig/metrics). It applies a
+# changed file only once every issuer in it answers, so on a new environment
+# this also waits for authentik.
+#
+# If it never does: a server that ran without any authentik authenticator before
+# this run (the first start's configuration, or none) fails the run, since
+# nobody could sign in through authentik; a server that already trusted authentik keeps
+# its previous configuration, so the run goes on with a warning.
+# cluster_access_had_authentik (vars/main.yml) says which, from
+# cluster_access_previous, read by tasks/main.yml before the write.
+
+- name: Read the checksum of the authentication configuration
+  ansible.builtin.stat:
+    path: "{{ cluster_access_host_dir }}/{{ cluster_access_config_name }}"
+    checksum_algorithm: sha256
+  register: cluster_access_config_stat
+
+# The metrics are about 10 MB: filtered on the node, never registered.
+- name: >-
+    Wait for the API server to apply the authentication configuration (on a
+    new environment, once authentik answers), seconds between polls: {{ cluster_access_apply_poll_delay }}
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      {{ mainbus_rke2_kubectl }} get --raw /metrics | grep -c -E '{{ cluster_access_applied_pattern }}'
+    executable: /bin/bash
+  register: cluster_access_applied
+  until: cluster_access_applied.rc == 0
+  retries: "{{ (cluster_access_apply_timeout_current / cluster_access_apply_poll_delay) | int }}"
+  delay: "{{ cluster_access_apply_poll_delay }}"
+  changed_when: false
+  failed_when: false
+
+- name: Stop when the API server does not trust authentik
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }}: the API server did not apply the
+      authentication configuration within {{ cluster_access_apply_timeout_current }} s,
+      and it trusts no authentik client yet. Does authentik answer (`flux get
+      kustomizations`)? The API server's log says why:
+      `kubectl -n kube-system logs kube-apiserver-{{ inventory_hostname }} | grep -i 'authentication config'`.
+      Then run `mainbus up` again.
+  when: cluster_access_applied.rc != 0 and not cluster_access_had_authentik | bool
+
+- name: Warn when the API server keeps its previous configuration
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ inventory_hostname }}: the API server did not apply the new
+      authentication configuration within {{ cluster_access_apply_timeout_current }} s
+      and keeps the previous one, which still trusts authentik. It retries every
+      minute until every issuer answers. Its log says why:
+      `kubectl -n kube-system logs kube-apiserver-{{ inventory_hostname }} | grep -i 'authentication config'`.
+  when: cluster_access_applied.rc != 0 and cluster_access_had_authentik | bool

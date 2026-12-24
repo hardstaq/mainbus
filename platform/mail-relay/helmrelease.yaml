@@ -1,0 +1,236 @@
+---
+# Mail Relay (ADR-0018): Postfix as a smarthost relay, nothing else. No
+# mailboxes, no receiving from outside, no port 25 out, no DKIM (the upstream
+# signs). Keys are those of the docker-postfix chart "mail" 5.2.1 and image
+# 5.2.1 (scripts/functions.sh of the v5.2.1 tag), checked with helm template
+# against the chart's values.schema.json and by running the pinned image
+# (README.md, "Updating the image or the chart").
+#
+# The environment's values (mail_* and mainbus_domain) are substituted by
+# Flux from the ConfigMap mainbus-environment (environment.yml, mail
+# section). The upstream credential is the Secret mail-relay-upstream, typed
+# in by the operator and applied by mail-relay-secrets, which waits for it.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: mail-relay
+  namespace: mainbus-mail-relay
+spec:
+  interval: 30m
+  chart:
+    spec:
+      chart: mail
+      # Must match releases/<version>.yaml (mail_relay.postfix).
+      version: 5.2.1
+      sourceRef:
+        kind: HelmRepository
+        name: bokysan
+  timeout: 5m
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  # The chart sets neither of these: the pod never talks to the Kubernetes
+  # API, and Service links would only add variables to its environment, which
+  # the image reads its configuration from.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: StatefulSet
+              name: mail-relay
+            patch: |
+              - op: add
+                path: /spec/template/spec/automountServiceAccountToken
+                value: false
+              - op: add
+                path: /spec/template/spec/enableServiceLinks
+                value: false
+  values:
+    # Two (ADR-0032, https://docs.hardstaq.com/mainbus/replication.html): each Postfix keeps its own queue
+    # on its own volume (the StatefulSet's volumeClaimTemplate, below) and
+    # senders reach either through the Service. Mail queued on a pod whose
+    # node is down waits there until the pod is back. Required
+    # anti-affinity by hostname: never both on one node. The PDB (pdb.yaml)
+    # keeps one up; the chart has none.
+    replicaCount: 2
+    affinity:
+      podAntiAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          - topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: mail
+                app.kubernetes.io/instance: mail-relay
+    # Fixed names: the Service mail-relay.mainbus-mail-relay.svc, port 587, is what
+    # every component sends to (mainbus test checks each one).
+    fullnameOverride: mail-relay
+
+    # docker-postfix 5.2.1, Debian image, multi-arch index pinned by digest.
+    # The chart has no digest field and writes "<repository>:<tag>", so the
+    # digest rides on the tag. Must match releases/<version>.yaml
+    # (mail_relay.postfix.image).
+    image:
+      repository: docker.io/boky/postfix
+      tag: 5.2.1@sha256:0632783c64183446c4edeae9092a2e015fdc0c4e8a3976bdf8878a7fc2146361
+      pullPolicy: IfNotPresent
+
+    # The pod runs as the namespace's default service account, without its
+    # token (postRenderers above).
+    serviceAccount:
+      create: false
+
+    # Inside the cluster only. The headless Service is the StatefulSet's
+    # governing Service (the chart requires it); also ClusterIP.
+    service:
+      type: ClusterIP
+      port: 587
+
+    # No date annotation on every upgrade: the chart's checksum of its
+    # ConfigMap already restarts the pod when the configuration changes.
+    recreateOnRedeploy: false
+
+    # The queue (/var/spool/postfix) on its own volume, so mail accepted but
+    # not yet delivered survives a restart or a move to another node. Postfix
+    # keeps small files there; 1 GiB is the smallest size this repository
+    # uses for a volume and far more than a queue of notifications needs.
+    # Not backed up (longhorn-nobackup, ADR-0031): mail waits here minutes,
+    # not days, and a day-old copy restored would only resend stale
+    # notifications. Longhorn's replicas already cover a lost node.
+    persistence:
+      enabled: true
+      storageClass: longhorn-nobackup
+      accessModes: [ReadWriteOnce]
+      size: 1Gi
+
+    # The upstream credential, the Secret mail-relay-upstream, mounted as a
+    # volume (whole directory, never subPath: kubelet then replaces the
+    # files when the Secret changes). At start the image's
+    # postfix_setup_relayhost reads RELAYHOST_USERNAME and, through its
+    # file_env, RELAYHOST_PASSWORD_FILE, and writes /etc/postfix/sasl_passwd
+    # (mode 0600). The password is never an environment variable. After
+    # that, sasl-watch.sh (README.md, "Rotating the upstream credential")
+    # rebuilds the map and reloads Postfix whenever the mounted files
+    # change: a rotated token takes effect without a restart. Never in these
+    # values (secret: and existingSecret: stay empty).
+    extraEnv:
+      - name: RELAYHOST_USERNAME
+        valueFrom:
+          secretKeyRef:
+            name: mail-relay-upstream
+            key: RELAYHOST_USERNAME
+      - name: RELAYHOST_PASSWORD_FILE
+        value: /run/secrets/mail-relay-upstream/RELAYHOST_PASSWORD
+    extraVolumes:
+      - name: upstream
+        secret:
+          secretName: mail-relay-upstream
+          defaultMode: 256  # 0400
+      # sasl-watch.sh, from the ConfigMap kustomization.yaml generates. Not
+      # executable, so the image runs it with bash instead of sourcing it.
+      - name: init
+        configMap:
+          name: mail-relay-init
+          defaultMode: 292  # 0444
+    extraVolumeMounts:
+      - name: upstream
+        mountPath: /run/secrets/mail-relay-upstream
+        readOnly: true
+      # The image runs every *.sh here after its own set-up, before
+      # supervisord starts Postfix.
+      - name: init
+        mountPath: /docker-init.d
+        readOnly: true
+
+    config:
+      general:
+        # Relay only for the environment's sender domain: any other MAIL FROM
+        # is refused (check_sender_access in smtpd_recipient_restrictions).
+        ALLOWED_SENDER_DOMAINS: ${mail_sender_domain}
+        # The upstream, in brackets: no MX lookup, the host itself. With
+        # RELAYHOST_USERNAME and RELAYHOST_PASSWORD set the image turns on
+        # SASL authentication (smtp_sasl_auth_enable, noanonymous).
+        RELAYHOST: "[${mail_upstream_host}]:${mail_upstream_port}"
+      postfix:
+        # TLS to the upstream is required and its certificate verified
+        # against the host name (STARTTLS on 587; "encrypt" would not verify).
+        # The CA bundle is the image's /etc/ssl/certs/ca-certificates.crt.
+        smtp_tls_security_level: secure
+        smtp_tls_mandatory_protocols: ">=TLSv1.2"
+        # One line per upstream TLS session ("Verified TLS connection
+        # established to ..."), for README.md "Operating".
+        smtp_tls_loglevel: "1"
+        # Its HELO name towards the upstream.
+        myhostname: mail-relay.${mainbus_domain}
+        # The test domains (README.md, "Test domains: accepted and
+        # discarded"). On stage lab and pre, mail for it is accepted (from
+        # the allowed sender domain only, the class test_domain_discard) and
+        # handed to Postfix's discard transport: it never reaches the
+        # upstream. On prod mail_discard_access is static:DUNNO (decides
+        # nothing) and mail_discard_transport empty (the image then leaves
+        # transport_maps at Postfix's default, none). The rest of
+        # smtpd_recipient_restrictions is the image's own (functions.sh,
+        # postfix_setup_sender_domains, v5.2.1), which this replaces:
+        # reject_unknown_recipient_domain still refuses a domain without DNS
+        # with 450 4.1.2, the allowed sender domain is still required, and
+        # everything else is refused. mainbus test checks both stages.
+        smtpd_restriction_classes: test_domain_discard
+        test_domain_discard: "check_sender_access lmdb:/etc/postfix/allowed_senders, reject"
+        smtpd_recipient_restrictions: >-
+          reject_non_fqdn_recipient, check_recipient_access ${mail_discard_access},
+          reject_unknown_recipient_domain, check_sender_access lmdb:/etc/postfix/allowed_senders, reject
+        transport_maps: "${mail_discard_transport}"
+
+    # Cheap enough to run, but not here: the chart's exporter is the image
+    # boky/postfix-exporter:latest with imagePullPolicy Always (no pinned
+    # version), and it needs the mail log written to a file on the queue
+    # volume with logrotate. Monitoring reads the relay's logs through Alloy
+    # instead (README.md, "Operating").
+    metrics:
+      enabled: false
+
+    # Measured at about 35 MiB with the queue empty (the pinned image, run
+    # locally); 40 MiB for 5.2.1. Since chart 5.2.0 /tmp
+    # is an emptyDir in memory (sizeLimit 128Mi) that counts against this
+    # limit; the image writes a few KiB there. No CPU limit. CPU 20m: a
+    # constant 17 to 18m at p95, at rest and under load.
+    resources:
+      requests:
+        cpu: ${sizing_mail_relay_mail_requests_cpu:=20m}
+        memory: ${sizing_mail_relay_mail_requests_memory:=64Mi}
+      limits:
+        memory: ${sizing_mail_relay_mail_limits_memory:=192Mi}
+
+    pod:
+      # sha256 of sasl-watch.sh: a change to the script changes the pod
+      # template and so restarts the pod, which is when it is read (mainbus
+      # test checks the value).
+      annotations:
+        checksum/sasl-watch: 3f2b55694e0d6f6fc70705f07753ace8e7a4cc24201f677366570ed6ee95d803
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+    # Postfix's master runs as root and drops to the postfix user per
+    # process, and the image's start-up chowns the queue: it cannot run as
+    # non-root. Everything else is dropped. Each capability below was needed
+    # by the pinned image (README.md, "Security context"): CHOWN, FOWNER and
+    # DAC_OVERRIDE for the queue's ownership and modes, SETUID and SETGID to
+    # drop privileges, NET_BIND_SERVICE for 587, KILL for the master to signal
+    # its children. The root file system stays writable: the start-up writes
+    # /etc/postfix from the environment (no DKIM keys, so rspamd, which
+    # replaced OpenDKIM in 5.2.0, writes nothing: README.md).
+    container:
+      postfix:
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+            add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, NET_BIND_SERVICE, KILL]
+
+    # The chart's preStop hook flushes the queue until it is empty, then
+    # stops. With the queue on a volume nothing is lost when it is cut
+    # short, so 30 s instead of the chart's 120 s: a restart while the
+    # upstream is down does not hang for two minutes.
+    terminationGracePeriodSeconds: 30

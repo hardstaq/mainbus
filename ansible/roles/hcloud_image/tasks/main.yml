@@ -1,0 +1,146 @@
+---
+# mainbus node-image (ADR-0038, "Servers, image and first boot";
+# https://docs.hardstaq.com/mainbus/hcloud.html#mainbus-node-image).
+# Every call goes through a hetzner.hcloud module or
+# mainbus_hcloud_api, which read the token from HCLOUD_TOKEN: no task
+# carries it. Safe to run again at any point: a temporary server left by an
+# earlier run is deleted and the build starts over, a snapshot still being
+# taken is waited for, and a usable one is kept.
+- name: Stop without a token
+  ansible.builtin.assert:
+    that: lookup('ansible.builtin.env', 'HCLOUD_TOKEN') | length > 0
+    fail_msg: >-
+      No Hetzner API token: HCLOUD_TOKEN is empty. Run mainbus node-image -e {{ hcloud_image_env }}, which
+      decrypts the cluster project's Write token
+      (https://docs.hardstaq.com/mainbus/hcloud.html#how-a-run-gets-the-token).
+    quiet: true
+
+- name: Stop unless the token goes over https (http only to a stub on loopback)
+  ansible.builtin.assert:
+    that: >-
+      hcloud_image_endpoint is match('https://')
+      or hcloud_image_endpoint is match('http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/')
+    fail_msg: >-
+      hcloud_image_endpoint must be https://, or http:// to a loopback address.
+      Found: {{ hcloud_image_endpoint }}
+    quiet: true
+
+- name: Stop when the environment or its release cannot give a node image
+  ansible.builtin.assert:
+    that: hcloud_image_env_problems | length == 0
+    fail_msg: "{{ hcloud_image_env_problems | join(' ') }}"
+    quiet: true
+
+- name: Stop in check mode
+  ansible.builtin.assert:
+    that: not ansible_check_mode
+    fail_msg: mainbus node-image has no check mode; mainbus drift does not run it.
+    quiet: true
+
+# Every module below is given hcloud_image_endpoint, so an HCLOUD_ENDPOINT
+# in the operator's shell never redirects the token.
+- name: The snapshot, every module on hcloud_image_endpoint
+  module_defaults:
+    group/hetzner.hcloud.all:
+      api_endpoint: "{{ hcloud_image_endpoint }}"
+    mainbus_hcloud_api:
+      endpoint: "{{ hcloud_image_endpoint }}"
+      delay: "{{ hcloud_image_api_delay }}"
+  block:
+    - name: Look up what the judgement reads
+      ansible.builtin.include_tasks: lookup.yml
+
+    - name: Stop when mainbus reserve has not run, or the types do not fit
+      ansible.builtin.assert:
+        that: hcloud_image_refusals | length == 0
+        fail_msg: "{{ hcloud_image_refusals | join(' ') }}"
+        quiet: true
+
+    # An earlier run stopped while Hetzner took its snapshot: the snapshot
+    # finishes on its own; judge again once it has.
+    - name: Wait for a snapshot an earlier run started
+      mainbus_hcloud_api:
+        path: /images/{{ hcloud_image_creating[0].id }}
+        expect: [200, 404]
+      register: hcloud_image_waited
+      until: hcloud_image_waited.status == 404 or hcloud_image_waited.json.image.status != 'creating'
+      retries: "{{ hcloud_image_poll_retries }}"
+      delay: "{{ hcloud_image_poll_delay }}"
+      when: hcloud_image_action == 'wait'
+      # Judged below, after a fresh look, with a message that says what to do.
+      ignore_errors: true
+
+    - name: Look up again after the wait
+      ansible.builtin.include_tasks: lookup.yml
+      when: hcloud_image_action == 'wait'
+
+    - name: Stop when a snapshot is still being taken
+      ansible.builtin.assert:
+        that: hcloud_image_action != 'wait'
+        fail_msg: >-
+          Snapshot {{ hcloud_image_creating | map(attribute='id') | join(', ') }} is still being taken. Run mainbus
+          node-image -e {{ hcloud_image_env }} again later.
+        quiet: true
+
+    # Fixed here: the judgement's inputs are looked up again below.
+    - name: The decision
+      ansible.builtin.set_fact:
+        hcloud_image_do: "{{ hcloud_image_action }}"
+        hcloud_image_replace_ids: "{{ hcloud_image_stale | map(attribute='id') | list }}"
+
+    - name: What mainbus node-image does
+      ansible.builtin.debug:
+        msg: >-
+          {{ hcloud_image_do }}: {{ hcloud_image_selector }}
+          {{ ('kept: ' ~ hcloud_image_usable | map(attribute='id') | join(', ')) if hcloud_image_do == 'keep'
+             else ('built on a temporary ' ~ hcloud_image_server_type ~ ' in ' ~ hcloud_image_location
+                   ~ (', then replacing ' ~ hcloud_image_replace_ids | join(', ')
+                      if hcloud_image_do == 'replace' else '')) }}
+
+    # A temporary server only lives while a run builds: one found now is an
+    # earlier run's, stopped before its delete. It is never reused, since
+    # what its disk holds is unknown.
+    - name: Delete the temporary server an earlier run left
+      hetzner.hcloud.server:
+        name: "{{ hcloud_image_server }}"
+        state: absent
+      when: hcloud_image_old_server is not none
+
+    - name: Build the snapshot
+      ansible.builtin.include_tasks: build.yml
+      when: hcloud_image_do in ['build', 'replace']
+
+    # Only once the new one is available (build.yml waited for it).
+    - name: Delete the snapshots it replaces
+      mainbus_hcloud_api:
+        method: DELETE
+        path: /images/{{ item }}
+        expect: [204, 404]
+        retry_on: [409, 423]
+      loop: "{{ hcloud_image_replace_ids }}"
+      when: hcloud_image_do == 'replace'
+
+    - name: Look up the snapshots again
+      hetzner.hcloud.image_info:
+        type: snapshot
+        label_selector: "{{ hcloud_image_selector }}"
+      register: hcloud_image_info
+
+    - name: Stop unless a usable snapshot is there and the replaced ones are gone
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_usable | length >= 1
+          - hcloud_image_creating | length == 0
+          - hcloud_image_snapshots.matching | map(attribute='id') | intersect(hcloud_image_replace_ids) | length == 0
+        fail_msg: >-
+          After the run Hetzner lists {{ hcloud_image_snapshots.matching | map(attribute='id') | list }} for
+          {{ hcloud_image_selector }}, usable {{ hcloud_image_usable | map(attribute='id') | list }}, replaced
+          {{ hcloud_image_replace_ids }}.
+        quiet: true
+
+    - name: The node image
+      ansible.builtin.debug:
+        msg: >-
+          Snapshot {{ hcloud_image_usable | map(attribute='id') | join(', ') }}, labelled
+          {{ hcloud_image_selector }}, mainbus/disk-size={{ hcloud_image_usable[0].labels['mainbus/disk-size'] }}:
+          mainbus up creates the nodes from it.

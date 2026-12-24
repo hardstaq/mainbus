@@ -1,0 +1,319 @@
+---
+# The VM component turned off on a running installation: the flux role's
+# tasks/vms-off.yml (mainbus up, where environment.yml has no virtualization
+# section) against a stub kubectl (stub_kubectl.py). Judged:
+#
+# - never had it: four reads, nothing deleted;
+# - Flux still has the Kustomizations vms or vms-operators (the environment
+#   repository not pushed yet): stops naming the push, nothing deleted;
+# - the same check (vms-off-wait.yml) before main.yml publishes the
+#   ConfigMap: passes before Flux is installed, stops while Flux still has
+#   them, so virtualization_infra_replicas never goes while vms reads it;
+# - a VM, a VM snapshot or a DataVolume exists: stops naming it, nothing
+#   deleted;
+# - installed, no workloads: the KubeVirt and CDI resources deleted first,
+#   waited for, and only then what vms and vms-operators applied, by Flux's
+#   labels; nothing left; a second run deletes nothing;
+# - the operators gone (their resources stuck): stops after the resources'
+#   delete, nothing else deleted;
+# - the resources' deletion refused by the operators' webhooks: stops naming
+#   the refusal, nothing else deleted;
+# - a webhook or APIService left behind: stops naming it.
+- name: Remove KubeVirt and CDI where the VM component is off, with a stub kubectl
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    # Over the inventory's and the role's defaults, for the whole play.
+    mainbus_rke2_kubectl: "{{ stub_dir }}/kubectl"
+    flux_vms_off_retries: 1
+    flux_vms_off_delay: 0
+    installed_crds:
+      - kubevirts.kubevirt.io
+      - cdis.cdi.kubevirt.io
+      - virtualmachines.kubevirt.io
+      - virtualmachineinstances.kubevirt.io
+      - datavolumes.cdi.kubevirt.io
+      - migrationpolicies.migrations.kubevirt.io
+      - virtualmachinesnapshots.snapshot.kubevirt.io
+      - virtualmachinesnapshotcontents.snapshot.kubevirt.io
+      - virtualmachineinstancereplicasets.kubevirt.io
+      - virtualmachinepools.pool.kubevirt.io
+      - virtualmachineexports.export.kubevirt.io
+      - dataimportcrons.cdi.kubevirt.io
+    installed_hooks:
+      - apiservice.apiregistration.k8s.io/v1.subresources.kubevirt.io
+      - apiservice.apiregistration.k8s.io/v1beta1.upload.cdi.kubevirt.io
+      - validatingwebhookconfiguration.admissionregistration.k8s.io/virt-api-validator
+      - mutatingwebhookconfiguration.admissionregistration.k8s.io/virt-api-mutator
+      - validatingwebhookconfiguration.admissionregistration.k8s.io/cdi-api-datavolume-validate
+    other_hooks:
+      - apiservice.apiregistration.k8s.io/v1.apps
+      - validatingwebhookconfiguration.admissionregistration.k8s.io/cert-manager-webhook
+      - validatingwebhookconfiguration.admissionregistration.k8s.io/longhorn-webhook-validator
+    # What vms-off.yml lists before it removes anything, in its order.
+    workload_kind_list:
+      - virtualmachines.kubevirt.io
+      - virtualmachineinstances.kubevirt.io
+      - virtualmachineinstancereplicasets.kubevirt.io
+      - virtualmachinepools.pool.kubevirt.io
+      - virtualmachinesnapshots.snapshot.kubevirt.io
+      - virtualmachinesnapshotcontents.snapshot.kubevirt.io
+      - virtualmachineexports.export.kubevirt.io
+      - datavolumes.cdi.kubevirt.io
+      - dataimportcrons.cdi.kubevirt.io
+    workload_kinds: "{{ workload_kind_list | join(',') }}"
+    left_hook: validatingwebhookconfiguration.admissionregistration.k8s.io/virt-operator-validator
+    other_crds:
+      - kustomizations.kustomize.toolkit.fluxcd.io
+      - volumes.longhorn.io
+    base_state:
+      kustomizations: []
+      crds: "{{ other_crds }}"
+      namespaces: []
+      workloads: []
+      crs: []
+      operators: true
+      labelled: []
+      hooks: "{{ other_hooks }}"
+    installed:
+      crds: "{{ other_crds + installed_crds }}"
+      namespaces: [kubevirt, cdi]
+      crs: [kubevirt, cdi]
+      labelled:
+        - deployment.apps/virt-operator
+        - deployment.apps/cdi-operator
+        - storageclass.storage.k8s.io/longhorn-migratable
+        - namespace/kubevirt
+        - namespace/cdi
+      hooks: "{{ other_hooks + installed_hooks }}"
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-vms-off-test-
+      register: stub_tmp
+
+    - name: Install the stub kubectl
+      ansible.builtin.copy:
+        src: stub_kubectl.py
+        dest: "{{ stub_dir }}/kubectl"
+        mode: "0755"
+
+    - name: Never had the VM component
+      ansible.builtin.include_tasks: vms_off_case.yml
+      vars:
+        case: {name: never had it, state: {}}
+
+    - name: Nothing deleted, only reads
+      ansible.builtin.assert:
+        that:
+          - vms_off_failed == ""
+          - vms_off_calls | length == 4
+          - vms_off_calls | select('match', 'delete') | list == []
+          - vms_off_state.hooks == other_hooks
+        fail_msg: "{{ vms_off_failed }} {{ vms_off_calls }}"
+        quiet: true
+
+    - name: The environment repository not pushed yet
+      ansible.builtin.include_tasks: vms_off_case.yml
+      vars:
+        case:
+          name: not pushed
+          state: "{{ installed | combine({'kustomizations': ['vms', 'vms-operators']}) }}"
+
+    - name: Stops naming the push, nothing deleted
+      ansible.builtin.assert:
+        that:
+          - vms_off_failed is search('Stop while Flux still applies the VM component')
+          - vms_off_failed is search('vms-operators')
+          - vms_off_failed is search('Push the environment repository')
+          - vms_off_failed is search('deletionPolicy Orphan')
+          - vms_off_calls | select('match', 'delete') | list == []
+        fail_msg: "{{ vms_off_failed }} {{ vms_off_calls }}"
+        quiet: true
+
+    - name: Before the ConfigMap, Flux not installed yet
+      ansible.builtin.include_tasks: vms_off_case.yml
+      vars:
+        case: {name: before flux, tasks: vms-off-wait, state: {flux: false}}
+
+    - name: Passes after one read
+      ansible.builtin.assert:
+        that:
+          - vms_off_failed == ""
+          - vms_off_calls | length == 1
+        fail_msg: "{{ vms_off_failed }} {{ vms_off_calls }}"
+        quiet: true
+
+    - name: Before the ConfigMap, the environment repository not pushed yet
+      ansible.builtin.include_tasks: vms_off_case.yml
+      vars:
+        case:
+          name: before the configmap, not pushed
+          tasks: vms-off-wait
+          state: "{{ installed | combine({'kustomizations': ['vms']}) }}"
+
+    - name: Stops naming the push
+      ansible.builtin.assert:
+        that:
+          - vms_off_failed is search('Stop while Flux still applies the VM component')
+          - vms_off_failed is search('Push the environment repository')
+          - vms_off_calls | select('match', 'delete') | list == []
+        fail_msg: "{{ vms_off_failed }} {{ vms_off_calls }}"
+        quiet: true
+
+    # main.yml: the check before the ConfigMap is applied, only where the
+    # component is off.
+    - name: Read the flux role's main.yml
+      ansible.builtin.set_fact:
+        vms_off_main: >-
+          {{ lookup('ansible.builtin.file', playbook_dir + '/../../ansible/roles/flux/tasks/main.yml')
+             | from_yaml }}
+
+    - name: The check comes before the ConfigMap, where the component is off
+      ansible.builtin.assert:
+        that:
+          - vms_off_main[vms_off_wait_at | int]['ansible.builtin.include_tasks'] == 'vms-off-wait.yml'
+          - vms_off_main[vms_off_wait_at | int].when == 'not (mainbus_vm_component | bool)'
+          - vms_off_wait_at | int < vms_off_cm_at | int
+        fail_msg: "{{ vms_off_names }}"
+        quiet: true
+      vars:
+        vms_off_names: "{{ vms_off_main | map(attribute='name') | list }}"
+        vms_off_at: "{{ dict(vms_off_names | zip(range(vms_off_names | length))) }}"
+        vms_off_wait_at: "{{ vms_off_at['Wait for Flux to let go of the VM component'] }}"
+        vms_off_cm_at: "{{ vms_off_at[\"Apply the environment's ConfigMap for Flux\"] }}"
+
+    - name: A VM snapshot still there
+      ansible.builtin.include_tasks: vms_off_case.yml
+      vars:
+        case:
+          name: snapshot
+          state: "{{ installed | combine({'workloads': ['VirtualMachineSnapshot shop/web-nightly']}) }}"
+
+    - name: Stops naming it, nothing deleted
+      ansible.builtin.assert:
+        that:
+          - vms_off_failed is search('Stop while VMs, their snapshots or DataVolumes exist')
+          - vms_off_failed is search('VirtualMachineSnapshot shop/web-nightly')
+          - vms_off_calls | select('match', 'delete') | list == []
+        fail_msg: "{{ vms_off_failed }} {{ vms_off_calls }}"
+        quiet: true
+
+    - name: A VM and a DataVolume still there
+      ansible.builtin.include_tasks: vms_off_case.yml
+      vars:
+        case:
+          name: workloads
+          state: "{{ installed | combine({'workloads': ['VirtualMachine shop/web', 'DataVolume shop/web-root']}) }}"
+
+    - name: Stops naming them, nothing deleted
+      ansible.builtin.assert:
+        that:
+          - vms_off_failed is search('Stop while VMs, their snapshots or DataVolumes exist')
+          - vms_off_failed is search('VirtualMachine shop/web, DataVolume shop/web-root')
+          - vms_off_calls | select('match', 'delete') | list == []
+          - vms_off_calls is search('get ' + workload_kinds + ' -A')
+          - vms_off_state.crs == ['kubevirt', 'cdi']
+        fail_msg: "{{ vms_off_failed }} {{ vms_off_calls }}"
+        quiet: true
+
+    - name: Installed, no workloads
+      ansible.builtin.include_tasks: vms_off_case.yml
+      vars:
+        case: {name: installed, state: "{{ installed }}"}
+
+    - name: The resources first, then what Flux applied, nothing left
+      ansible.builtin.assert:
+        that:
+          - vms_off_failed == ""
+          - vms_off_deletes | length == 2
+          - vms_off_deletes[0] is match('delete kubevirts.kubevirt.io,cdis.cdi.kubevirt.io --all -A --wait=true'
+                                        ' --timeout=900s$')
+          - vms_off_deletes[1] is search('-l kustomize.toolkit.fluxcd.io/name in \(vms,vms-operators\)')
+          - vms_off_deletes[1] is search('customresourcedefinitions')
+          - vms_off_deletes[1] is search('roles,namespaces -A')
+          - vms_off_state.crds == other_crds
+          - vms_off_state.namespaces == []
+          - vms_off_state.labelled == []
+          - vms_off_state.hooks == other_hooks
+        fail_msg: "{{ vms_off_failed }} {{ vms_off_calls }}"
+        quiet: true
+      vars:
+        vms_off_deletes: "{{ vms_off_calls | select('match', 'delete') | list }}"
+
+    - name: A second run on what the first left
+      ansible.builtin.include_tasks: vms_off_case.yml
+      vars:
+        case: {name: second run, state: "{{ vms_off_state }}"}
+
+    - name: The second run deletes nothing
+      ansible.builtin.assert:
+        that:
+          - vms_off_failed == ""
+          - vms_off_calls | select('match', 'delete') | list == []
+        fail_msg: "{{ vms_off_failed }} {{ vms_off_calls }}"
+        quiet: true
+
+    - name: The operators gone, their resources stuck
+      ansible.builtin.include_tasks: vms_off_case.yml
+      vars:
+        case:
+          name: operators gone
+          state: "{{ installed | combine({'operators': false}) }}"
+
+    - name: Stops after the resources' delete, nothing else deleted
+      ansible.builtin.assert:
+        that:
+          - vms_off_failed is search('Stop if the operators did not uninstall')
+          - vms_off_failed is search('timed out')
+          - vms_off_failed is search('still there after 900s')
+          - vms_off_failed is search('virt-operator')
+          - vms_off_calls | select('match', 'delete') | list | length == 1
+          - vms_off_state.labelled == installed.labelled
+        fail_msg: "{{ vms_off_failed }} {{ vms_off_calls }}"
+        quiet: true
+
+    - name: The resources' deletion refused
+      ansible.builtin.include_tasks: vms_off_case.yml
+      vars:
+        case:
+          name: refused
+          state: "{{ installed | combine({'refuse': true}) }}"
+
+    - name: Stops naming the refusal, nothing else deleted
+      ansible.builtin.assert:
+        that:
+          - vms_off_failed is search('Stop if the operators did not uninstall')
+          - vms_off_failed is search('not deleted')
+          - vms_off_failed is search('denied the request')
+          - vms_off_failed is search('BlockUninstallIfWorkloadsExist')
+          - vms_off_failed is not search('after 900s')
+          - vms_off_calls | select('match', 'delete') | list | length == 1
+          - vms_off_state.labelled == installed.labelled
+        fail_msg: "{{ vms_off_failed }} {{ vms_off_calls }}"
+        quiet: true
+
+    - name: A webhook left behind by an earlier removal
+      ansible.builtin.include_tasks: vms_off_case.yml
+      vars:
+        case:
+          name: webhook left
+          state:
+            hooks: "{{ other_hooks + [left_hook] }}"
+
+    - name: Stops naming it, nothing deleted
+      ansible.builtin.assert:
+        that:
+          - vms_off_failed is search('Stop on anything of KubeVirt or CDI left')
+          - vms_off_failed is search('virt-operator-validator')
+          - vms_off_failed is not search('cert-manager|longhorn')
+          - vms_off_calls | select('match', 'delete') | list == []
+        fail_msg: "{{ vms_off_failed }} {{ vms_off_calls }}"
+        quiet: true
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

@@ -1,0 +1,43 @@
+---
+# The preflight (playbooks/preflight.yml, https://docs.hardstaq.com/mainbus/local-environment.html
+# "Preflight"): read-only checks before a run changes anything, every
+# problem in one message with its fix.
+
+# The command it runs for, in that message.
+preflight_command: up
+
+# Which groups of checks run. mainbus up runs them all but window (the
+# maintenance window, maintain's and rebuild's only); rebuild, maintain and
+# start import the playbook with the groups they need (tasks/main.yml says
+# what each one checks).
+preflight_checks: [workstation, environment, running, secrets, hcloud, aws, objectstore, flux, image, cluster]
+
+# cluster: on mainbus up the cluster's own checks run only when it already
+# answers (a new environment has none yet); a command that works through the
+# API (rebuild) needs it to answer. kubeconfig: the file must exist (start,
+# rebuild), whether the cluster answers or not.
+preflight_cluster_required: false
+
+# Whether a run may change flannel's backend on a running cluster
+# (environment.yml network.encrypt_pod_traffic): a planned outage of the
+# pod network, https://docs.hardstaq.com/mainbus/node-firewall.html#pod-traffic-encryption. Only as
+# `bin/mainbus up <env> -e preflight_pod_network_change=true`.
+preflight_pod_network_change: false
+
+# Seconds the API may take to answer, before the cluster counts as not there.
+preflight_timeout: 5
+
+# Commands the runs call from PATH, and the pinned tools they call from
+# mainbus_bin_dir (workstation_tools installs those; mainbus tools).
+preflight_system_tools: [git, ssh, ssh-keygen, openssl, curl, tar, sha256sum, base64, timeout]
+preflight_pinned_tools: [sops, age, age-keygen, kubectl]
+
+# image: MainBus's image is built on the workstation (mainbus_image, mainbus
+# image-oci). The client with buildx and an answering daemon. Tests replace it.
+preflight_docker_check: docker buildx version >/dev/null 2>&1 && timeout 10 docker version >/dev/null 2>&1
+
+# The workstation's view of the cluster: the pinned kubectl with the
+# environment's admin kubeconfig, through the VIP. Tests replace it.
+preflight_kubectl: >-
+  {{ mainbus_bin_dir }}/kubectl --kubeconfig {{ mainbus_kubeconfig }}
+  --request-timeout={{ preflight_timeout }}s

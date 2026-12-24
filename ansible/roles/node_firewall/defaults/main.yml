@@ -1,0 +1,107 @@
+---
+# The node's host firewall (ADR-0028, https://docs.hardstaq.com/mainbus/node-firewall.html): nftables, its
+# own table inet mainbus, one base chain on input, policy drop (and on
+# hcloud and aws one on forward, policy accept, for VRRP from pods). Who the
+# sources are comes from the environment (inventory group_vars/all.yml,
+# mainbus_firewall_*); what each may reach is here, the same in every
+# installation.
+
+# From environment.yml's firewall section, through group_vars/all.yml.
+node_firewall_enabled: "{{ mainbus_firewall_enabled }}"
+node_firewall_operator_sources: "{{ mainbus_firewall_operator_sources }}"
+node_firewall_node_sources: "{{ mainbus_firewall_node_sources }}"
+node_firewall_lb_sources: "{{ mainbus_firewall_lb_sources }}"
+# Who provides the nodes (libvirt, hcloud or aws), and this node's address
+# on the nodes' network, through group_vars/all.yml.
+node_firewall_provider: "{{ mainbus_provider }}"
+node_firewall_node_ip: "{{ mainbus_node_ip }}"
+# What the provider puts in front of the nodes, from group_vars/all.yml's
+# provider-neutral flags (true on hcloud and aws): the API on a load
+# balancer, and keepalived moving the VPN's address between the servers.
+node_firewall_api_on_loadbalancer: "{{ mainbus_api_on_loadbalancer }}"
+node_firewall_keepalived: "{{ mainbus_vpn_address_keepalived }}"
+
+# What is open, and to whom. from is a source set: nodes (every node's
+# mainbus_node_ip and firewall.node_networks), pods (pods on this same node;
+# pods elsewhere arrive masqueraded as their node), operators
+# (firewall.operator_sources), lb (the Load Balancer's private address on
+# hcloud, its subnet on aws; an empty set writes no rule). why becomes the
+# rule's comment, visible in `nft list table inet mainbus`. Every port a
+# node listens on is either here or closed on purpose
+# (tests/render/validate.py, FW_LISTENING).
+node_firewall_rules:
+  - {from: operators, proto: tcp, ports: "{{ node_firewall_operator_ports }}", why: "{{ node_firewall_operator_why }}"}
+  - {from: lb, proto: tcp, ports: [6443], why: "the Load Balancer: the Kubernetes API and its health check"}
+  - {from: nodes, proto: tcp, ports: [6443, 9345], why: "nodes: the Kubernetes API, the RKE2 supervisor"}
+  - {from: nodes, proto: tcp, ports: [2379, 2380], why: "nodes: etcd client (joining) and peers"}
+  - {from: nodes, proto: tcp, ports: [10250], why: "nodes: kubelet (API server, metrics-server, Alloy)"}
+  - {from: nodes, proto: tcp, ports: [2381, 10249, 10257, 10259], why: "nodes: control-plane metrics Alloy scrapes"}
+  - {from: nodes, proto: tcp, ports: [12345], why: "nodes: Alloy clustering"}
+  - {from: nodes, proto: udp, ports: "{{ node_firewall_flannel_ports }}", why: "{{ node_firewall_flannel_why }}"}
+  - {from: pods, proto: tcp, ports: [6443, 10250], why: "pods on this node: the API (kubernetes Service), kubelet"}
+
+# The operators reach SSH, and the API where it is on the nodes' own
+# addresses (the VIP on libvirt). On hcloud and aws the API is on the load
+# balancer (ADR-0038, "Firewalls"; ADR-0046), so the operators get SSH only
+# and 6443 on a node is open to lb, nodes and pods.
+node_firewall_operator_ports: "{{ [22] if node_firewall_api_on_loadbalancer | bool else [22, 6443] }}"
+node_firewall_operator_why: >-
+  {{ 'operator: SSH (the Kubernetes API is on the Load Balancer)' if node_firewall_api_on_loadbalancer | bool
+     else 'operator: SSH, the Kubernetes API (the VIP included)' }}
+
+# VRRP between the servers (keepalived for the VPN address, ADR-0038,
+# "Addresses"; ADR-0046, "VPN address"), on hcloud and aws: IP protocol 112,
+# only on the interface holding mainbus_node_ip (hcloud's private one, aws's
+# only one; from the node's facts) and only from the nodes set. VRRPv3 has
+# no authentication and pods can send raw packets, so a forward chain also
+# drops VRRP from the pod network before it leaves the node (a pod's packet
+# to another node is forwarded, then masqueraded).
+node_firewall_vrrp: "{{ node_firewall_keepalived | bool }}"
+node_firewall_private_interface: "{{ ansible_facts | default({}) | mainbus_interface_of(node_firewall_node_ip) }}"
+
+# Pod traffic between nodes (Canal's flannel): VXLAN on 8472, or WireGuard
+# on its own port when environment.yml's network.encrypt_pod_traffic is on
+# (https://docs.hardstaq.com/mainbus/node-firewall.html#pod-traffic-encryption). Only one is open.
+node_firewall_pod_encryption: "{{ mainbus_pod_traffic_encryption }}"
+node_firewall_flannel_ports: >-
+  {{ [mainbus_flannel_wireguard_port | int] if node_firewall_pod_encryption | bool else [8472] }}
+node_firewall_flannel_why: >-
+  {{ 'nodes: flannel WireGuard (Canal, encrypted pod traffic)' if node_firewall_pod_encryption | bool
+     else 'nodes: flannel VXLAN (Canal)' }}
+
+# The cluster's pod network (RKE2's cluster-cidr): environment.yml's
+# network.pod_cidr, RKE2's default 10.42.0.0/16 when absent (group_vars,
+# mainbus_pod_cidr).
+node_firewall_pod_cidrs: ["{{ mainbus_pod_cidr }}"]
+
+# Paths and commands, overridable so tests/node_firewall runs it on stubs.
+node_firewall_dir: /etc/mainbus
+node_firewall_file: "{{ node_firewall_dir }}/firewall.nft"
+node_firewall_candidate: "{{ node_firewall_file }}.new"
+node_firewall_unit_dir: /etc/systemd/system
+node_firewall_nft: /usr/sbin/nft
+node_firewall_systemctl: systemctl
+node_firewall_systemd_run: systemd-run
+node_firewall_curl: curl
+
+# The guarded apply (tasks/apply.yml). The rollback removes the table this
+# many seconds after the new ruleset is loaded, unless the run confirmed it.
+node_firewall_rollback_seconds: 120
+node_firewall_connection_timeout: 30
+# Where the operator's checks run from: the workstation, an operator source.
+node_firewall_controller: "{{ groups['hypervisor'] | first }}"
+# The API is checked on these addresses, from the controller, if it answered
+# there before the change: the API endpoint (the VIP, or the Load Balancer's
+# IPv4) and, on libvirt, the node's own. Not on hcloud or aws, where the API
+# is closed on the node's public address (the provider's firewall and the
+# operators rule above), so it never answers there and each run would only
+# wait out curl's timeout on it. hostvars, not ansible_host: the check is
+# delegated to the controller, whose ansible_host a delegated task reads.
+node_firewall_api_targets: >-
+  {{ ([] if node_firewall_api_on_loadbalancer | bool
+      else [hostvars[inventory_hostname].ansible_host | default(inventory_hostname)])
+     + [mainbus_api_endpoint] }}
+# Every other node checks it still reaches these ports here, when RKE2 runs.
+node_firewall_peers: "{{ groups['mainbus_nodes'] | difference([inventory_hostname]) }}"
+node_firewall_peer_ports: [2380, 6443, 9345, 10250]
+node_firewall_peer_timeout: 10

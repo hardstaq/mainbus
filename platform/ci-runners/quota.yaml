@@ -1,0 +1,49 @@
+---
+# What mainbus-ci may hold at once (README.md, "Sizing"): the job pods at the environment's cap (ci_runners.jobs, 2 by
+# default), each at its containers' requests and limits, plus the spawner
+# and the cache server. Computed by mainbus up from the cap and the
+# effective sizes (ansible/filter_plugins/mainbus_ci.py), so an environment
+# that raises the cap or a job's sizing gets the quota to match. The
+# spawner keeps to the cap itself; the quota is what holds if it did not.
+# Ephemeral storage is in it, so CI cannot fill a
+# node's disk. No LoadBalancer or NodePort Service.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ci-quota
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  hard:
+    requests.cpu: ${ci_quota_requests_cpu}
+    requests.memory: ${ci_quota_requests_memory}
+    limits.memory: ${ci_quota_limits_memory}
+    requests.ephemeral-storage: ${ci_quota_requests_ephemeral_storage}
+    limits.ephemeral-storage: ${ci_quota_limits_ephemeral_storage}
+    # The cache server's volume (cache.yaml).
+    requests.storage: 10Gi
+    persistentvolumeclaims: "1"
+    pods: ${ci_quota_pods}
+    services.loadbalancers: "0"
+    services.nodeports: "0"
+---
+# Defaults for a container that names no requests or limits, so nothing in
+# mainbus-ci is unbounded; MainBus's own containers here all name theirs.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: ci-limits
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 50m
+        memory: 64Mi
+        ephemeral-storage: 64Mi
+      default:
+        memory: 256Mi
+        ephemeral-storage: 1Gi

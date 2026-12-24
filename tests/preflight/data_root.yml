@@ -1,0 +1,141 @@
+---
+# Of stub_run.yml: the preflight as bin/mainbus runs it, in its own
+# ansible-playbook, for an environment whose data root is not the code's.
+# A copy of the environment's environment.yml in the throwaway repository
+# (environments/<env>/inventory, its .secrets the stub's secrets
+# directory), next to that repository's .sops.yaml and clusters/<env>, so
+# mainbus_data_dir is the throwaway repository and mainbus_code_dir this
+# checkout, both derived, neither set. Only what the stubs need is passed:
+# no path of the two roots. Passes there: the age key, .sops.yaml, the
+# generated and typed secrets and what Flux reads are all the throwaway
+# repository's (this checkout's .sops.yaml names another age key). With
+# MAINBUS_CODE_DIR naming a directory without ansible.cfg: refused first,
+# with that alone. With MAINBUS_REPOS naming a relative path: refused with
+# the registry alone.
+- name: The environment's inventory directory in the throwaway repository
+  ansible.builtin.file:
+    path: "{{ repo }}/environments/{{ mainbus_environment }}/inventory"
+    state: directory
+    mode: "0755"
+
+- name: The environment in the throwaway repository
+  ansible.builtin.copy:
+    src: "{{ inventory_dir }}/environment.yml"
+    dest: "{{ repo }}/environments/{{ mainbus_environment }}/inventory/environment.yml"
+    mode: "0644"
+
+- name: Its secrets directory, the stub's
+  ansible.builtin.file:
+    src: "{{ mainbus_secrets_dir }}"
+    dest: "{{ repo }}/environments/{{ mainbus_environment }}/.secrets"
+    state: link
+
+- name: What the stubs need, as extra variables
+  ansible.builtin.copy:
+    dest: "{{ stub_dir }}/data-root-vars.json"
+    mode: "0600"
+    content: >-
+      {{ {'mainbus_bin_dir': mainbus_bin_dir,
+          'mainbus_flux_sync': test_flux_sync,
+          'mainbus_code': test_code,
+          'mainbus_generated_secrets': mainbus_generated_secrets,
+          'mainbus_typed_secrets': test_typed,
+          'hypervisor_check_kvm_device': hypervisor_check_kvm_device,
+          'env_secrets_virsh': env_secrets_virsh,
+          'env_secrets_node_addresses': [],
+          'preflight_kubectl': preflight_kubectl,
+          'preflight_checks': test_checks,
+          'preflight_system_tools': test_system_tools,
+          'preflight_docker_check': 'true'} | to_json }}
+
+- name: Run the preflight with the data root outside the code
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python | dirname }}/ansible-playbook"
+      - -i
+      - ansible/inventory
+      - -i
+      - "{{ repo }}/environments/{{ mainbus_environment }}/inventory"
+      - ansible/playbooks/preflight.yml
+      - -e
+      - "@{{ stub_dir }}/data-root-vars.json"
+    chdir: "{{ playbook_dir | dirname | dirname }}"
+  environment:
+    PATH: "{{ stub_dir }}/path:{{ lookup('ansible.builtin.env', 'PATH') }}"
+    MAINBUS_CODE_DIR: "{{ item.code_dir }}"
+    MAINBUS_REPOS: "{{ item.repos | default('') }}"
+    ANSIBLE_STDOUT_CALLBACK: ansible.posix.json
+    ANSIBLE_LOCALHOST_WARNING: "False"
+  register: data_root_runs
+  changed_when: false
+  failed_when: false
+  loop:
+    - {name: the code root derived, code_dir: ""}
+    - {name: MAINBUS_CODE_DIR without ansible.cfg, code_dir: "{{ stub_dir }}"}
+    - {name: a registry entry that is not an absolute path, code_dir: "", repos: relative/mainbus-env-x}
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Passed, with nothing to report, from the throwaway repository
+  vars:
+    run: "{{ data_root_runs.results[0] }}"
+    run_tasks: >-
+      {{ (run.stdout | from_json).plays | map(attribute='tasks') | flatten
+         | map(attribute='hosts.localhost') | select('defined') | list }}
+    result: >-
+      {{ run_tasks | selectattr('ansible_facts.preflight_result', 'defined')
+         | map(attribute='ansible_facts.preflight_result') | list | last }}
+  ansible.builtin.assert:
+    that:
+      - run.rc == 0
+      - result.problems == []
+      - result.warnings == []
+      - run_tasks | selectattr('ansible_facts.preflight_done', 'defined')
+        | map(attribute='ansible_facts.preflight_done') | list | last | bool
+    fail_msg: "{{ run.stdout ~ run.stderr }}"
+    quiet: true
+
+- name: Refused first, for the code root alone
+  vars:
+    run: "{{ data_root_runs.results[1] }}"
+    run_tasks: >-
+      {{ (run.stdout | from_json).plays | map(attribute='tasks') | flatten
+         | map(attribute='hosts.localhost') | select('defined') | list }}
+    failed: "{{ run_tasks | selectattr('failed', 'defined') | selectattr('failed') | list }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc != 0
+      - failed | length == 1
+      - failed[0].msg is search('no ansible.cfg in the code root ' ~ stub_dir ~ '[.] Nothing was changed')
+      - run_tasks | selectattr('ansible_facts.preflight_result', 'defined')
+        | map(attribute='ansible_facts.preflight_result.problems') | flatten | length == 0
+    fail_msg: "{{ run.stdout ~ run.stderr }}"
+    quiet: true
+
+# A registry the uniqueness pass cannot read (mainbus_registry_judgement):
+# refused as one problem with its fix, not a templating error.
+- name: Refused for the registry entry alone
+  vars:
+    run: "{{ data_root_runs.results[2] }}"
+    want: >-
+      registry of environment repositories cannot be read: MAINBUS_REPOS: 'relative/mainbus-env-x' is not an
+      absolute path
+    run_tasks: >-
+      {{ (run.stdout | from_json).plays | map(attribute='tasks') | flatten
+         | map(attribute='hosts.localhost') | select('defined') | list }}
+    result: >-
+      {{ run_tasks | selectattr('ansible_facts.preflight_result', 'defined')
+         | map(attribute='ansible_facts.preflight_result') | list | last }}
+  ansible.builtin.assert:
+    that:
+      - run.rc != 0
+      - result.problems | length == 1
+      - result.problems[0] is search(want)
+      - result.warnings == []
+    fail_msg: "{{ run.stdout ~ run.stderr }}"
+    quiet: true
+
+- name: Remove the environment from the throwaway repository
+  ansible.builtin.file:
+    path: "{{ repo }}/environments"
+    state: absent

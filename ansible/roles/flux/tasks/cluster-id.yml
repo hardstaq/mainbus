@@ -1,0 +1,27 @@
+---
+# The cluster's id for backups (ADR-0031, https://docs.hardstaq.com/mainbus/backups.html): the
+# first eight characters of the kube-system namespace's UID, which a cluster
+# keeps for its whole life and a new cluster (mainbus down, mainbus up) never
+# shares. The platform database archives under platform-<id>, so a rebuilt environment
+# never writes into the archive of the cluster before it, which is what a
+# restore reads. Published as backup_cluster_id.
+- name: Read the cluster's id (kube-system's UID)
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} --request-timeout=30s get namespace kube-system -o jsonpath={.metadata.uid}"
+  register: flux_cluster_uid
+  # `mainbus start` reads it right after the API first answers
+  # (tasks/missing.yml), when the API may still be settling.
+  until: flux_cluster_uid.rc == 0
+  retries: "{{ flux_api_retries }}"
+  delay: "{{ flux_api_delay }}"
+  changed_when: false
+
+- name: Keep the first eight characters
+  ansible.builtin.set_fact:
+    flux_backup_cluster_id: "{{ (flux_cluster_uid.stdout | trim)[:8] }}"
+
+- name: Check the cluster's id
+  ansible.builtin.assert:
+    that: flux_backup_cluster_id is match('^[0-9a-f]{8}$')
+    fail_msg: "kube-system's UID is not what was expected: {{ flux_cluster_uid.stdout }}"
+    quiet: true

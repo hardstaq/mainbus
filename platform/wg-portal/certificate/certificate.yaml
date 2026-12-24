@@ -1,0 +1,19 @@
+---
+# wg-portal's Ingress certificate, applied before the pod by its own Flux
+# Kustomization (wg-portal-certificate), as Headlamp's: the pod mounts the
+# ca.crt of this Secret to trust authentik, so it must exist first.
+# ${mainbus_domain} is substituted by Flux from the ConfigMap
+# mainbus-environment.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wg-portal-tls
+  namespace: mainbus-vpn
+spec:
+  secretName: wg-portal-tls
+  dnsNames:
+    - ${wg_portal_host}
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: mainbus-ca

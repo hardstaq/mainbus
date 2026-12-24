@@ -1,0 +1,121 @@
+---
+# The AMI built from the release's raw.xz, straight from the workstation:
+# UploadImage downloads it to a private temporary directory, checks its
+# pinned sha256 BEFORE anything is sent (a mismatch starts no snapshot),
+# then StartSnapshot, PutSnapshotBlock for every 512 KiB block that is not
+# all zeros (each with its SHA256 checksum), CompleteSnapshot. The snapshot
+# completed, its size tagged, the AMI registered on it (x86_64, hvm, ENA,
+# IMDSv2 only, UEFI preferred) and waited for until available.
+- name: Name this build
+  ansible.builtin.set_fact:
+    aws_image_name: mainbus-{{ aws_image_env }}-{{ aws_image_stem }}-{{ now(utc=true).strftime('%Y%m%d%H%M') }}
+
+- name: Upload the release's image into a new snapshot
+  mainbus_aws:
+    kind: cluster_write
+    service: ebs
+    action: UploadImage
+    url: "{{ aws_image_raw.url }}"
+    sha256: "{{ aws_image_raw.sha256 }}"
+    tags: "{{ aws_image_tags | combine({'Name': aws_image_name}) }}"
+    description: "{{ aws_image_name }}: {{ aws_image_raw.image }} sha256:{{ aws_image_raw.sha256 }}"
+    # One snapshot per build: a retry of this call is the same snapshot.
+    client_token: "{{ aws_image_name | hash('sha1') }}"
+    timeout_minutes: "{{ aws_image_upload_timeout_minutes }}"
+  register: aws_image_upload
+
+- name: Wait for the snapshot to complete
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DescribeSnapshots
+    params:
+      SnapshotId: ["{{ aws_image_upload.snapshot_id }}"]
+  register: aws_image_snapshot
+  until: >-
+    (aws_image_snapshot.result | aws_image_items('snapshotSet') | first | default({})).status | default('')
+    in ['completed', 'error']
+  retries: "{{ aws_image_poll_retries }}"
+  delay: "{{ aws_image_poll_delay }}"
+
+- name: Delete a snapshot the nodes' root volume could not hold, or that failed
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DeleteSnapshot
+    params:
+      SnapshotId: "{{ aws_image_upload.snapshot_id }}"
+  when: >-
+    aws_image_upload.volume_size_gib | int > aws_image_root_gb | int
+    or (aws_image_snapshot.result | aws_image_items('snapshotSet') | first).status != 'completed'
+
+- name: Stop unless the snapshot completed and fits the root volume
+  ansible.builtin.assert:
+    that:
+      - (aws_image_snapshot.result | aws_image_items('snapshotSet') | first).status == 'completed'
+      - aws_image_upload.volume_size_gib | int <= aws_image_root_gb | int
+    fail_msg: >-
+      The snapshot {{ aws_image_upload.snapshot_id }} is {{ (aws_image_snapshot.result | aws_image_items('snapshotSet')
+      | first).status }} and holds {{ aws_image_upload.volume_size_gib }} GiB; the nodes' root volume
+      (aws.volumes.root_gb) is {{ aws_image_root_gb }} GiB. It was deleted, no AMI was registered. A larger
+      image needs a larger aws.volumes.root_gb; a failed snapshot, mainbus node-image -e {{ aws_image_env }} again.
+    quiet: true
+
+- name: Tag the snapshot with the disk size it holds
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: CreateTags
+    params:
+      ResourceId: ["{{ aws_image_upload.snapshot_id }}"]
+      Tag: "{{ {'mainbus/disk-size': aws_image_upload.volume_size_gib | string} | mainbus_aws_tag_list }}"
+
+- name: Register the AMI
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: RegisterImage
+    params:
+      Name: "{{ aws_image_name }}"
+      Description: "{{ aws_image_raw.image }} sha256:{{ aws_image_raw.sha256 }} (mainbus node-image)"
+      Architecture: x86_64
+      VirtualizationType: hvm
+      EnaSupport: true
+      ImdsSupport: v2.0
+      BootMode: uefi-preferred
+      RootDeviceName: /dev/xvda
+      BlockDeviceMapping:
+        - DeviceName: /dev/xvda
+          Ebs:
+            SnapshotId: "{{ aws_image_upload.snapshot_id }}"
+            VolumeType: gp3
+            DeleteOnTermination: true
+      TagSpecification:
+        - ResourceType: image
+          Tag: >-
+            {{ aws_image_tags | combine({'Name': aws_image_name,
+                                         'mainbus/disk-size': aws_image_upload.volume_size_gib | string})
+               | mainbus_aws_tag_list }}
+  register: aws_image_registered
+
+- name: Wait for the AMI to be available
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DescribeImages
+    params:
+      ImageId: ["{{ aws_image_registered.result.imageId }}"]
+  register: aws_image_new
+  until: >-
+    (aws_image_new.result | aws_image_items | first | default({})).imageState | default('') not in ['', 'pending']
+  retries: "{{ aws_image_poll_retries }}"
+  delay: "{{ aws_image_poll_delay }}"
+
+- name: Stop unless the AMI is available
+  ansible.builtin.assert:
+    that: (aws_image_new.result | aws_image_items | first).imageState == 'available'
+    fail_msg: >-
+      AMI {{ aws_image_registered.result.imageId }} is {{ (aws_image_new.result | aws_image_items | first).imageState }}
+      ({{ (aws_image_new.result | aws_image_items | first).stateReason | default({}) }}). Run mainbus node-image -e
+      {{ aws_image_env }} with -e aws_image_rebuild=true.
+    quiet: true

@@ -1,0 +1,51 @@
+---
+# Issue form (Forgejo 15): a request for a change.
+name: Request
+about: Ask for a change, for example more quota, deleting a namespace, or a new setting.
+labels:
+  - type/request
+  - status/new
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Every user of this installation can read this ticket. Do not put
+        passwords, tokens, keys or other secrets in it.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What do you need?
+      options:
+        - More quota (CPU, memory or storage)
+        - Deleting a namespace
+        - A change to the platform or a service
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: For which namespace, service or team?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: >-
+        What exactly should change, and why. For more quota: how much, and for
+        what. For deleting a namespace: its data is deleted with it.
+    validations:
+      required: true
+  - type: input
+    id: wanted-by
+    attributes:
+      label: Needed by
+      placeholder: A date, if there is one
+  - type: checkboxes
+    id: no-secrets
+    attributes:
+      label: Before you submit
+      options:
+        - label: This ticket contains no passwords, tokens, keys or other secrets.
+          required: true

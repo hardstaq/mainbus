@@ -1,0 +1,30 @@
+---
+# The support organisation (ADR-0025): a Job that creates and converges it
+# through Forgejo's API, and the files it pushes. Applied by its own Flux
+# Kustomization forgejo-support, after forgejo (clusters/<env>/). The only
+# place that names the namespace. See ../README.md, "Support organisation".
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: mainbus-forgejo
+resources:
+  - job.yaml
+# Hashed names (kustomize's default, kept on purpose): a change to any file
+# below renames its ConfigMap, which changes the Job's template, which Flux
+# re-creates (force in job.yaml), so the Job runs again. Flux prunes the old
+# ConfigMaps.
+configMapGenerator:
+  - name: forgejo-support-script
+    files:
+      - bootstrap.sh
+  - name: forgejo-support-settings
+    files:
+      - labels.jsonl
+      - wiki-home.md
+  # The repository's files; job.yaml maps each key to its path.
+  - name: forgejo-support-repo
+    files:
+      - repo/README.md
+      - repo/.forgejo/issue_template/config.yaml
+      - repo/.forgejo/issue_template/incident.yaml
+      - repo/.forgejo/issue_template/request.yaml
+      - repo/.forgejo/issue_template/question.yaml

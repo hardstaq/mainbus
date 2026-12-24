@@ -1,0 +1,75 @@
+---
+# authentik's metrics (port 9300 on server and worker, unauthenticated, not
+# on the Ingress), scraped by Alloy (ADR-0012). The two ServiceMonitors the
+# chart 2026.8.4 renders with metrics.serviceMonitor.enabled, as plain
+# manifests: the same names, selectors, port, path, interval and timeout
+# (templates/server/servicemonitor.yaml, templates/worker/servicemonitor.yaml,
+# read with helm template), except scrapeTimeout, 20 s on both instead of
+# the chart's 3 s. They select the chart's metrics Services
+# authentik-server-metrics and authentik-worker-metrics, which the chart
+# still creates (metrics.enabled). Applied by authentik-monitoring, after
+# the monitoring stack has installed the CRD, so authentik never waits for
+# it.
+#
+# scrapeTimeout: under a sign-in storm the
+# server's /metrics answer waits behind the requests in the same busy
+# process; scrapes hit the 3 s timeout (scrape_duration_seconds 3, no
+# samples), and authentik's own metrics
+# went blank exactly while it failed (README.md, "Under load: what to
+# read"). 10 s was not enough either: at the load tests' peak the
+# server's scrapes took 7 to 10 s against that timeout and the dashboard went half
+# blind again.
+# 20 s, two thirds of the 30 s interval, keeps the scrapes that answer late;
+# a scrape costs the same, it only waits longer. The worker gets the same
+# 20 s instead of the chart's 3 s: it was the other busy process under that
+# load (0.6 to 0.9 cores per pod), and the dashboard draws one timeout line
+# for both.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: authentik-server
+  namespace: mainbus-authentik
+  labels:
+    app.kubernetes.io/name: authentik
+    app.kubernetes.io/instance: authentik
+    app.kubernetes.io/component: server-metrics
+    app.kubernetes.io/part-of: authentik
+spec:
+  endpoints:
+    - port: metrics
+      interval: 30s
+      scrapeTimeout: 20s
+      path: /metrics
+  namespaceSelector:
+    matchNames:
+      - mainbus-authentik
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: authentik
+      app.kubernetes.io/instance: authentik
+      app.kubernetes.io/component: server-metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: authentik-worker
+  namespace: mainbus-authentik
+  labels:
+    app.kubernetes.io/name: authentik
+    app.kubernetes.io/instance: authentik
+    app.kubernetes.io/component: worker-metrics
+    app.kubernetes.io/part-of: authentik
+spec:
+  endpoints:
+    - port: metrics
+      interval: 30s
+      scrapeTimeout: 20s
+      path: /metrics
+  namespaceSelector:
+    matchNames:
+      - mainbus-authentik
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: authentik
+      app.kubernetes.io/instance: authentik
+      app.kubernetes.io/component: worker-metrics

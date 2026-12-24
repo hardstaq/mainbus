@@ -1,0 +1,82 @@
+---
+# One run of a playbook (down.yml by default, 05-reserve.yml to make the
+# stable objects) as bin/mainbus runs it, with examples/environments/hcloud-sample's
+# inventory, against the stub API, the token in HCLOUD_TOKEN only.
+# HCLOUD_ENDPOINT is a decoy that answers nothing: every module must get
+# the role's endpoint. run_inventory is another sample's (libvirt-sample); run_tree names
+# a copy of the hcloud sample made by stub_run.yml (tree.yml) whose environment.yml has the stub
+# Object Storage's address and whose clusters/<env>/secrets holds the logs-store key, as an
+# environment repository lays them out: the logs bucket's runs read both from there.
+# run_vars are more extra variables (bin/mainbus's
+# mainbus_purge and mainbus_down_confirmed). Sets `run`: rc, the json
+# callback's document, its text, the stub's log of this run and its writes
+# (every request but a GET, as "METHOD /path"), the changed count and the
+# messages of its failed tasks.
+- name: Mark the stub's log before {{ run_name }}
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/log?since=0"
+    return_content: true
+  register: run_mark
+
+- name: Run the playbook, {{ run_name }}
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python | dirname }}/ansible-playbook"
+      - -i
+      - ansible/inventory
+      - -i
+      - >-
+        {{ (teardown_dir ~ '/tree-' ~ run_tree ~ '/environments/hcloud-sample/inventory') if run_tree is defined
+           else 'examples/environments/' ~ (run_inventory | default('hcloud-sample')) ~ '/inventory' }}
+      - ansible/playbooks/{{ run_playbook | default('down.yml') }}
+      - -e
+      - >-
+        {{ {'hcloud_teardown_endpoint': stub.url, 'hcloud_reserve_endpoint': stub.url,
+            'hcloud_reserve_provider_file': provider_file, 'mainbus_secrets_dir': secrets_dir}
+           | combine(run_vars | default({})) | to_json }}
+    chdir: "{{ repo }}"
+  environment:
+    HCLOUD_TOKEN: "{{ run_token | default(write_token) }}"
+    HCLOUD_ENDPOINT: http://127.0.0.1:9/v1
+    ANSIBLE_STDOUT_CALLBACK: ansible.posix.json
+    ANSIBLE_LOCALHOST_WARNING: "False"
+  register: run_out
+  changed_when: false
+  failed_when: false
+
+- name: Read the stub's log of {{ run_name }}
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/log?since={{ run_mark.json.length }}"
+    return_content: true
+  register: run_log
+
+- name: The result of {{ run_name }}
+  ansible.builtin.set_fact:
+    run:
+      rc: "{{ run_out.rc }}"
+      doc: "{{ run_out.stdout | from_json }}"
+      text: "{{ run_out.stdout ~ run_out.stderr }}"
+      log: "{{ run_log.json.log }}"
+      writes: >-
+        {{ run_log.json.log | rejectattr('method', 'eq', 'GET')
+           | map(attribute='method') | zip(run_log.json.log | rejectattr('method', 'eq', 'GET')
+                                         | map(attribute='path'))
+           | map('join', ' ') | map('regex_replace', ' /v1', ' ') | list }}
+      changed: "{{ ((run_out.stdout | from_json).stats.localhost | default({})).changed | default(-1) }}"
+      # A loop's failed items say why in their own msg.
+      failed: >-
+        {{ (run_out.stdout | from_json).plays | map(attribute='tasks') | flatten
+           | map(attribute='hosts.localhost') | selectattr('failed', 'defined') | selectattr('failed')
+           | map(attribute='msg') | list
+           + (run_out.stdout | from_json).plays | map(attribute='tasks') | flatten
+           | map(attribute='hosts.localhost') | selectattr('failed', 'defined') | selectattr('failed')
+           | map(attribute='results', default=[]) | flatten | selectattr('failed', 'defined')
+           | selectattr('failed') | map(attribute='msg') | list }}
+
+- name: No token in the output of {{ run_name }}
+  ansible.builtin.assert:
+    that:
+      - write_token not in run.text
+      - read_token not in run.text
+    fail_msg: a token is in the output of {{ run_name }}
+    quiet: true

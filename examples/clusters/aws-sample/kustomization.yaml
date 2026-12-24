@@ -1,0 +1,10 @@
+---
+# What the sync Kustomization flux-system applies to the aws sample
+# (FluxInstance sync path, examples/environments/aws-sample): the code's
+# source and the one Kustomization that applies its aws layout. The
+# components themselves are the code's (layouts/, platform/); this
+# repository chooses only the layout and its Components, in platform.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - platform.yaml

@@ -1,0 +1,100 @@
+---
+# One case of pitr_run.yml: the stub's answers, the drill, the checks.
+- name: Set the stub's answers ({{ case.name }})
+  ansible.builtin.copy:
+    dest: "{{ stub_dir }}/{{ item.file }}"
+    content: "{{ item.content }}"
+    mode: "0644"
+  loop:
+    - {file: rows, content: "{{ case.rows }}"}
+    - {file: window.json, content: "{{ case.window }}"}
+    - {file: calls, content: ""}
+    - {file: applied, content: ""}
+  loop_control:
+    label: "{{ item.file }}"
+
+- name: Forget the last case's verdict
+  ansible.builtin.set_fact:
+    release_drill_pitr_passed: false
+    case_failed: false
+
+- name: Run the PITR drill ({{ case.name }})
+  block:
+    - name: Run the drill's tasks
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: pitr
+      vars:
+        release_drill_kubectl: "{{ stub_dir }}/kubectl"
+        release_drill_id: 20261106t101500
+        release_drill_pitr_gap: 0
+  rescue:
+    - name: Note that the drill failed
+      ansible.builtin.set_fact:
+        case_failed: true
+        case_error: "{{ ansible_failed_result.msg | default('') }}"
+
+- name: Read what the stub saw
+  ansible.builtin.set_fact:
+    case_calls: "{{ lookup('ansible.builtin.file', calls).splitlines() }}"
+    case_applied: >-
+      {{ lookup('ansible.builtin.file', applied).split('#---') | map('trim') | select | map('from_yaml') | list }}
+
+- name: Check the verdict ({{ case.name }})
+  ansible.builtin.assert:
+    that:
+      - case_failed == case.fails
+      - >-
+        not case.fails or case_error is search('PITR drill FAILED.*rows written after the target time .*: 101')
+    fail_msg: "failed: {{ case_failed }} {{ case_error | default('') }}"
+    quiet: true
+
+- name: Check what it applied ({{ case.name }})
+  ansible.builtin.assert:
+    that:
+      - case_applied | map(attribute='kind') | list == (['Backup'] if case.backup else []) + ['Database', 'Cluster']
+      - db.metadata.name == 'drill-pitr' and db.metadata.namespace == 'mainbus-db'
+      - db.metadata.labels == label
+      - db.spec == db_spec
+      - copy.metadata.name == 'drill-pitr' and copy.metadata.labels == label
+      - copy.spec.bootstrap.recovery.recoveryTarget.targetTime == '2026-11-06T10:15:02.123456Z'
+      - copy.spec.externalClusters[0].plugin.parameters.serverName == 'platform-c0692b17'
+      - "'plugins' not in copy.spec"
+      # The environment's sizes, from the ConfigMap Flux substitutes from.
+      - copy.spec.storage.size == '7Gi' and copy.spec.walStorage.size == '3Gi'
+      - copy.spec.resources.limits.memory == '1536Mi'
+      - copy.spec.postgresql.parameters.shared_buffers == '384MB'
+      - not case.backup or (case_applied[0].spec.cluster.name == 'platform'
+                            and case_applied[0].metadata.labels == label)
+    fail_msg: "{{ case_applied | to_json }}"
+    quiet: true
+  vars:
+    label: {mainbus.hardstaq.com/drill: pitr}
+    db_spec: {cluster: {name: platform}, name: drillpitr, owner: postgres, ensure: present,
+              databaseReclaimPolicy: delete}
+    db: "{{ case_applied | selectattr('kind', 'equalto', 'Database') | first | default({}) }}"
+    copy: "{{ case_applied | selectattr('kind', 'equalto', 'Cluster') | first | default({}) }}"
+
+- name: Check it changed the live cluster only through SQL, and cleaned up ({{ case.name }})
+  ansible.builtin.assert:
+    that:
+      # Deletes only by the drill's label.
+      - deletes | length == 6
+      - deletes | reject('search', ' -l mainbus.hardstaq.com/drill=pitr ') | list == []
+      # Three before the drill (leftovers), three after the copy was created.
+      - case_calls[:created] | select('search', ' delete ') | list | length == 3
+      - case_calls[created:] | select('search', ' delete ') | list | length == 3
+      - case_calls | select('search', ' (patch|annotate|scale|label|edit|replace) ') | list == []
+      # On the live primary: the scratch database's session, then reads.
+      - live | reject('search', ' -d drillpitr ') | reject('search', ' -c select ') | list == []
+      - live | select('search', 'pg_switch_wal') | list | length == 1
+      # The wait after the cleanup: the scratch database is gone.
+      - case_calls[-1] is search("exec platform-2 .*pg_database where datname = 'drillpitr'")
+    fail_msg: "{{ case_calls }}"
+    quiet: true
+  vars:
+    deletes: "{{ case_calls | select('search', ' delete ') | list }}"
+    # The read of the copy's primary: once, right after the copy is Ready.
+    created: >-
+      {{ case_calls.index(case_calls | select('search', 'get clusters.postgresql.cnpg.io drill-pitr ') | first) }}
+    live: "{{ case_calls | select('search', 'exec platform-2 ') | list }}"

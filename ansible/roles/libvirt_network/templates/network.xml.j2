@@ -1,0 +1,71 @@
+<network xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'>
+  <name>{{ mainbus_network.name }}</name>
+{# The uuid and mac of the network that exists, so a new definition replaces
+   it (libvirt_network's vars/main.yml). #}
+{% if libvirt_network_uuid | default('') %}
+  <uuid>{{ libvirt_network_uuid }}</uuid>
+{% endif %}
+{# Whose network this is: libvirt_network and env_teardown define, restart
+   and remove only a network whose metadata names this environment
+   (libvirt_network's vars/main.yml, libvirt_network_foreign), and the
+   workstation's DNS hook serves every network that carries it
+   (scripts/libvirt-network-hook.sh). #}
+  <metadata>
+    <mainbus:network xmlns:mainbus='{{ mainbus_vm_namespace }}'>
+      <mainbus:environment>{{ mainbus_environment }}</mainbus:environment>
+    </mainbus:network>
+  </metadata>
+{# The port range is libvirt's default, written out because libvirt adds it
+   to the running definition: written here it is in the persistent one too,
+   and the two compare equal (tasks/pending.yml). #}
+  <forward mode='nat'>
+    <nat>
+      <port start='1024' end='65535'/>
+    </nat>
+  </forward>
+  <bridge name='{{ mainbus_network.bridge }}' stp='on' delay='0'/>
+{% if libvirt_network_mac | default('') %}
+  <mac address='{{ libvirt_network_mac }}'/>
+{% endif %}
+  <domain name='{{ mainbus_network.domain }}' localOnly='yes'/>
+  <dns>
+    <host ip='{{ mainbus_vip }}'>
+      <hostname>{{ mainbus_api_name }}</hostname>
+    </host>
+{# One <host> per address: libvirt refuses a second one with the same ip,
+   so names sharing an address (the platform names on traefik-vpn) are
+   grouped under it. #}
+{% for ip, hosts in (mainbus_dns_hosts | default([])) | groupby('ip') %}
+    <host ip='{{ ip }}'>
+{% for host in hosts %}
+      <hostname>{{ host.name }}</hostname>
+{% endfor %}
+    </host>
+{% endfor %}
+  </dns>
+  <ip address='{{ mainbus_network.gateway }}' netmask='{{ mainbus_network.netmask }}'>
+    <dhcp>
+      <range start='{{ mainbus_network.dhcp_start }}' end='{{ mainbus_network.dhcp_end }}'/>
+{% for node in groups['mainbus_nodes'] %}
+      <host mac='{{ hostvars[node].mainbus_node_mac }}' name='{{ node }}' ip='{{ hostvars[node].ansible_host }}'/>
+{% endfor %}
+{% for vm in groups['backup_store'] | default([]) %}
+      <host mac='{{ mainbus_backup_store_vm.mac }}' name='{{ vm }}' ip='{{ hostvars[vm].ansible_host }}'/>
+{% endfor %}
+    </dhcp>
+  </ip>
+  <!-- Every other name under the domain goes to the ingress (Traefik). dnsmasq
+       lets host entries and DHCP leases override address= for single names,
+       so the API name and the node names above keep their own addresses.
+       Every name under int.<domain>, the customers' VPN-only subzone
+       (https://docs.hardstaq.com/mainbus/naming.html#reserved-names), goes to traefik-vpn, as CoreDNS
+       answers it: dnsmasq takes the most specific domain, whatever the order.
+       Without it the workstation, which asks this network and the VPN's
+       CoreDNS for the domain, got either answer. VM names under
+       vm.int.<domain> (ADR-0039, "Names") would need their own,
+       more specific rule here. -->
+  <dnsmasq:options>
+    <dnsmasq:option value='address=/{{ mainbus_network.domain }}/{{ mainbus_ingress_ip }}'/>
+    <dnsmasq:option value='address=/int.{{ mainbus_network.domain }}/{{ mainbus_traefik_vpn_ip }}'/>
+  </dnsmasq:options>
+</network>

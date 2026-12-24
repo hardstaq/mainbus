@@ -1,0 +1,11 @@
+---
+# CloudNativePG operator (ADR-0010). One operator for every PostgreSQL
+# cluster in the environment: the platform's (platform/db) and, later,
+# one per customer application. The Cluster itself is in platform/db,
+# applied by a second Flux Kustomization once these CRDs exist.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - helmrepository.yaml
+  - helmrelease.yaml

@@ -1,0 +1,65 @@
+---
+# The Barman Cloud plugin of CloudNativePG: WAL archiving and base backups of
+# the platform database to the backup store (ADR-0010, ADR-0031). It must run in the
+# operator's namespace. Its chart creates its own cert-manager Issuer and
+# Certificates for the operator to plugin TLS, so this depends on
+# cert-manager as well as on cnpg (clusters/<env>/barman-cloud.yaml).
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: plugin-barman-cloud
+  namespace: cnpg-system
+spec:
+  interval: 30m
+  chart:
+    spec:
+      chart: plugin-barman-cloud
+      # Must match releases/<version>.yaml (db.barman_cloud).
+      version: 0.9.0
+      sourceRef:
+        kind: HelmRepository
+        # platform/cnpg's: the same chart repository.
+        name: cnpg
+  # The chart renders its CRDs (ObjectStore) as templates, not in crds/;
+  # install.crds does not apply.
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  values:
+    crds:
+      create: true
+    # Our least permission ClusterRole instead (rbac.yaml): the chart's
+    # reads every Secret of the cluster. Its leader election Role stays.
+    rbac:
+      create: false
+    # One replica. Up to v0.15.1 it had to stay one: its gRPC server was a
+    # controller runtime runnable without NeedLeaderElection, so it served
+    # only on the leader while a second pod would be Ready behind the same
+    # Service. v0.16.0 serves gRPC on every replica (NeedLeaderElection
+    # false, "Support running the plugin with multiple replicas"); the chart
+    # still forces the Recreate strategy. A second replica is not taken in
+    # this update: it is a change of its own, to be measured on a lab. But the
+    # operator loads every plugin a Cluster uses at the start of each
+    # reconcile and stops there if one fails (CloudNativePG 1.30.1,
+    # cluster_controller.go, WithPlugins), failover included. So it leaves a
+    # lost node 10 s after NotReady, like the operator (platform/cnpg).
+    tolerations:
+      - key: node.kubernetes.io/not-ready
+        operator: Exists
+        effect: NoExecute
+        tolerationSeconds: 10
+      - key: node.kubernetes.io/unreachable
+        operator: Exists
+        effect: NoExecute
+        tolerationSeconds: 10
+    # One Go process; the archiving itself runs in a sidecar of each
+    # PostgreSQL instance (sized in platform/db/backup/objectstore.yaml).
+    resources:
+      requests:
+        cpu: ${sizing_barman_cloud_barman_cloud_requests_cpu:=10m}
+        memory: ${sizing_barman_cloud_barman_cloud_requests_memory:=64Mi}
+      limits:
+        memory: ${sizing_barman_cloud_barman_cloud_limits_memory:=256Mi}

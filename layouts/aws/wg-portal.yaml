@@ -1,0 +1,44 @@
+---
+# The VPN (ADR-0026): wg-portal. Needs its Secrets, its database (db is
+# Ready once the Database exists, which needs the role from
+# db-secrets), its Ingress certificate, and authentik (sign-in; wg-portal
+# retries its OIDC discovery, but depending on authentik orders the first
+# install so that sign-in works once wg-portal is Ready). Traefik's vpn
+# entrypoint (traefik) carries its UI. `mainbus up` waits for this
+# Kustomization before it creates the operator's peer
+# (ansible/roles/vpn_operator_peer).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: wg-portal
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: wg-portal-secrets
+    - name: wg-portal-certificate
+    - name: db
+    - name: authentik
+    - name: traefik
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/wg-portal
+  # platform/wg-portal/aws (ADR-0046, "The VPN address"): wg-portal-wireguard
+  # a ClusterIP with the floating private address ${vpn_ip}
+  # (aws.network.vpn_private_ip, which kube-proxy matches: the VPN's Elastic
+  # IP is translated to it before the packet reaches a node) in
+  # externalIPs, on port 51821.
+  components:
+    - aws
+  prune: true
+  # Ready once the pod passes its readiness probe, which needs the database.
+  wait: true
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

@@ -1,0 +1,89 @@
+---
+# Helm values for Loki's storage (ADR-0012; README.md, "Storage"): chunks
+# and the TSDB index in the environment's object store, the bucket
+# logs.bucket of environment.yml (Flux variable logs_bucket) at the backup
+# store's endpoint and region (backup_store_endpoint, backup_store_region:
+# the store the backup gateway writes to, Hetzner Object Storage on
+# hcloud, Garage on the local lab). Loki talks S3 to the store itself, not
+# through the backup gateway (README.md, "Not through the backup gateway").
+#
+# The key is the Secret logs-store in this namespace (README.md, "The
+# key"): on hcloud the cluster project's key, where the bucket is (Hetzner
+# issues S3 keys per project, the backups are in the backup project); on
+# the local lab a copy of backup-store. Loki reads it from its environment
+# (-config.expand-env, which the chart sets): the doubled dollar is Flux's
+# escape, so Loki gets the variable reference and expands it itself.
+#
+# The volume stays, for what is not in the bucket yet: the WAL, the index
+# Loki writes now (shipped to the bucket every few minutes) and its cache,
+# and the compactor's working directory.
+loki:
+  commonConfig:
+    replication_factor: 1
+  storage:
+    type: s3
+    bucketNames:
+      chunks: ${logs_bucket}
+    s3:
+      endpoint: ${backup_store_endpoint}
+      region: ${backup_store_region}
+      accessKeyId: $${LOGS_STORE_ACCESS_KEY_ID}
+      secretAccessKey: $${LOGS_STORE_SECRET_ACCESS_KEY}
+      # Paths, not virtual hosts: Garage answers only those without a
+      # root_domain, and Hetzner takes both (rclone, the gateway's client,
+      # does the same).
+      s3ForcePathStyle: true
+  schemaConfig:
+    configs:
+      - from: "2026-10-01"
+        store: tsdb
+        object_store: s3
+        schema: v13
+        index:
+          prefix: loki_index_
+          period: 24h
+  # Retention deletes in the bucket: the compactor (helmrelease.yaml,
+  # retention_enabled) keeps its delete requests there too.
+  compactor:
+    delete_request_store: s3
+  # No Loki rules in v0.1 (helmrelease.yaml): the ruler reads a local
+  # directory, so it never lists the bucket. On the volume: Loki creates
+  # the directory at start, and its root filesystem is read-only (a
+  # directory under /etc/loki crashed it).
+  rulerConfig:
+    storage:
+      type: local
+      local:
+        directory: /var/loki/rules
+
+deploymentMode: Monolithic
+singleBinary:
+  # One replica; the object store allows more (https://docs.hardstaq.com/mainbus/replication.html).
+  replicas: 1
+  extraEnv:
+    - name: LOGS_STORE_ACCESS_KEY_ID
+      valueFrom:
+        secretKeyRef:
+          name: logs-store
+          key: access-key-id
+    - name: LOGS_STORE_SECRET_ACCESS_KEY
+      valueFrom:
+        secretKeyRef:
+          name: logs-store
+          key: secret-access-key
+  persistence:
+    enabled: true
+    # Logs are not backed up (longhorn-nobackup, ADR-0031).
+    storageClass: longhorn-nobackup
+    # The environment's logs.volume_gib (environment.yml; 10 in the lab).
+    # A claim template never resizes: a bigger one needs the StatefulSet
+    # recreated, as Prometheus's (monitoring-metrics/README.md, "Retention").
+    size: ${loki_volume}
+# The simple scalable targets default to running; MainBus runs Loki as one
+# binary.
+backend:
+  replicas: 0
+read:
+  replicas: 0
+write:
+  replicas: 0

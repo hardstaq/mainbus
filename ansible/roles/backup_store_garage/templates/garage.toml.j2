@@ -1,0 +1,19 @@
+# Managed by MainBus (backup_store_garage). Garage {{ release.backup.garage.version }}, one
+# node: the backup store (ADR-0031). Everything it stores
+# arrives encrypted by the gateway in the cluster.
+metadata_dir = "{{ backup_store_garage_dir }}/meta"
+data_dir = "{{ backup_store_garage_dir }}/data"
+db_engine = "lmdb"
+# Survives a crash of the VM without a repair (fsync on metadata writes).
+metadata_fsync = true
+replication_factor = 1
+
+# Node to node RPC: there is no other node, so only on the loopback. The
+# secret is generated on this VM at the first run and never leaves it.
+rpc_bind_addr = "127.0.0.1:3901"
+rpc_public_addr = "127.0.0.1:3901"
+rpc_secret_file = "/etc/garage/rpc_secret"
+
+[s3_api]
+s3_region = "{{ backup_store_garage_region }}"
+api_bind_addr = "0.0.0.0:{{ backup_store_garage_s3_port }}"

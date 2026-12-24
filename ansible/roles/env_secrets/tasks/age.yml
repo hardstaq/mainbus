@@ -1,0 +1,54 @@
+---
+# The environment's age key: judged first (tasks/age_read.yml, also part of
+# the preflight), generated only while .sops.yaml has the placeholder, and
+# its public key written there once.
+- name: Read the age key and .sops.yaml
+  ansible.builtin.include_tasks: age_read.yml
+
+# The dangerous case among them: files may already be encrypted to a key
+# that is not on this machine. Generating a new key here would look fine and
+# decrypt nothing. A key on disk that .sops.yaml does not name stops here
+# too: Flux could not decrypt the committed files with it.
+- name: Stop if .sops.yaml has no rule, or the key is missing or not the one it names
+  ansible.builtin.assert:
+    that: env_secrets_age_problem | length == 0
+    fail_msg: "{{ env_secrets_age_problem }}"
+    quiet: true
+
+# A classic X25519 key (-pq=false): age-keygen makes a post-quantum hybrid
+# one by default since age 1.4.0, whose public key is about 1960
+# characters; Flux decrypts with the classic key
+# (releases/<version>.yaml, toolchain.workstation.age).
+- name: Generate the age key
+  ansible.builtin.command:
+    cmd: "{{ mainbus_bin_dir }}/age-keygen -pq=false -o {{ mainbus_age_key }}"
+    creates: "{{ mainbus_age_key }}"
+
+- name: Keep the age key private
+  ansible.builtin.file:
+    path: "{{ mainbus_age_key }}"
+    mode: "0600"
+
+- name: Read the age public key
+  ansible.builtin.command:
+    cmd: "{{ mainbus_bin_dir }}/age-keygen -y {{ mainbus_age_key }}"
+  register: env_secrets_age_public
+  changed_when: false
+  # Read-only; runs under --check too.
+  check_mode: false
+
+- name: Write the public key into .sops.yaml (first run only)
+  ansible.builtin.replace:
+    path: "{{ mainbus_sops_config }}"
+    regexp: '^([ \t]*age:[ \t]*){{ env_secrets_age_placeholder | regex_escape }}[ \t]*$'
+    replace: '\g<1>{{ env_secrets_age_public.stdout }}'
+  when: env_secrets_age_new | bool
+
+- name: Ask for .sops.yaml to be committed and the key backed up
+  ansible.builtin.debug:
+    msg:
+      - "New age key for {{ mainbus_environment }}: {{ env_secrets_age_public.stdout }}"
+      - "Its public key is now in .sops.yaml: commit that file."
+      - "BACK UP {{ mainbus_age_key }} outside this machine now. Without it every"
+      - "*.sops.yaml under clusters/{{ mainbus_environment }}/ is unreadable for good."
+  when: env_secrets_age_new | bool

@@ -1,0 +1,16 @@
+---
+# One call to wg-portal's REST API (files/api.sh in the pod). In:
+# vpn_operator_peer_method, vpn_operator_peer_path, and for POST and PUT
+# vpn_operator_peer_request (sent on stdin, never on a command line). Out:
+# vpn_operator_peer_status and vpn_operator_peer_body (vars/main.yml).
+# no_log: answers carry private keys (interfaces, peers, client files).
+- name: Call wg-portal's API {{ vpn_operator_peer_method ~ ' ' ~ vpn_operator_peer_path }}
+  ansible.builtin.command:
+    cmd: "{{ vpn_operator_peer_exec }} {{ vpn_operator_peer_method }} {{ vpn_operator_peer_path | quote }}"
+    stdin: "{{ (vpn_operator_peer_request | to_json) if vpn_operator_peer_method != 'GET' else omit }}"
+    stdin_add_newline: false
+  register: vpn_operator_peer_api
+  changed_when: vpn_operator_peer_method != 'GET'
+  # Judged by the caller on the HTTP status; a failed exec has none.
+  failed_when: vpn_operator_peer_api.rc != 0
+  no_log: true

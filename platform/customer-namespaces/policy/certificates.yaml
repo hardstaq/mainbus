@@ -1,0 +1,160 @@
+---
+# cert-manager in customer namespaces (ADR-0024, ADR-0030; ../README.md
+# "Certificates"). Customers get admin there, and cert-manager's chart
+# aggregates cert-manager-edit into admin: they may create Certificates,
+# CertificateRequests and Issuers. Every MainBus client trusts the root
+# above the ClusterIssuer mainbus-ca, and cert-manager's default approver
+# approves every request, so a certificate it signed for auth.<domain> would
+# impersonate authentik.
+#
+# Certificates, whoever writes them: a person, or cert-manager itself when
+# ingress-shim turns an Ingress annotation cert-manager.io/cluster-issuer
+# into a Certificate (its annotations for SANs, usages and subject land in
+# the Certificate, so they are judged here too).
+# - issuerRef in the group cert-manager.io (no external issuer is installed;
+#   one would need its own rules), kind Issuer or ClusterIssuer;
+# - whatever the issuer: no platform hostname or api.<domain>, and no
+#   wildcard covering one. Traefik picks the certificate it serves by the
+#   names in it, among every Ingress's Secret, whichever namespace
+#   (Traefik v3.7, pkg/tls/certificate_store.go, GetBestCertificate), so a
+#   customer certificate for auth.<domain> could be served for authentik and
+#   break it, even if nobody trusts it;
+# - an Issuer of the namespace itself: no further rule. Its CA key or ACME
+#   account is the customer's own, and only who the customer tells trusts it;
+# - a ClusterIssuer: only mainbus-ca (a new ClusterIssuer is not available
+#   to customers until this policy says so), and then only TLS certificates
+#   for the customer's names under <domain>:
+#   - every DNS name and the common name is <domain> or under it, compared in
+#     lower case without a trailing dot, so the CA never vouches for a name
+#     outside the installation (browsers that ran mainbus trust-ca trust it for
+#     any name);
+#   - a wildcard only as the whole first label;
+#   - no IP, URI, email or other name, no literal subject;
+#   - not a CA, no name constraints, and only the usages a TLS server or
+#     client needs.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-certificates
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [cert-manager.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [certificates]
+  variables:
+    - name: kind
+      expression: >-
+        has(object.spec.issuerRef.kind) && object.spec.issuerRef.kind != ''
+        ? object.spec.issuerRef.kind : 'Issuer'
+    - name: domain
+      expression: "'${mainbus_domain}'"
+    # mainbus_hostnames under the domain (Flux variables <key>_host), and
+    # api.<domain>, and ssh.git.<domain> kept back for Git over SSH: the same
+    # list as ingress.yaml. mainbus test checks both.
+    - name: platform
+      expression: >-
+        ['${authentik_host}', '${forgejo_host}', '${headlamp_host}',
+         '${monitoring_metrics_host}', '${vaultwarden_host}', '${wg_portal_host}',
+         '${mainbus_ui_host}', 'api.${mainbus_domain}', 'ssh.git.${mainbus_domain}']
+    - name: names
+      expression: >-
+        ((has(object.spec.dnsNames) ? object.spec.dnsNames : [])
+         + (has(object.spec.commonName) ? [object.spec.commonName] : []))
+        .map(n, n.lowerAscii()).map(n, n.endsWith('.') ? n.substring(0, size(n) - 1) : n)
+  validations:
+    - expression: >-
+        (!has(object.spec.issuerRef.group) || object.spec.issuerRef.group in ['', 'cert-manager.io'])
+        && variables.kind in ['Issuer', 'ClusterIssuer']
+      message: >-
+        A customer Certificate names an Issuer of its namespace or the
+        ClusterIssuer mainbus-ca (group cert-manager.io).
+    - expression: variables.kind == 'Issuer' || object.spec.issuerRef.name == 'mainbus-ca'
+      message: The only ClusterIssuer available in customer namespaces is mainbus-ca.
+    - expression: >-
+        variables.kind == 'Issuer'
+        || variables.names.all(n, n == variables.domain || n.endsWith('.' + variables.domain))
+      message: mainbus-ca signs only names under the installation's domain (${mainbus_domain}).
+    - expression: >-
+        variables.kind == 'Issuer'
+        || variables.names.all(n, !n.contains('*') || (n.startsWith('*.') && !n.substring(2).contains('*')))
+      message: A wildcard is only the whole first label of a name (*.shop, not sh*p).
+    # Every issuer, its own Issuer included (above).
+    - expression: >-
+        variables.names.all(n, !variables.platform.exists(p,
+          p == n || (n.startsWith('*.') && p.endsWith(n.substring(1)))))
+      message: A platform hostname (or a wildcard covering one) is not available to customer certificates.
+    - expression: >-
+        variables.kind == 'Issuer'
+        || ((!has(object.spec.ipAddresses) || size(object.spec.ipAddresses) == 0)
+            && (!has(object.spec.uris) || size(object.spec.uris) == 0)
+            && (!has(object.spec.emailAddresses) || size(object.spec.emailAddresses) == 0)
+            && (!has(object.spec.otherNames) || size(object.spec.otherNames) == 0)
+            && !has(object.spec.literalSubject))
+      message: mainbus-ca signs DNS names only for customers (no IP, URI, email or other names, no literal subject).
+    - expression: >-
+        variables.kind == 'Issuer'
+        || ((!has(object.spec.isCA) || !object.spec.isCA) && !has(object.spec.nameConstraints)
+            && (!has(object.spec.usages) || object.spec.usages.all(u, u in
+                 ['signing', 'digital signature', 'key encipherment', 'key agreement', 'server auth', 'client auth'])))
+      message: >-
+        mainbus-ca signs TLS certificates for customers: not a CA, and usages
+        among signing, digital signature, key encipherment, key agreement,
+        server auth and client auth.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-certificates
+spec:
+  policyName: mainbus-customer-certificates
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+---
+# CertificateRequests carry the CSR itself (base64 PEM), which CEL cannot
+# read. In customer namespaces only cert-manager's controller (the
+# HelmRelease cert-manager/cert-manager, ServiceAccount cert-manager) asks a
+# ClusterIssuer, and it does so only for a Certificate the policy above has
+# judged. Anyone may still ask an Issuer of the namespace itself directly
+# (for example a tool such as csi-driver): that Issuer is the customer's
+# own. Creation only: cert-manager's webhook makes a request's spec
+# immutable.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-certificate-requests
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [cert-manager.io]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [certificaterequests]
+  matchConditions:
+    - name: not-cert-manager
+      expression: request.userInfo.username != 'system:serviceaccount:cert-manager:cert-manager'
+  validations:
+    - expression: >-
+        (!has(object.spec.issuerRef.group) || object.spec.issuerRef.group in ['', 'cert-manager.io'])
+        && (!has(object.spec.issuerRef.kind) || object.spec.issuerRef.kind in ['', 'Issuer'])
+      message: >-
+        In customer namespaces only cert-manager asks a ClusterIssuer; create
+        a Certificate instead of a CertificateRequest.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-certificate-requests
+spec:
+  policyName: mainbus-customer-certificate-requests
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer

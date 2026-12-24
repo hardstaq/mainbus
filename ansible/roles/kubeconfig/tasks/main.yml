@@ -1,0 +1,67 @@
+---
+# Fetches the admin kubeconfig from the first server and points it at the
+# API endpoint (mainbus_api_endpoint: the VIP on libvirt, the Load
+# Balancer's IPv4 on hcloud), so it keeps working whichever server answers.
+# Its cluster, user and context, all "default" in RKE2's file, are renamed
+# mainbus-<env>, so the kubeconfigs of several environments can be merged
+# (KUBECONFIG=a:b) without one hiding the others (https://docs.hardstaq.com/mainbus/cluster-access.html).
+
+- name: Read the admin kubeconfig from the first server
+  ansible.builtin.slurp:
+    src: "{{ kubeconfig_source }}"
+  delegate_to: "{{ kubeconfig_server }}"
+  register: kubeconfig_remote
+  no_log: true
+
+- name: Parse it
+  ansible.builtin.set_fact:
+    kubeconfig_rke2: "{{ kubeconfig_remote.content | b64decode | from_yaml }}"
+  no_log: true
+
+# RKE2 writes one of each; anything else is not the file this role knows.
+- name: Stop on a kubeconfig with other than one cluster, user and context
+  ansible.builtin.assert:
+    that:
+      - kubeconfig_rke2.clusters | length == 1
+      - kubeconfig_rke2.users | length == 1
+      - kubeconfig_rke2.contexts | length == 1
+    fail_msg: >-
+      {{ kubeconfig_source }} on {{ kubeconfig_server }} has
+      {{ kubeconfig_rke2.clusters | length }} clusters, {{ kubeconfig_rke2.users | length }}
+      users and {{ kubeconfig_rke2.contexts | length }} contexts, not one of each.
+    quiet: true
+
+- name: Write the environment kubeconfig
+  ansible.builtin.copy:
+    content: >-
+      {{ kubeconfig_rke2 | combine({
+           'clusters': [kubeconfig_rke2.clusters[0] | combine({'name': kubeconfig_name,
+             'cluster': kubeconfig_rke2.clusters[0].cluster
+                        | combine({'server': 'https://' ~ mainbus_api_endpoint ~ ':6443'})})],
+           'users': [kubeconfig_rke2.users[0] | combine({'name': kubeconfig_name})],
+           'contexts': [{'name': kubeconfig_name,
+             'context': kubeconfig_rke2.contexts[0].context | combine({'cluster': kubeconfig_name,
+                                                                       'user': kubeconfig_name})}],
+           'current-context': kubeconfig_name}) | to_nice_yaml(indent=2) }}
+    dest: "{{ mainbus_kubeconfig }}"
+    mode: "0600"
+  vars:
+    kubeconfig_name: mainbus-{{ mainbus_environment }}
+  no_log: true
+
+# Proves the API endpoint answers and every node has joined, using the
+# kubectl RKE2 ships, so no kubectl is needed on the workstation yet.
+- name: List nodes through the API endpoint
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl_vip }} get nodes -o wide"
+  delegate_to: "{{ kubeconfig_server }}"
+  register: kubeconfig_nodes
+  changed_when: false
+
+- name: Show the nodes
+  ansible.builtin.debug:
+    var: kubeconfig_nodes.stdout_lines
+
+- name: Show where the kubeconfig is
+  ansible.builtin.debug:
+    msg: "export KUBECONFIG={{ mainbus_kubeconfig }}"

@@ -1,0 +1,24 @@
+---
+# Before any drill: the stage and the drill's name (bin/mainbus checks them
+# too, this is the second gate for a playbook run by hand), and the run's
+# id, which names what the drills create. On the workstation.
+#
+# The start in Unix seconds: now().timestamp(), never
+# now(utc=true).strftime('%s'), which reads the naive UTC time as local and
+# is off by the workstation's UTC offset (an hour early at UTC+1, two at
+# UTC+2). scripts/rerun-cronjobs.sh and etcd_tidy.yml compare it with real
+# Unix times; tests/release_drill/judgements.yml checks it far from UTC.
+
+- name: Check the stage and the drill
+  ansible.builtin.assert:
+    that: release_drill_guard_problems | length == 0
+    fail_msg: "{{ release_drill_guard_problems | join(' ') }}"
+    quiet: true
+
+- name: Fix the run's id and start
+  ansible.builtin.set_fact:
+    release_drill_id: "{{ now(utc=true).strftime('%Y%m%dt%H%M%S') }}"
+    release_drill_started: "{{ now().timestamp() | int }}"
+    release_drill_pitr_run: "{{ release_drill_run_pitr | bool }}"
+    release_drill_etcd_run: "{{ release_drill_run_etcd | bool }}"
+    release_drill_health_run: "{{ release_drill_run_health | bool }}"

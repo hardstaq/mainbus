@@ -1,0 +1,26 @@
+---
+# The UI's Ingress certificate (platform/mainbus-ui/certificate), its own
+# step so the Secret mainbus-ui-tls exists before the pod mounts its ca.crt.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: mainbus-ui-certificate
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: mainbus-ca
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/mainbus-ui/certificate
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

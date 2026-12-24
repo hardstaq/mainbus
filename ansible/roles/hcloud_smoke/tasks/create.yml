@@ -1,0 +1,122 @@
+---
+# The create half of the smoke test (tasks/smoke.yml deletes, always).
+- name: Look for the environment's SSH key in the project
+  mainbus_hcloud_api:
+    path: /ssh_keys
+    query: {fingerprint: "{{ hcloud_smoke_fp }}"}
+  register: hcloud_smoke_keys
+
+# Hetzner refuses a second key with the same fingerprint. One already there
+# is used and kept (it has no smoke label); one uploaded here is deleted.
+- name: Upload the environment's SSH key for this run
+  mainbus_hcloud_api:
+    method: POST
+    path: /ssh_keys
+    body:
+      name: "{{ hcloud_smoke_name }}"
+      public_key: "{{ lookup('ansible.builtin.file', mainbus_ssh_key ~ '.pub') }}"
+      labels: "{{ hcloud_smoke_labels }}"
+    expect: [201]
+  register: hcloud_smoke_key_new
+  when: hcloud_smoke_keys.json.ssh_keys | length == 0
+
+- name: The SSH key the server gets
+  ansible.builtin.set_fact:
+    hcloud_smoke_key_id: >-
+      {{ (hcloud_smoke_keys.json.ssh_keys + [hcloud_smoke_key_new.json.ssh_key | default({})])
+         | map(attribute='id') | first }}
+
+- name: Create the private Network
+  mainbus_hcloud_api:
+    method: POST
+    path: /networks
+    body:
+      name: "{{ hcloud_smoke_name }}"
+      ip_range: "{{ hcloud_smoke_cfg.network.cidr }}"
+      labels: "{{ hcloud_smoke_labels }}"
+      subnets:
+        - type: cloud
+          network_zone: "{{ hcloud_smoke_zone }}"
+          ip_range: "{{ hcloud_smoke_cfg.network.nodes }}"
+    expect: [201]
+  register: hcloud_smoke_network
+
+- name: Create the Firewall, SSH in only
+  mainbus_hcloud_api:
+    method: POST
+    path: /firewalls
+    body:
+      name: "{{ hcloud_smoke_name }}"
+      labels: "{{ hcloud_smoke_labels }}"
+      rules:
+        - description: SSH for the smoke test
+          direction: in
+          protocol: tcp
+          port: "22"
+          source_ips: "{{ hcloud_smoke_cfg.smoke.ssh_sources | default(['0.0.0.0/0', '::/0']) }}"
+    expect: [201]
+  register: hcloud_smoke_firewall
+
+- name: Create the server
+  mainbus_hcloud_api:
+    method: POST
+    path: /servers
+    body:
+      name: "{{ hcloud_smoke_name }}"
+      server_type: "{{ hcloud_smoke_type.name }}"
+      image: "{{ hcloud_smoke_cfg.smoke.image }}"
+      location: "{{ hcloud_smoke_cfg.location }}"
+      ssh_keys: ["{{ hcloud_smoke_key_id | int }}"]
+      networks: ["{{ hcloud_smoke_network.json.network.id | int }}"]
+      firewalls: [{firewall: "{{ hcloud_smoke_firewall.json.firewall.id | int }}"}]
+      public_net: {enable_ipv4: true, enable_ipv6: false}
+      labels: "{{ hcloud_smoke_labels }}"
+      start_after_create: true
+    expect: [201]
+  register: hcloud_smoke_server
+
+- name: Note the server for the cost estimate
+  ansible.builtin.set_fact:
+    hcloud_smoke_server_created: true
+    hcloud_smoke_server_id: "{{ hcloud_smoke_server.json.server.id }}"
+    hcloud_smoke_ip: "{{ hcloud_smoke_server.json.server.public_net.ipv4.ip }}"
+
+- name: Wait until the server runs
+  mainbus_hcloud_api:
+    path: /servers/{{ hcloud_smoke_server_id }}
+  register: hcloud_smoke_state
+  until: hcloud_smoke_state.json.server.status | default('') == 'running'
+  retries: "{{ hcloud_smoke_poll_retries }}"
+  delay: "{{ hcloud_smoke_poll_delay }}"
+
+# The Primary IPv4 the create call made has no labels. It is deleted with
+# the server (auto_delete); labelled, a sweep finds it if it is not. After
+# the create Action, which could still answer 409 or 423 to a change.
+- name: Label the server's Primary IPv4 for this run
+  mainbus_hcloud_api:
+    method: PUT
+    path: /primary_ips/{{ hcloud_smoke_state.json.server.public_net.ipv4.id }}
+    body: {labels: "{{ hcloud_smoke_labels }}"}
+    expect: [200]
+    retry_on: [409, 423]
+    retries: "{{ hcloud_smoke_busy_retries }}"
+  when: hcloud_smoke_state.json.server.public_net.ipv4.id | default(none) is not none
+
+- name: Wait for SSH
+  ansible.builtin.command:
+    argv: "{{ hcloud_smoke_ssh_argv + ['true'] }}"
+  register: hcloud_smoke_ssh_up
+  until: hcloud_smoke_ssh_up.rc == 0
+  retries: "{{ hcloud_smoke_ssh_retries }}"
+  delay: "{{ hcloud_smoke_ssh_delay }}"
+  changed_when: false
+
+- name: Run the command on the server
+  ansible.builtin.command:
+    argv: "{{ hcloud_smoke_ssh_argv + [hcloud_smoke_command] }}"
+  register: hcloud_smoke_output
+  changed_when: false
+
+- name: Show what it answered
+  ansible.builtin.debug:
+    msg: "{{ ['ssh root@' ~ hcloud_smoke_ip ~ ' ' ~ hcloud_smoke_command] + hcloud_smoke_output.stdout_lines }}"

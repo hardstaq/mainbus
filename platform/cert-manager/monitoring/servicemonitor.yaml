@@ -1,0 +1,22 @@
+---
+# The controller's metrics (port http-metrics, 9402, of the chart's Service
+# cert-manager): certmanager_certificate_ready_status and
+# certmanager_certificate_expiration_timestamp_seconds of every Certificate.
+# Those carry the Certificate's own namespace label, so honorLabels keeps it
+# instead of renaming it exported_namespace under the target's
+# (cert-manager). No NetworkPolicy selects cert-manager's pods (chart
+# v1.21.3 renders none), so Alloy reaches them from the nodes' host network.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: cert-manager
+  namespace: cert-manager
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cert-manager
+      app.kubernetes.io/instance: cert-manager
+      app.kubernetes.io/component: controller
+  endpoints:
+    - port: http-metrics
+      honorLabels: true

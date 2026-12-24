@@ -1,0 +1,12 @@
+---
+# The issue chooser (Forgejo 15, services/issue/template.go): only the forms,
+# no blank issue, and the fallback mail for when the forms cannot be used.
+# @SUPPORT_EMAIL@ is environment.yml's support.email, which bootstrap.sh
+# writes in before it pushes the file.
+blank_issues_enabled: false
+contact_links:
+  - name: Mail to @SUPPORT_EMAIL@
+    url: mailto:@SUPPORT_EMAIL@
+    about: >-
+      If you cannot open a ticket here, or for someone without an account.
+      When Forgejo, the sign-in or the installation is down, write to this address.

@@ -1,0 +1,44 @@
+---
+# `mainbus start <environment>`: boots the VMs a previous `stop` shut down,
+# the backup store first, wakes the platform database (which `stop` hibernated), and finishes only when the
+# cluster is healthy again: nodes Ready, Longhorn volumes not degraded,
+# the platform database Ready with every instance, every Flux Kustomization Ready, every
+# pod Ready since the boot. On timeout it fails naming
+# what is still missing (https://docs.hardstaq.com/mainbus/local-environment.html#stop-and-start).
+# Before that wait it adds the Flux variables the ConfigMap
+# mainbus-environment lacks, and changes no value it has (the flux role's
+# tasks/missing.yml; https://docs.hardstaq.com/mainbus/environments.html#how-the-shared-code-reads-it). Not a
+# substitute for `up`, which also converges configuration and only works once
+# the VMs already exist.
+#
+# The preflight first: the workstation and the kubeconfig start waits with.
+- name: Preflight
+  ansible.builtin.import_playbook: preflight.yml
+  vars:
+    preflight_command: start
+    preflight_checks: [workstation, kubeconfig]
+
+- name: Start the environment's VMs
+  hosts: hypervisor
+  gather_facts: false
+  roles:
+    - role: env_power
+      vars:
+        env_power_state: running
+
+- name: Wake the platform database and wait until the cluster is healthy
+  hosts: hypervisor
+  gather_facts: false
+  # node_maintenance's judgements of nodes and Longhorn volumes, reused by
+  # env_power (its vars/main.yml).
+  vars_files:
+    - ../roles/node_maintenance/vars/main.yml
+  tasks:
+    # env_power_flux_missing: first the Flux variables a code push added,
+    # so the wait does not time out on them (env_power tasks/wake.yml).
+    - name: Wake the platform database and wait for health
+      ansible.builtin.include_role:
+        name: env_power
+        tasks_from: wake
+      vars:
+        env_power_flux_missing: true

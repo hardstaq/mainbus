@@ -1,0 +1,19 @@
+---
+# The operator's own metrics (port metrics, 8080, of the manager container):
+# reconciliations and their errors, webhooks, its Go runtime. The same
+# selector and port as the chart's PodMonitor (monitoring.podMonitorEnabled,
+# left off in helmrelease.yaml so the release never needs the monitoring CRDs). No
+# NetworkPolicy selects the operator's pod (chart 0.29.2 renders none), so
+# Alloy reaches it from the nodes' host network.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: cloudnative-pg
+  namespace: cnpg-system
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cloudnative-pg
+      app.kubernetes.io/instance: cloudnative-pg
+  podMetricsEndpoints:
+    - port: metrics

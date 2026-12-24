@@ -1,0 +1,24 @@
+---
+# The CI runners' trust in git.<domain> (platform/ci-runners/README.md,
+# "Trust"): a certificate for Forgejo's name in mainbus-ci, never served,
+# whose Secret's ca.crt (mainbus-ca) the spawner, its init container, the
+# job pods and BuildKit mount, as the platform's other clients of
+# git.<domain> mount their own certificate's. Here, with Forgejo's, because
+# its name is Forgejo's; applied by forgejo-certificate, which ci-runners
+# waits for. Only ca.crt is ever mounted: nothing in mainbus-ci reads the
+# key. The spawner's Role creates Secrets and reads none, and the Jobs'
+# admission policy (platform/ci-runners/admission.yaml) lets a Job mount
+# this Secret's ca.crt alone, so no pod there gets the key.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: ci-runners-tls
+  namespace: mainbus-ci
+spec:
+  secretName: ci-runners-tls
+  dnsNames:
+    - ${forgejo_host}
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: mainbus-ca

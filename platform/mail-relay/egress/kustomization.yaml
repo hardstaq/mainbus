@@ -1,0 +1,10 @@
+---
+# The SMTP egress block (README.md, "SMTP egress"): mail leaves the
+# platform only through the Mail Relay. Its own Flux Kustomization
+# (mail-egress), after Calico's tiers, and not inside mail-relay, which
+# waits for the operator's upstream credential: the block applies from the
+# first mainbus up, whether the relay runs or not.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - smtp.yaml

@@ -1,0 +1,62 @@
+---
+# The buckets on S3 (ADR-0046, "The buckets"), from environment.yml and
+# group_vars. Fixed by the ADR, so vars, not defaults.
+aws_buckets_env: "{{ mainbus_environment }}"
+aws_buckets_account: "{{ mainbus_aws_account_id }}"
+# Both buckets in aws.backup_region (= backup_store.region), another country
+# than the cluster's region.
+aws_buckets_region: "{{ mainbus_aws_backup_region }}"
+# Object Lock on stage pre and prod (group_vars,
+# mainbus_backup_object_lock_required): set at creation, Compliance for
+# mainbus_backup_object_lock_days by default. A deleted or overwritten
+# backup stays a noncurrent version one day longer than its lock.
+aws_buckets_lock_required: "{{ mainbus_backup_object_lock_required | bool }}"
+aws_buckets_lock_days: "{{ mainbus_backup_object_lock_days | int }}"
+aws_buckets_noncurrent_days: "{{ mainbus_backup_object_lock_days | int + 1 }}"
+
+# Each bucket, what it is, and the kind that creates, converges and reads
+# it: Loki's with cluster_write, the backups' with backup_write. No other
+# kind may touch the backup bucket (cluster_write's policy denies it).
+aws_buckets_list:
+  - what: logs
+    bucket: "{{ mainbus_env.logs.bucket }}"
+    kind: cluster_write
+  - what: backup
+    bucket: "{{ mainbus_env.backup_store.bucket }}"
+    kind: backup_write
+aws_buckets_kinds: "{{ aws_buckets_list | map(attribute='kind') | list }}"
+
+# The typed keys the cluster holds for the buckets (typed_secrets.yml,
+# generated_secrets_required_typed): each an access key of its own IAM
+# user, never an operator's (tasks/check.yml asks STS whose it is).
+aws_buckets_typed:
+  - name: backup-store
+    file: backup/backup-store.sops.yaml
+    namespace: mainbus-backup
+  - name: logs-store
+    file: monitoring/logs-store.sops.yaml
+    namespace: mainbus-monitoring
+aws_buckets_secrets_dir: "{{ mainbus_data_dir }}/clusters/{{ mainbus_environment }}/secrets"
+aws_buckets_sts_identity: "{{ role_path }}/files/sts-identity.sh"
+aws_buckets_sts_endpoint: >-
+  {{ aws_buckets_endpoint_override if aws_buckets_endpoint_override | length > 0
+     else 'https://sts.' ~ aws_buckets_region ~ '.amazonaws.com' }}
+
+# The kinds whose two variables bin/mainbus did not set for this run (only
+# their presence is read).
+aws_buckets_missing_kinds: "{{ aws_buckets_kinds | mainbus_aws_buckets_missing_kinds }}"
+
+# One bucket (tasks/bucket.yml, tasks/read.yml; aws_buckets_item): what it
+# should be, what it is, what differs.
+aws_buckets_desired: >-
+  {{ aws_buckets_item.what | mainbus_aws_bucket_desired(aws_buckets_item.bucket, aws_buckets_env,
+                                                        aws_buckets_account, aws_buckets_region,
+                                                        aws_buckets_lock_required, aws_buckets_lock_days,
+                                                        aws_buckets_noncurrent_days) }}
+# The parts read: every one MainBus keeps (not Object Lock's on stage lab,
+# neither read nor written there as on hcloud; not the logs bucket's
+# versioning).
+aws_buckets_parts: >-
+  {{ ['versioning', 'lock', 'lifecycle', 'public_access', 'ownership', 'encryption', 'policy', 'tags']
+     | reject('in', aws_buckets_desired | dict2items | selectattr('value', 'none') | map(attribute='key') | list)
+     | list }}

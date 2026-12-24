@@ -1,0 +1,89 @@
+== authentik 2026.11.0, every blueprint of this checkout (17)
+ok   every blueprint applied (MainBus - Device code among them)
+ok   the provider kubernetes-device has the device code grant alone (['urn:ietf:params:oauth:grant-type:device_code']), kubelogin's kubernetes its two without it (['authorization_code', 'refresh_token'])
+ok   kubernetes-device: its access token (hence ID token) lives 24 hours, a code 10 minutes, no offline_access among its scopes (['email', 'openid', 'profile']); kubelogin keeps its 30-day refresh token
+ok   both authorize through mainbus-cluster-authorization, one consent stage, always_require (mainbus-cluster-authorization, ['mainbus-cluster-consent'], ['always_require'])
+ok   the default brand's device code flow is mainbus-device-code, for people signed in, and the brand keeps its branding ({'grants': ['urn:ietf:params:oauth:grant-type:device_code'], 'access_token_validity': 'hours=24', 'access_code_validity': 'minutes=10', 'scopes': ['email', 'openid', 'profile'], 'flow': 'mainbus-cluster-authorization', 'kubelogin_flow': 'mainbus-cluster-authorization', 'stages': ['mainbus-cluster-consent'], 'modes': ['always_require'], 'kubelogin_grants': ['authorization_code', 'refresh_token'], 'kubelogin_refresh_token_validity': 'days=30', 'device_flow': 'mainbus-device-code', 'authentication': 'require_authenticated', 'title': 'MainBus'})
+ok   a customer's developer dev1 and the operator op1, with passwords
+== The consent, every time, for a person signed in
+ok   [dev1, signed out, signs in] code 0, the complete URL: the sign-in, then the flow stops at the consent with the warning, and the token endpoint answers authorization_pending (400 authorization_pending)
+ok   [dev1, signed out, signs in] code 0: after the click, the ID token of kubernetes-device, no refresh token (GET /device 302 -> GET /flows/-/default/authentication/ 302 -> flow default-authentication-flow: ak-stage-identification -> flow default-authentication-flow: ak-stage-password -> flow default-authentication-flow: xak-flow-redirect -> GET /device 302 -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: ak-provider-oauth2-device-code-finish)
+ok   [dev1, signed in] code 1, the complete URL: no sign-in asked, the flow stops at the consent with the warning, and the token endpoint answers authorization_pending (400 authorization_pending)
+ok   [dev1, signed in] code 1: after the click, the ID token of kubernetes-device, no refresh token (GET /device 302 -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: ak-provider-oauth2-device-code-finish)
+ok   [dev1, signed in] code 2, the complete URL: no sign-in asked, the flow stops at the consent with the warning, and the token endpoint answers authorization_pending (400 authorization_pending)
+ok   [dev1, signed in] code 2: after the click, the ID token of kubernetes-device, no refresh token (GET /device 302 -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: ak-provider-oauth2-device-code-finish)
+ok   [dev1, signed in] code 3, the complete URL: no sign-in asked, the flow stops at the consent with the warning, and the token endpoint answers authorization_pending (400 authorization_pending)
+ok   [dev1, signed in] code 3: after the click, the ID token of kubernetes-device, no refresh token (GET /device 302 -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: ak-provider-oauth2-device-code-finish)
+ok   [dev1, signed in] code 4, the code typed at /device: no sign-in asked, the flow stops at the consent with the warning, and the token endpoint answers authorization_pending (400 authorization_pending)
+ok   [dev1, signed in] code 4: after the click, the ID token of kubernetes-device, no refresh token (GET /device 302 -> flow mainbus-device-code: ak-provider-oauth2-device-code -> flow mainbus-device-code: xak-flow-redirect -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: ak-provider-oauth2-device-code-finish)
+ok   offline_access asked for on kubernetes-device: an ID token, NO refresh token (scope 'openid profile email', keys ['access_token', 'expires_in', 'id_token', 'scope', 'token_type'])
+ok   the client kubernetes (kubelogin's) gets no device code (400 invalid_client)
+== A customer's developer, the complete URL
+ok   [dev1] the CLI shows the verification URL, the user code and the complete URL
+ok   [dev1] signed out, the complete URL: the sign-in flow, then the consent, with the warning
+ok   [dev1] 12 seconds at the consent, not clicked: the CLI still waits and has written nothing
+     GET /device 302 -> GET /flows/-/default/authentication/ 302 -> flow default-authentication-flow: ak-stage-identification -> flow default-authentication-flow: ak-stage-password -> flow default-authentication-flow: xak-flow-redirect -> GET /device 302 -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: ak-provider-oauth2-device-code-finish
+ok   [dev1] the click: the device code's finish stage
+ok   [dev1] the CLI wrote mainbus-devproof.kubeconfig in the current directory (exit 0)
+ok   [dev1] the file's mode is 0600
+ok   [dev1] its cluster is the administrator kubeconfig's server and CA, nothing of its client certificate
+ok   [dev1] the token: aud kubernetes-device, the application's own issuer
+ok   [dev1] the token: exp 24 hours after iat (86400 s)
+ok   [dev1] the token: groups ['customer-developers'], preferred_username dev1
+ok   [dev1] the CLI says who Kubernetes takes the person for (oidc:<sub>, oidc:<group>) and for how long
+     | Sign in to MainBus (devproof) from any browser, on any device:
+     | 
+     |   open      <authentik>/device
+     |   and type  <code>
+     | 
+     | or open this, which has the code in it:
+     | 
+     |   <authentik>/device?code=<code>
+     | 
+     | Kubernetes will know you as:
+     |   user    oidc:<sub> (dev1)
+     |   groups  oidc:customer-developers
+     | Valid until <time> (24 hours); not refreshed: run mainbus kubeconfig -e devproof again then.
+     | 
+     | Wrote <tmp>/work/mainbus-devproof.kubeconfig (mode 0600, the token is yours: keep it private).
+     |   KUBECONFIG=<tmp>/work/mainbus-devproof.kubeconfig kubectl auth whoami
+ok   [dev1] kubectl reads the file: its context, the server, the token (config view, offline)
+== No overwrite without --force
+ok   a second run without --force is refused before any sign-in, the file kept
+ok   --output naming the environment's administrator kubeconfig is refused, even with --force
+== The operator, the bare URL and the code typed, --force
+ok   [op1] the CLI shows the verification URL, the user code and the complete URL
+ok   [op1] signed out, the bare URL and the code typed: the sign-in flow, then the consent, with the warning
+ok   [op1] 12 seconds at the consent, not clicked: the CLI still waits and has written nothing
+     GET /device 302 -> GET /flows/-/default/authentication/ 302 -> flow default-authentication-flow: ak-stage-identification -> flow default-authentication-flow: ak-stage-password -> flow default-authentication-flow: xak-flow-redirect -> GET /device 302 -> flow mainbus-device-code: ak-provider-oauth2-device-code -> flow mainbus-device-code: xak-flow-redirect -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: ak-provider-oauth2-device-code-finish
+ok   [op1] the click: the device code's finish stage
+ok   [op1] --force replaced the file: the operator's token, groups ['mainbus-admins'], mode 0600
+== A customer without the environment repository: the binary alone, --domain
+ok   [dev1] the CLI shows the verification URL, the user code and the complete URL
+ok   [dev1] signed out, the complete URL: the sign-in flow, then the consent, with the warning
+ok   [dev1] 12 seconds at the consent, not clicked: the CLI still waits and has written nothing
+     GET /device 302 -> GET /flows/-/default/authentication/ 302 -> flow default-authentication-flow: ak-stage-identification -> flow default-authentication-flow: ak-stage-password -> flow default-authentication-flow: xak-flow-redirect -> GET /device 302 -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: ak-provider-oauth2-device-code-finish
+ok   [dev1] the click: the device code's finish stage
+ok   [dev1] --domain: the CLI shows the document's API server and its CA's SHA-256 before the sign-in, and again with the file
+ok   [dev1] a copy of the binary alone, --domain: it wrote mainbus-devproof.kubeconfig, mode 0600 (exit 0)
+ok   [dev1] its cluster is the UI document's server and CA (the PEM as certificate-authority-data)
+ok   [dev1] the token: the document's issuer, aud kubernetes-device, the groups claim
+ok   [dev1] the CLI says to run it again with --domain
+ok   [op1] the CLI shows the verification URL, the user code and the complete URL
+ok   [op1] signed out, the complete URL: the sign-in flow, then the consent, with the warning
+ok   [op1] 12 seconds at the consent, not clicked: the CLI still waits and has written nothing
+     GET /device 302 -> GET /flows/-/default/authentication/ 302 -> flow default-authentication-flow: ak-stage-identification -> flow default-authentication-flow: ak-stage-password -> flow default-authentication-flow: xak-flow-redirect -> GET /device 302 -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: ak-provider-oauth2-device-code-finish
+ok   [op1] the click: the device code's finish stage
+ok   [op1] --domain: the operator's token is refused after the sign-in, the file kept (exit 1)
+ok   a document whose issuer is another host: refused before any device code, the file kept
+== A code that expires before the sign-in
+ok   authentik answers expired_token; the CLI says so and writes nothing
+== kubelogin's grant, with the 24-hour tokens
+ok   kubelogin's sign-in passes the same consent, with the warning (GET /application/o/authorize/ 302 -> flow default-authentication-flow: ak-stage-identification -> flow default-authentication-flow: ak-stage-password -> flow default-authentication-flow: xak-flow-redirect -> GET /application/o/authorize/ 302 -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: xak-flow-redirect)
+ok   kubelogin's authorization code with PKCE at http://localhost:8000: an ID token of 24 hours and a refresh token (200)
+ok   the refresh token still gives a new ID token, 24 hours, the same groups (200)
+== The one-time revocation of the tokens of kubernetes (scripts/authentik_revoke_kubernetes_tokens.py)
+ok   it deletes the provider's refresh and access tokens ({'refresh_tokens': 2, 'access_tokens': 2, 'authorization_codes': 0})
+ok   kubelogin's latest refresh token is refused after it (400 invalid_grant)
+ok   run again it finds nothing ({'refresh_tokens': 0, 'access_tokens': 0, 'authorization_codes': 0})
+== all checks passed

@@ -1,0 +1,21 @@
+---
+# Reads the network's persistent definition (libvirt_network_existing) and
+# refuses one that is not this environment's: another environment's
+# metadata, or no metadata and not a network MainBus defined before the
+# metadata existed (libvirt_network_foreign in vars/main.yml). Run before
+# every define (network.yml), restart (pending.yml) and remove (env_teardown,
+# purge). A network that does not exist is nobody's: it passes.
+- name: Read the persistent definition of {{ mainbus_network.name }}
+  ansible.builtin.command:
+    cmd: "{{ libvirt_network_virsh }} net-dumpxml --inactive {{ mainbus_network.name }}"
+  register: libvirt_network_existing
+  changed_when: false
+  failed_when: >-
+    libvirt_network_existing.rc != 0
+    and 'Network not found' not in libvirt_network_existing.stderr
+
+- name: Check that this environment owns the network {{ mainbus_network.name }}
+  ansible.builtin.assert:
+    that: libvirt_network_foreign | length == 0
+    fail_msg: "{{ libvirt_network_foreign }}"
+    quiet: true

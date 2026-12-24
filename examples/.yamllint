@@ -1,0 +1,23 @@
+---
+# yamllint of an environment repository: the code repository's rules (its
+# .yamllint), without the paths only the code has.
+extends: default
+
+ignore: |
+  # Written by sops, not by hand (long ENC[...] values, its own indentation).
+  *.sops.yaml
+
+rules:
+  line-length:
+    max: 120
+  truthy:
+    allowed-values: ["true", "false"]
+    check-keys: false
+  comments:
+    min-spaces-from-content: 1
+  comments-indentation: false
+  braces:
+    max-spaces-inside: 1
+  octal-values:
+    forbid-implicit-octal: true
+    forbid-explicit-octal: true

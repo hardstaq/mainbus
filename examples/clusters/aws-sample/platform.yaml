@@ -1,0 +1,49 @@
+---
+# The code, a second Git source (ADR-0040): hardstaq/mainbus at the ref
+# environment.yml's code section names, which mainbus up publishes in the
+# ConfigMap mainbus-environment (mainbus_code_url, mainbus_code_ref). A
+# merge to this repository never moves it: an upgrade is a commit to
+# code.ref, applied at mainbus up. Read with its own deploy key, the Secret
+# mainbus-code (flux role). Only platform/ and layouts/ are fetched.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: mainbus
+  namespace: flux-system
+spec:
+  url: ${mainbus_code_url}
+  ref:
+    name: ${mainbus_code_ref}
+  secretRef:
+    name: mainbus-code
+  interval: 10m
+  ignore: |
+    /*
+    !/platform/
+    !/layouts/
+---
+# Every platform component, from the code's aws layout (ADR-0046); no VM
+# component: MainBus does not offer KubeVirt on aws (ADR-0046). Orphan: removing this file, or this
+# Kustomization, never deletes the platform it applied (its
+# Kustomizations, and through them the workloads and volumes).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: platform
+  namespace: flux-system
+spec:
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  path: ./layouts/aws
+  prune: true
+  deletionPolicy: Orphan
+  interval: 30m
+  retryInterval: 1m
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html), in
+    # the layout's Kustomizations: the environment's name in the secrets
+    # paths, the ingress address in Traefik's health check.
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

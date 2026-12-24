@@ -1,0 +1,101 @@
+---
+# The weekly tier of the etcd snapshots (ADR-0031: 7 daily and 4 weekly in
+# the lab; environment.yml backups.etcd). RKE2 keeps the daily ones itself
+# (etcd-s3-retention, a count, in the folder "daily" of the bucket "etcd");
+# it has no weekly tier. Every Sunday this copies the last day's snapshots,
+# server side through the gateway, into the folder "weekly", which RKE2
+# never prunes, and deletes weekly copies older than 7n - 2 days for n
+# weekly (the Flux variable backup_etcd_weekly_min_age; 26 days, so four
+# remain). Encrypted like everything else: it only talks to the gateway.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: etcd-weekly
+  namespace: mainbus-backup
+  labels:
+    app.kubernetes.io/name: etcd-weekly
+    app.kubernetes.io/part-of: backup
+  annotations:
+    # A copy and a prune by age of whole files: a re-run off Sunday also
+    # copies the daily snapshots of the last 36 h (extra weekly copies, pruned
+    # by the same age), never removes more than the scheduled run would. So a
+    # drill may run it again when its latest run failed during the drill
+    # (scripts/rerun-cronjobs.sh).
+    mainbus.hardstaq.com/rerun-safe: "true"
+spec:
+  # An hour after the daily snapshot at 02:00 (rke2_server's config.yaml).
+  schedule: "0 3 * * 0"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: etcd-weekly
+            app.kubernetes.io/part-of: backup
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: rclone
+              # Must match releases/<version>.yaml (backup.rclone.image).
+              # yamllint disable-line rule:line-length
+              image: docker.io/rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  rclone copy --max-age 36h --include 'etcd-snapshot-*' gateway:etcd/daily gateway:etcd/weekly
+                  rclone delete --min-age ${backup_etcd_weekly_min_age} gateway:etcd/weekly
+                  rclone lsl gateway:etcd/weekly
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: RCLONE_CONFIG_GATEWAY_TYPE
+                  value: s3
+                - name: RCLONE_CONFIG_GATEWAY_PROVIDER
+                  value: Rclone
+                - name: RCLONE_CONFIG_GATEWAY_ENDPOINT
+                  value: http://backup-gateway.mainbus-backup.svc:8080
+                - name: RCLONE_CONFIG_GATEWAY_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: backup-gateway
+                      key: access-key-id
+                - name: RCLONE_CONFIG_GATEWAY_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: backup-gateway
+                      key: secret-access-key
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: ${sizing_backup_etcd_weekly_rclone_requests_cpu:=10m}
+                  memory: ${sizing_backup_etcd_weekly_rclone_requests_memory:=32Mi}
+                limits:
+                  memory: ${sizing_backup_etcd_weekly_rclone_limits_memory:=128Mi}
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi

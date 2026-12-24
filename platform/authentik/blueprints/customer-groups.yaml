@@ -1,0 +1,111 @@
+---
+# The customer's groups (ADR-0024, ADR-0036): customer-developers
+# and customer-viewers, declared empty, and who may fill them.
+#
+# What the groups are for: Kubernetes (oidc:customer-developers gets the
+# built-in edit in the customer namespaces, oidc:customer-viewers view,
+# platform/customer-namespaces) and Grafana (both are Viewers,
+# platform/monitoring-metrics). Everybody also keeps mainbus-vpn-users, the
+# base group of every person (VPN, password manager, the leavers job).
+#
+# Declared in Git, empty, not superuser, no attributes, no parents, no
+# members: automation sets no membership (ADR-0027). The role customer-admin
+# (customer-admins.yaml) gets exactly two object permissions on each of the
+# two groups and on mainbus-vpn-users:
+# add_user_to_group and remove_user_from_group, so a customer admin can put
+# people in and take them out; and deliberately NOT change_group, so it can
+# neither rename the groups, nor set attributes or parents, nor delete them.
+# Neither group is superuser, so authentik's enable_group_superuser check
+# (authentik/core/api/groups.py) never applies to them.
+#
+# How a blueprint gives a role an object permission, read in authentik
+# 2026.8.4 (authentik/blueprints/v1/common.py, BlueprintEntryPermission;
+# importer.py, Importer._apply_permissions): an entry has a "permissions" list
+# beside "attrs", each item a permission (the object's own model;
+# schema.json lists bare codenames, but write app_label.codename: the bare
+# codename fails the whole blueprint) and a role or a user; after the entry is
+# saved the importer calls Role.assign_perms(permission, obj=<the object>). The
+# role is a primary key, so !Find (the role is in another file, !KeyOf does not
+# cross files): a role that is not found is None and the importer skips the
+# item without an error. That is why this blueprint applies
+# MainBus - Customer admins first, like every blueprint that needs an object
+# of another file (discovery order is not guaranteed). Only adds: a
+# permission deleted from this file stays on the object until it is removed
+# in the admin interface (Directory, Groups, the group, Permissions), exactly
+# like a role's global permissions (README.md, "The customer's administrators").
+#
+# The member rights are enough for authentik's own checks: the group's
+# add_user and remove_user actions ask for add_user_to_group and
+# remove_user_from_group (authentik/core/api/groups.py), the role holds
+# view_group and view_user globally (customer-admins.yaml), and a group
+# change (PATCH, rename, parents, attributes) asks for change_group, which the
+# role does not hold on these groups.
+#
+# A hand-made group already called customer-developers or customer-viewers
+# is adopted by this blueprint, with its members and whatever rights it has
+# (identifiers: name): look for one before the release and rename or delete it
+# (platform/authentik/README.md, "The customer's groups").
+version: 1
+metadata:
+  name: MainBus - Customer groups
+  labels:
+    blueprints.goauthentik.io/description: >-
+      The groups customer-developers and customer-viewers, empty, and the
+      member rights of the customer-admin role on them and on
+      mainbus-vpn-users. Managed in Git (platform/authentik/blueprints);
+      changes made in the UI are reverted, added permissions excepted.
+entries:
+  # The role these permissions go to is declared in customer-admins.yaml.
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: MainBus - Customer admins
+      required: true
+
+  # Everybody with the VPN: the base group of every person, so also of the
+  # customer's developers and viewers. Declared in groups.yaml; this entry
+  # restates its one attribute to hang the customer-admin role's member
+  # rights on it (customer admins may add and remove people).
+  # The group's name, members, parents and attributes stay the operator's; the
+  # role gets no change_group, so a customer admin cannot rename it, set an
+  # attribute or make it a child of another group.
+  - model: authentik_core.group
+    state: present
+    identifiers:
+      name: mainbus-vpn-users
+    attrs:
+      is_superuser: false
+    permissions:
+      - permission: authentik_core.add_user_to_group
+        role: !Find [authentik_rbac.role, [name, customer-admin]]
+      - permission: authentik_core.remove_user_from_group
+        role: !Find [authentik_rbac.role, [name, customer-admin]]
+
+  # People who build and deploy: Kubernetes' built-in edit in the customer
+  # namespaces (view where a namespace is "developers read only"), Grafana
+  # Viewer with Explore.
+  - model: authentik_core.group
+    state: present
+    identifiers:
+      name: customer-developers
+    attrs:
+      is_superuser: false
+    permissions:
+      - permission: authentik_core.add_user_to_group
+        role: !Find [authentik_rbac.role, [name, customer-admin]]
+      - permission: authentik_core.remove_user_from_group
+        role: !Find [authentik_rbac.role, [name, customer-admin]]
+
+  # People who only look: view in the customer namespaces, Grafana Viewer
+  # with Explore.
+  - model: authentik_core.group
+    state: present
+    identifiers:
+      name: customer-viewers
+    attrs:
+      is_superuser: false
+    permissions:
+      - permission: authentik_core.add_user_to_group
+        role: !Find [authentik_rbac.role, [name, customer-admin]]
+      - permission: authentik_core.remove_user_from_group
+        role: !Find [authentik_rbac.role, [name, customer-admin]]

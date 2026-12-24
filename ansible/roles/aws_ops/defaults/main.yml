@@ -1,0 +1,19 @@
+---
+# mainbus status, drift, failover and aws-smoke on aws (ADR-0046; https://docs.hardstaq.com/mainbus/aws.html).
+# Each is a tasks file of this role (tasks_from: status, drift, failover,
+# smoke), run by its playbook. The tests (tests/aws_ops) set the endpoint and
+# the waits.
+
+# mainbus failover [node]: the node to move the VPN address to; empty, the
+# first running node of the inventory that does not hold it.
+aws_ops_failover_to: "{{ mainbus_failover_to | default('') }}"
+
+# CloudFormation's drift detection: up to 5 minutes.
+aws_ops_poll_retries: 60
+aws_ops_poll_delay: 5
+
+# mainbus status: how many of CloudTrail's last events that touch the
+# environment it shows, out of how many it reads (event history, 90 days,
+# free).
+aws_ops_events_shown: 10
+aws_ops_events_read: 50

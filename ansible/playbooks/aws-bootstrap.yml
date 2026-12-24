@@ -1,0 +1,15 @@
+---
+# `mainbus aws-bootstrap -e <env>` (ADR-0046, "Credentials"; https://docs.hardstaq.com/mainbus/aws.html):
+# renders the bootstrap stack's CloudFormation template (the IAM users of
+# every credential kind, their policies, the nodes' role) into
+# environments/<env>/aws/bootstrap.yaml of the environment repository, for
+# the account's administrator to deploy by hand. No credential and no call to AWS.
+- name: AWS, the bootstrap stack's template
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  roles:
+    - aws_bootstrap

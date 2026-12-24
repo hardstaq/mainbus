@@ -1,0 +1,25 @@
+---
+# One run of roles/object_store (tasks_from: object_store_tasks, check, main,
+# logs_bucket_facts or logs_bucket_delete) against the stub store of test_object_store.py, its judgement
+# written to object_store_result as JSON. Run by test_object_store.py with
+# the hcloud sample's inventory and the stub's endpoint and keys as extra
+# vars.
+- name: The buckets against the stub store
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Run the role
+      ansible.builtin.include_role:
+        name: object_store
+        tasks_from: "{{ object_store_tasks }}"
+
+    - name: Write what it judged
+      ansible.builtin.copy:
+        dest: "{{ object_store_result }}"
+        content: >-
+          {{ {'problems': object_store_problems | default([]), 'logs': object_store_logs_state | default({}),
+              'seen': object_store_seen | default({}),
+              'lock': object_store_lock_state | default({}),
+              'lock_required': object_store_lock_required | default(mainbus_backup_object_lock_required) | bool}
+             | to_json }}
+        mode: "0600"

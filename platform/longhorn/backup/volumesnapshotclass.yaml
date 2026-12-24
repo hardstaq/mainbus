@@ -1,0 +1,45 @@
+---
+# The cluster's only VolumeSnapshotClass (ADR-0045, point 2):
+# customers snapshot their claims with a VolumeSnapshot in their own
+# namespace and restore with a claim's dataSource; KubeVirt's
+# VirtualMachineSnapshot of a VM disk uses it too. README.md, "Snapshots
+# (VolumeSnapshots)".
+#
+# type bak: each VolumeSnapshot becomes a Longhorn snapshot, then a Longhorn
+# backup of it to the backup target, through the encrypting gateway into the
+# backup store, like the nightly backups. Its cost: the upload's time (about
+# 1.6 MB/s per volume through the gateway, https://docs.hardstaq.com/mainbus/backups.html) and store space
+# (only blocks not already in the store are sent, the first backup of a
+# volume sends all of it); it lives until its VolumeSnapshot is deleted
+# (deletionPolicy Delete deletes the backup too), outside the RecurringJobs'
+# retain. Its local snapshot is removed once the backup completes
+# (autoCleanupSnapshotAfterOnDemandBackupCompleted, ../helmrelease.yaml), so
+# it takes no node disk, and it survives a lost volume or a lost cluster.
+# type snap, not offered: a Longhorn snapshot
+# kept inside the volume's replicas, instant and free of traffic, but on the
+# node data disks the platform shares (each one pins the blocks changed after
+# it, times the replica count, up to 250 per volume) and lost with the volume
+# or the cluster. type bi (backing images) is for VM images, not offered.
+#
+# Source: Longhorn 1.12.2's documentation, "CSI VolumeSnapshot Associated
+# with Longhorn Backup" (type bak, deletionPolicy Delete, the handle
+# bak://<volume>/<backup> for an existing backup) and "CSI VolumeSnapshot
+# Associated with Longhorn Snapshot" (type snap):
+# https://longhorn.io/docs/1.12.2/snapshots-and-backups/csi-snapshot-support/csi-volume-snapshot-associated-with-longhorn-backup/
+# https://longhorn.io/docs/1.12.2/snapshots-and-backups/csi-snapshot-support/csi-volume-snapshot-associated-with-longhorn-snapshot/
+# No backupMode: Longhorn's default, incremental.
+#
+# The CRD and the snapshot-controller are RKE2's (rke2-snapshot-controller),
+# present before Flux. Applied by longhorn-backup, never by longhorn, so that
+# a missing kind can never hold the Kustomization most of the platform waits
+# for.
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: longhorn-offsite
+  annotations:
+    snapshot.storage.kubernetes.io/is-default-class: "true"
+driver: driver.longhorn.io
+deletionPolicy: Delete
+parameters:
+  type: bak

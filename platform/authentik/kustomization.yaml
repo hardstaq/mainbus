@@ -1,0 +1,67 @@
+---
+# authentik (ADR-0008): authentik, server and worker, on the platform database. The namespace is
+# in platform/namespaces, shared with authentik-secrets; the secrets are per
+# environment, in clusters/<env>/secrets/authentik. See README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - helmrepository.yaml
+  - helmrelease.yaml
+  # The branding files (README.md in branding/): a nested kustomization, not a
+  # second generator below, since every file of a generator is read as a blueprint.
+  - branding
+# authentik's configuration as code: blueprints, mounted into the worker from
+# this ConfigMap (blueprints.configMaps in the HelmRelease). One file per
+# concern; authentik discovers every key ending in .yaml. A fixed name, since
+# the HelmRelease refers to it; the worker picks up changes by itself.
+configMapGenerator:
+  - name: authentik-blueprints
+    namespace: mainbus-authentik
+    files:
+      - blueprints/groups.yaml
+      # >>> Customer layer (ADR-0024): the customer-admin role and its group,
+      # the customer's groups, and the profile scope that keeps mainbus-* groups
+      # to the operator >>>
+      - blueprints/customer-admins.yaml
+      - blueprints/customer-groups.yaml
+      - blueprints/claims.yaml
+      # <<< Customer layer <<<
+      - blueprints/grafana.yaml
+      # >>> Cluster access through authentik (ADR-0017, platform/cluster-access) >>>
+      - blueprints/kubernetes.yaml
+      # The device code flow of mainbus kubeconfig.
+      - blueprints/device-code.yaml
+      # <<< Cluster access <<<
+      # >>> Cluster UI (platform/headlamp) >>>
+      - blueprints/headlamp.yaml
+      # <<< Cluster UI <<<
+      # >>> Forgejo sign-in through authentik (platform/forgejo) >>>
+      - blueprints/forgejo.yaml
+      # <<< Forgejo sign-in <<<
+      # >>> VPN (wg-portal, ADR-0026) >>>
+      - blueprints/wg-portal.yaml
+      # <<< VPN <<<
+      # >>> Password manager (ADR-0007, platform/vaultwarden): its only sign-in >>>
+      - blueprints/vaultwarden.yaml
+      # <<< Password manager <<<
+      # >>> MainBus UI (platform/mainbus-ui) >>>
+      - blueprints/mainbus-ui.yaml
+      # <<< MainBus UI <<<
+      # >>> VPN leavers (platform/vpn-leavers): the job's API token >>>
+      - blueprints/vpn-leavers.yaml
+      # <<< VPN leavers <<<
+      # >>> Tenant settings (support/): the Job's API token >>>
+      - blueprints/tenant-settings.yaml
+      # <<< Tenant settings <<<
+      # >>> Mail (ADR-0018): recovery and first passwords by email >>>
+      - blueprints/recovery.yaml
+      # <<< Mail <<<
+      # >>> Invariant alerts to Alertmanager (https://docs.hardstaq.com/mainbus/alerts.html) >>>
+      - blueprints/authentik-alerts.yaml
+      # <<< Invariant alerts <<<
+      # >>> The email address checks of an earlier version: what they made is
+      # removed (state: absent) >>>
+      - blueprints/user-email.yaml
+      # <<< User email <<<
+generatorOptions:
+  disableNameSuffixHash: true

@@ -1,0 +1,23 @@
+---
+# Waits for the change set aws_reserve_change_set to be made, then judges
+# it (aws_reserve_changes): empty, failed, its lines, and the replacements
+# of guarded resources apply refuses.
+- name: Wait for the change set {{ aws_reserve_change_set }}
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: cloudformation
+    action: DescribeChangeSet
+    params:
+      StackName: "{{ aws_reserve_stack }}"
+      ChangeSetName: "{{ aws_reserve_change_set }}"
+    paginate: true
+  register: aws_reserve_change_set_described
+  until: aws_reserve_change_set_described.result.Status | default('') not in ['CREATE_PENDING', 'CREATE_IN_PROGRESS']
+  retries: "{{ aws_reserve_poll_retries }}"
+  delay: "{{ aws_reserve_poll_delay }}"
+
+- name: What the change set would do
+  ansible.builtin.set_fact:
+    aws_reserve_changes: >-
+      {{ aws_reserve_change_set_described.result
+         | aws_reserve_changes(aws_reserve_guarded, aws_reserve_allow_replace | bool) }}

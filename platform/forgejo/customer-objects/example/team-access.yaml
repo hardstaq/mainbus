@@ -1,0 +1,35 @@
+---
+# Who works in the namespace besides its administrators: the authentik group
+# customer-developers (Kubernetes' built-in edit) and customer-viewers (view,
+# which shows no Secrets and allows no exec). The bindings' names carry the
+# role, because a RoleBinding's roleRef cannot change. To keep developers out
+# of this namespace, the operator commits this file without the first
+# binding; MainBus never rewrites it. The Job's backfill adds this file, from
+# this one, to namespaces made before it existed (bootstrap.sh).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: customer-developers-edit
+  namespace: c-example
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: oidc:customer-developers
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: edit
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: customer-viewers-view
+  namespace: c-example
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: oidc:customer-viewers
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view

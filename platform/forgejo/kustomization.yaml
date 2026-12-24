@@ -1,0 +1,14 @@
+---
+# Git hosting, CI and the registry (ADR-0006): one Forgejo. The namespace is in
+# platform/namespaces, shared with forgejo-secrets; the secrets are per
+# environment, in clusters/<env>/secrets/forgejo. See README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ocirepository.yaml
+  - limits.yaml
+  - helmrelease.yaml
+  # The bound on Git requests in flight (README.md, "Git in flight").
+  - git-limit.yaml
+  # The logo and icons, the ConfigMap forgejo-branding (branding/README.md).
+  - branding

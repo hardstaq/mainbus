@@ -1,0 +1,272 @@
+---
+# The PITR drill
+# (https://docs.hardstaq.com/mainbus/drills.html#pitr-the-platform-database-to-a-point-in-time),
+# on the workstation through the API: marker rows in a scratch database on the platform database, a target time T
+# between them, the WAL with all of them archived, then a NEW Cluster
+# recovered from the archive in the backup store to T (recoveryTarget.targetTime,
+# CloudNativePG 1.30 "Recovery"; the plugin's externalClusters stanza,
+# plugin-barman-cloud "Restoring a Cluster"). Rows before T must be there,
+# rows after it must not. The live cluster is only read and written to
+# through SQL; the recovered copy never archives. The scratch database and
+# the copy are removed afterwards, whatever happened.
+
+- name: Read the cluster's id (the platform database's server name in the archive)
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} -n flux-system get configmap mainbus-environment
+      -o jsonpath={.data.backup_cluster_id}
+  register: release_drill_cluster_id_cmd
+  changed_when: false
+
+- name: Check the cluster's id
+  ansible.builtin.assert:
+    that: release_drill_cluster_id_problems | length == 0
+    fail_msg: "{{ release_drill_cluster_id_problems | join('; ') }}"
+    quiet: true
+
+- name: Read the platform database
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} -n {{ release_drill_cnpg_namespace }}
+      get clusters.postgresql.cnpg.io {{ release_drill_cnpg_name }} -o json
+  register: release_drill_cnpg_cmd
+  changed_when: false
+  failed_when: false
+
+- name: Check that the platform database is Ready and archiving
+  ansible.builtin.assert:
+    that: release_drill_pitr_source_problems | length == 0
+    fail_msg: "Not drilling: {{ release_drill_pitr_source_problems | join('; ') }}"
+    success_msg: >-
+      {{ release_drill_cnpg_ref }} Ready and archiving as {{ release_drill_pitr_server }},
+      primary {{ release_drill_cnpg_primary }}.
+
+# By the drill's label only: never an object of the platform.
+- name: Remove what an earlier PITR drill left
+  ansible.builtin.include_tasks: pitr_cleanup.yml
+
+- name: Read the archive's recovery window
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} -n {{ release_drill_cnpg_namespace }}
+      get objectstores.barmancloud.cnpg.io backup -o json
+  register: release_drill_objectstore_cmd
+  changed_when: false
+
+- name: Run the drill, then clean up
+  block:
+    # Recovery starts from a base backup completed before the target. A
+    # fresh install has one (platform-daily is immediate); otherwise take one.
+    - name: Take a base backup, the archive has none for {{ release_drill_pitr_server }}
+      when: release_drill_pitr_needs_backup | bool
+      block:
+        - name: Create the base backup
+          ansible.builtin.command:
+            cmd: >-
+              {{ release_drill_kubectl }} apply --server-side
+              --field-manager={{ release_drill_field_manager }} -f -
+            stdin: "{{ release_drill_manifest | to_json }}"
+          vars:
+            release_drill_manifest:
+              apiVersion: postgresql.cnpg.io/v1
+              kind: Backup
+              metadata:
+                name: "{{ release_drill_pitr_cluster }}-base-{{ release_drill_id }}"
+                namespace: "{{ release_drill_cnpg_namespace }}"
+                labels: {mainbus.hardstaq.com/drill: pitr}
+              spec:
+                cluster: {name: "{{ release_drill_cnpg_name }}"}
+                method: plugin
+                pluginConfiguration: {name: barman-cloud.cloudnative-pg.io}
+          changed_when: true
+
+        - name: Wait for the base backup to complete
+          ansible.builtin.command:
+            cmd: >-
+              {{ release_drill_kubectl }} -n {{ release_drill_cnpg_namespace }}
+              wait backups.postgresql.cnpg.io/{{ release_drill_pitr_cluster }}-base-{{ release_drill_id }}
+              --for=jsonpath={.status.phase}=completed --timeout={{ release_drill_pitr_backup_timeout }}s
+          changed_when: false
+
+    - name: Create the scratch database {{ release_drill_pitr_database }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ release_drill_kubectl }} apply --server-side
+          --field-manager={{ release_drill_field_manager }} -f -
+        stdin: "{{ release_drill_manifest | to_json }}"
+      vars:
+        release_drill_manifest:
+          apiVersion: postgresql.cnpg.io/v1
+          kind: Database
+          metadata:
+            name: "{{ release_drill_pitr_database_object }}"
+            namespace: "{{ release_drill_cnpg_namespace }}"
+            labels: {mainbus.hardstaq.com/drill: pitr}
+          spec:
+            cluster: {name: "{{ release_drill_cnpg_name }}"}
+            name: "{{ release_drill_pitr_database }}"
+            owner: postgres
+            ensure: present
+            # Removing the object drops the database (the cleanup).
+            databaseReclaimPolicy: delete
+      changed_when: true
+
+    - name: Wait for the scratch database
+      ansible.builtin.command:
+        cmd: >-
+          {{ release_drill_kubectl }} -n {{ release_drill_cnpg_namespace }}
+          wait databases.postgresql.cnpg.io/{{ release_drill_pitr_database_object }}
+          --for=jsonpath={.status.applied}=true --timeout=300s
+      changed_when: false
+
+    # One session, each statement its own transaction: rows 1..N, a pause,
+    # T read from the database server's own clock (no workstation clock
+    # skew), a pause, rows 101..100+N, then the segment closed for archiving.
+    # Recovery stops at the first commit after T, which the rows after it
+    # provide: without one it would fail (CloudNativePG 1.30, "Recovery").
+    - name: Write the marker rows around the target time
+      ansible.builtin.command:
+        argv: >-
+          {{ release_drill_kubectl.split()
+             + ['-n', release_drill_cnpg_namespace, 'exec', release_drill_cnpg_primary, '-c', 'postgres', '--',
+                'psql', '-qAt', '-v', 'ON_ERROR_STOP=1', '-d', release_drill_pitr_database]
+             + release_drill_pitr_mark_args }}
+      register: release_drill_pitr_mark_cmd
+      changed_when: true
+      failed_when: false
+
+    - name: Check the marker rows and the target time
+      ansible.builtin.assert:
+        that: release_drill_pitr_mark_problems | length == 0
+        fail_msg: "{{ release_drill_pitr_mark_problems | join('; ') }}"
+        success_msg: >-
+          Rows {{ release_drill_pitr_before_seqs | join(',') }} before and
+          {{ release_drill_pitr_after_seqs | join(',') }} after the target time
+          {{ release_drill_pitr_target_time }}; segment {{ release_drill_pitr_switched_wal }} closed.
+
+    - name: Wait until the closed segment is archived, {{ release_drill_pitr_switched_wal }}
+      ansible.builtin.command:
+        argv: >-
+          {{ release_drill_kubectl.split()
+             + ['-n', release_drill_cnpg_namespace, 'exec', release_drill_cnpg_primary, '-c', 'postgres', '--',
+                'psql', '-qAt', '-d', 'postgres', '-c',
+                "select coalesce(last_archived_wal, '') from pg_stat_archiver"] }}
+      register: release_drill_pitr_archiver_cmd
+      until: release_drill_pitr_archived | bool
+      retries: "{{ (release_drill_pitr_archive_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      changed_when: false
+      failed_when: not release_drill_pitr_archived | bool
+
+    # The copy's sizes are the environment's Flux variables (db_volume,
+    # db_memory, ...) and its sizing overrides (sizing_db_*, ADR-0044, each
+    # its default when the ConfigMap has no key): the script substitutes
+    # them from this ConfigMap as Flux does (scripts/flux_subst.py).
+    - name: Read the environment's Flux values
+      ansible.builtin.command:
+        cmd: "{{ release_drill_kubectl }} -n flux-system get configmap mainbus-environment -o json"
+      register: release_drill_flux_values
+      changed_when: false
+
+    - name: Print the recovered copy's Cluster
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -I
+          - "{{ playbook_dir }}/../../scripts/backup-restore.py"
+          - drill-pitr
+          - --from
+          - "{{ release_drill_pitr_server }}"
+          - --target-time
+          - "{{ release_drill_pitr_target_time }}"
+          - --name
+          - "{{ release_drill_pitr_cluster }}"
+          - --flux-values
+          - "-"
+        stdin: "{{ release_drill_flux_values.stdout }}"
+      register: release_drill_pitr_manifest
+      changed_when: false
+
+    - name: Create the recovered copy, to {{ release_drill_pitr_target_time }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ release_drill_kubectl }} apply --server-side
+          --field-manager={{ release_drill_field_manager }} -f -
+        stdin: "{{ release_drill_pitr_manifest.stdout }}"
+      register: release_drill_pitr_created
+      changed_when: true
+
+    - name: Note when the recovery started
+      ansible.builtin.set_fact:
+        release_drill_pitr_recovery_started: "{{ now().timestamp() | int }}"
+
+    - name: Wait for the recovered copy to be Ready
+      ansible.builtin.command:
+        cmd: >-
+          {{ release_drill_kubectl }} -n {{ release_drill_cnpg_namespace }}
+          wait clusters.postgresql.cnpg.io/{{ release_drill_pitr_cluster }}
+          --for=condition=Ready --timeout={{ release_drill_pitr_ready_timeout }}s
+      changed_when: false
+
+    - name: Note how long the recovery took
+      ansible.builtin.set_fact:
+        release_drill_pitr_recovery_seconds: >-
+          {{ now().timestamp() | int - release_drill_pitr_recovery_started | int }}
+
+    - name: Read the recovered copy's primary
+      ansible.builtin.command:
+        cmd: >-
+          {{ release_drill_kubectl }} -n {{ release_drill_cnpg_namespace }}
+          get clusters.postgresql.cnpg.io {{ release_drill_pitr_cluster }}
+          -o jsonpath={.status.currentPrimary}
+      register: release_drill_pitr_copy_primary
+      changed_when: false
+
+    - name: Read the marker rows of the recovered copy
+      ansible.builtin.command:
+        argv: >-
+          {{ release_drill_kubectl.split()
+             + ['-n', release_drill_cnpg_namespace, 'exec', release_drill_pitr_copy_primary.stdout | trim,
+                '-c', 'postgres', '--', 'psql', '-qAt', '-d', release_drill_pitr_database,
+                '-c', 'select seq from drill_marker order by seq'] }}
+      register: release_drill_pitr_rows_cmd
+      changed_when: false
+      failed_when: false
+
+    - name: Check that the copy holds the rows before the target time and none after
+      ansible.builtin.assert:
+        that: release_drill_pitr_problems | length == 0
+        fail_msg: "PITR drill FAILED: {{ release_drill_pitr_problems | join('; ') }}"
+        success_msg: >-
+          PITR drill passed: recovered to {{ release_drill_pitr_target_time }} in
+          {{ release_drill_pitr_recovery_seconds }} s; rows {{ release_drill_pitr_restored_seqs | join(',') }}
+          back, none of {{ release_drill_pitr_after_seqs | join(',') }}.
+
+    - name: Note that the PITR drill passed
+      ansible.builtin.set_fact:
+        release_drill_pitr_passed: true
+
+  rescue:
+    - name: Read what the recovered copy says
+      ansible.builtin.command:
+        cmd: >-
+          {{ release_drill_kubectl }} -n {{ release_drill_cnpg_namespace }}
+          get clusters.postgresql.cnpg.io,pods,jobs -l cnpg.io/cluster={{ release_drill_pitr_cluster }}
+          -o wide
+      register: release_drill_pitr_debug
+      changed_when: false
+      failed_when: false
+
+    - name: Stop with what failed
+      ansible.builtin.fail:
+        msg: >-
+          PITR drill FAILED at "{{ ansible_failed_task.name | default('?') }}":
+          {{ ansible_failed_result.msg | default(ansible_failed_result.stderr | default('')) | truncate(600) }}
+          The recovered copy: {{ release_drill_pitr_debug.stdout | default('') }}
+          {{ 'Kept for a look (--keep); remove it with mainbus drill --drill pitr, which removes leftovers first.'
+             if release_drill_keep | default(false) | bool else '' }}
+
+  always:
+    - name: Remove the recovered copy and the scratch database
+      ansible.builtin.include_tasks: pitr_cleanup.yml
+      when: not (release_drill_keep | default(false) | bool) or (release_drill_pitr_passed | default(false) | bool)

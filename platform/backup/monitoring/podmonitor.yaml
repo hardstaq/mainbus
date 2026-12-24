@@ -1,0 +1,22 @@
+---
+# rclone's transfer counters (rclone_bytes_transferred_total,
+# rclone_files_transferred_total, rclone_errors_total and the rest) from
+# --metrics-addr :9250, the container port metrics of each gateway pod
+# (../deployment.yaml). No authentication: counters only, no object names,
+# no keys. No NetworkPolicy selects the gateway, so Alloy reaches it from
+# the nodes' host network. Prometheus names the job
+# mainbus-backup/backup-gateway (the dashboard backup.json reads it).
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: backup-gateway
+  namespace: mainbus-backup
+  labels:
+    app.kubernetes.io/part-of: backup
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backup-gateway
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics

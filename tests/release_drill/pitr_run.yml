@@ -1,0 +1,98 @@
+---
+# Runs the PITR drill's tasks (ansible/roles/release_drill/tasks/pitr.yml)
+# with a stub kubectl that answers as the lab did: the order of what it
+# asks and applies, the manifests it applies (from
+# scripts/backup-restore.py drill-pitr), that it changes the live
+# the platform database only through SQL in its scratch database, deletes only by the
+# drill's label, and cleans up also when the drill fails. Three cases: the
+# drill passes; the copy holds a row written after T (it fails, cleanup
+# still runs); the archive has no base backup yet (it takes one first).
+# Run by `mainbus test`; needs no cluster.
+- name: The PITR drill with a stub kubectl
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    calls: "{{ stub_dir }}/calls"
+    applied: "{{ stub_dir }}/applied"
+    # Trimmed from a real Cluster.
+    cluster_json: >-
+      {"spec": {"instances": 3}, "status": {"currentPrimary": "platform-2", "conditions":
+      [{"type": "Ready", "status": "True"}, {"type": "ContinuousArchiving", "status": "True"}]}}
+    window_json: >-
+      {"status": {"serverRecoveryWindow": {"platform-c0692b17": {"firstRecoverabilityPoint":
+      "2026-11-06T05:57:25Z", "lastSuccessfulBackupTime": "2026-11-06T05:57:25Z"}}}}
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-drill-test-
+      register: stub_tmp
+
+    # STUB_ROWS: what the recovered copy holds; STUB_WINDOW: the ObjectStore.
+    - name: Write the stub kubectl
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/kubectl"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          printf '%s\n' "$*" >> "{{ calls }}"
+          case "$*" in
+            "apply "*|*" apply "*)
+              { cat; echo; echo "#---"; } >> "{{ applied }}"; echo "applied" ;;
+            *"get configmap mainbus-environment -o json")
+              echo '{"data": {"backup_cluster_id": "c0692b17", "db_volume": "7Gi", "db_wal_volume": "3Gi",
+                     "db_memory": "1536Mi", "db_shared_buffers": "384MB",
+                     "db_effective_cache_size": "768MB", "sizing_db_postgres_requests_cpu": "750m"}}' ;;
+            *"get configmap mainbus-environment"*) printf c0692b17 ;;
+            *"get clusters.postgresql.cnpg.io platform -o json"*) echo '{{ cluster_json }}' ;;
+            *"get objectstores.barmancloud.cnpg.io backup -o json"*) cat "{{ stub_dir }}/window.json" ;;
+            *" delete "*) echo 'No resources found' ;;
+            *"get pvc -l cnpg.io/cluster=drill-pitr -o jsonpath"*) printf 'pvc-11111111 pvc-22222222' ;;
+            *"get pvc -l cnpg.io/cluster=drill-pitr -o name"*) ;;
+            *"longhorn-system get volumes.longhorn.io,engines.longhorn.io,replicas.longhorn.io"*)
+              case "$*" in *"longhornvolume in (pvc-11111111,pvc-22222222) -o name"*) ;; *) exit 9 ;; esac ;;
+            *" wait "*) echo "condition met" ;;
+            *"exec platform-2 "*"pg_database"*) echo 0 ;;
+            *"exec platform-2 "*"pg_stat_archiver"*) echo 00000001000000000000001A ;;
+            *"exec platform-2 "*"-d drillpitr "*"create table drill_marker"*)
+              printf '\nT=2026-11-06T10:15:02.123456Z\n\nWAL=00000001000000000000001A\n' ;;
+            *"get clusters.postgresql.cnpg.io drill-pitr -o jsonpath"*) printf drill-pitr-1 ;;
+            *"get clusters.postgresql.cnpg.io,pods,jobs -l cnpg.io/cluster=drill-pitr"*) echo "No resources found" ;;
+            *"exec drill-pitr-1 "*"select seq from drill_marker"*) cat "{{ stub_dir }}/rows" ;;
+            *) echo "stub kubectl: unexpected $*" >&2; exit 9 ;;
+          esac
+
+    - name: Run the three cases
+      ansible.builtin.include_tasks: pitr_case.yml
+      loop:
+        - {name: passes, rows: "1\n2\n3\n", window: "{{ window_json }}", fails: false, backup: false}
+        - {name: a row after T, rows: "1\n2\n3\n101\n", window: "{{ window_json }}", fails: true, backup: false}
+        - {name: no base backup, rows: "1\n2\n3\n", window: '{"status": {}}', fails: false, backup: true}
+      loop_control:
+        loop_var: case
+        label: "{{ case.name }}"
+
+    # A sizing override in the ConfigMap (ADR-0044) reaches the copy as it
+    # reaches the live Cluster: once platform/db/cluster.yaml reads
+    # ${sizing_db_postgres_requests_cpu:=...}, the stub's 750m; until then
+    # the literal of cluster.yaml (scripts/flux_subst.py).
+    - name: Check the copy's CPU request is the environment's sizing
+      ansible.builtin.assert:
+        that: >-
+          copy_applied.spec.resources.requests.cpu | string
+          == ('750m' if code_cpu is search('sizing_db_postgres_requests_cpu') else code_cpu)
+        fail_msg: "{{ copy_applied.spec.resources | default({}) | to_json }} (cluster.yaml: {{ code_cpu }})"
+        quiet: true
+      vars:
+        code_cpu: >-
+          {{ (lookup('ansible.builtin.file', playbook_dir ~ '/../../platform/db/cluster.yaml')
+              | from_yaml).spec.resources.requests.cpu | string }}
+        copy_applied: >-
+          {{ lookup('ansible.builtin.file', applied).split('#---') | map('trim') | select | map('from_yaml')
+             | selectattr('kind', 'equalto', 'Cluster') | first | default({}) }}
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

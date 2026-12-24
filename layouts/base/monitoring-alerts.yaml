@@ -1,0 +1,30 @@
+---
+# MainBus's own alerts (https://docs.hardstaq.com/mainbus/alerts.html): its PrometheusRule and
+# Alertmanager's egress NetworkPolicy. After monitoring-metrics, which installs
+# the Prometheus Operator CRDs and runs Alertmanager.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: monitoring-alerts
+  namespace: flux-system
+spec:
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/monitoring-alerts
+  # The receiver's egress rule (environment.yml alerting: webhook or
+  # discord): platform/monitoring-alerts/webhook or discord.
+  components:
+    - ${alerting_receiver}
+  prune: true
+  wait: true
+  timeout: 5m
+  dependsOn:
+    - name: monitoring-metrics
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

@@ -1,0 +1,16 @@
+---
+# The vendored values as defaults, by container name.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: op-operator
+  namespace: fixture
+spec:
+  template:
+    spec:
+      containers:
+        - name: operator
+          resources:
+            requests:
+              cpu: ${sizing_op_operator_requests_cpu:=10m}
+              memory: ${sizing_op_operator_requests_memory:=150Mi}

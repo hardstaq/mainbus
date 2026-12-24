@@ -1,0 +1,11 @@
+---
+# Who may reach Loki, Prometheus and Alertmanager (README.md, "The network
+# of the monitoring stack"): three ClusterNetworkPolicies of Calico's tier
+# kube-admin. Its own Flux Kustomization (monitoring-network), after Calico's
+# tiers, which these policies need to exist, and after monitoring-metrics,
+# so that Grafana already asks the data source filter and not Loki when the
+# policies begin to refuse it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - policy.yaml

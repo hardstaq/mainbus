@@ -1,0 +1,72 @@
+---
+# mainbus up's preflight on Hetzner Cloud (roles/preflight, its group hcloud;
+# https://docs.hardstaq.com/mainbus/hcloud.html#mainbus-up): GETs only, nothing changed,
+# every problem into hcloud_nodes_check_problems, each with its fix, for the
+# preflight's one message (vars/main.yml, hcloud_nodes_check_judged):
+# - the two tokens bin/mainbus decrypts for mainbus up are in this run's
+#   environment, Hetzner takes the Write token, and the servers' failover
+#   token, which mainbus up writes to them, sees the same VPN Floating IP (a
+#   token of the same project);
+# - mainbus reserve's objects exist with this environment's label, and Hetzner
+#   gives them the addresses provider.yml records;
+# - what 10-hcloud-nodes.yml would refuse before any change, make
+#   node-image's snapshot for a node it must create among them.
+# Nothing is looked up while the environment or provider.yml cannot say
+# what to look for: mainbus_env_problems says why.
+- name: Nothing read from Hetzner yet
+  ansible.builtin.set_fact:
+    hcloud_nodes_check_error: ""
+    hcloud_nodes_found: {}
+    hcloud_nodes_check_floating_ip: {}
+    hcloud_nodes_check_failover: {}
+
+- name: Look up mainbus reserve's objects and what the nodes need, every module on hcloud_nodes_endpoint
+  when: hcloud_nodes_check_ready | bool
+  module_defaults:
+    group/hetzner.hcloud.all:
+      api_endpoint: "{{ hcloud_nodes_endpoint }}"
+  block:
+    - name: Look up what the nodes need and have
+      ansible.builtin.include_tasks: lookup.yml
+
+    - name: Look up the VPN Floating IP
+      hetzner.hcloud.floating_ip_info:
+        name: "{{ hcloud_nodes_names.floating_ip }}"
+      register: hcloud_nodes_check_floating_ip
+
+    - name: Look up the Load Balancer
+      hetzner.hcloud.load_balancer_info:
+        name: "{{ hcloud_nodes_names.load_balancer }}"
+      register: hcloud_nodes_check_load_balancer
+
+    - name: What mainbus reserve made that only mainbus up's preflight reads
+      ansible.builtin.set_fact:
+        hcloud_nodes_found: >-
+          {{ hcloud_nodes_found | combine({
+               'floating_ip': hcloud_nodes_check_floating_ip.hcloud_floating_ip_info | default([]) | select
+                              | first | default(none),
+               'load_balancer': hcloud_nodes_check_load_balancer.hcloud_load_balancer_info | default([]) | select
+                                | first | default(none)}) }}
+  rescue:
+    - name: Keep what Hetzner answered instead
+      ansible.builtin.set_fact:
+        hcloud_nodes_check_error: "{{ ansible_failed_result.msg | default('no answer') }}"
+
+# The failover token goes to Hetzner and nowhere else: given to this one
+# module (whose api_token is a no_log parameter), the task's output hidden,
+# and only the ids it saw are judged, never its answer's text.
+- name: Ask Hetzner for the VPN Floating IP with the servers' failover token
+  hetzner.hcloud.floating_ip_info:
+    api_endpoint: "{{ hcloud_nodes_endpoint }}"
+    api_token: "{{ lookup('ansible.builtin.env', 'MAINBUS_HCLOUD_FAILOVER_TOKEN') }}"
+    name: "{{ hcloud_nodes_names.floating_ip }}"
+  register: hcloud_nodes_check_failover
+  failed_when: false
+  no_log: true
+  when: >-
+    hcloud_nodes_check_ready | bool and hcloud_nodes_check_error | length == 0
+    and hcloud_nodes_check_vpn_id | length > 0
+
+- name: Judge what was read
+  ansible.builtin.set_fact:
+    hcloud_nodes_check_problems: "{{ hcloud_nodes_check_judged }}"

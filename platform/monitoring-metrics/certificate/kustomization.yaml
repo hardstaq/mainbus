@@ -1,0 +1,8 @@
+---
+# Grafana's Ingress certificate, applied before monitoring metrics by the Flux
+# Kustomization monitoring-metrics-certificate (certificate.yaml). Not listed in
+# ../kustomization.yaml: it is its own step.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - certificate.yaml

@@ -1,0 +1,82 @@
+---
+# One workload of the plan (node_evacuate_item), from tasks/main.yml.
+# surge and restart: `rollout restart`, then `rollout status`, which returns
+# once the new pod is Ready (on another node: this one is cordoned), then
+# the pods still on the node, if an operator undid the restart, as delete:
+# the pods on the node are deleted, then the workload's pods are read until
+# one is Ready elsewhere.
+
+- name: Note the start of {{ node_evacuate_item.name }}
+  ansible.builtin.set_fact:
+    node_evacuate_started: "{{ now(utc=true).timestamp() }}"
+
+- name: Restart and wait
+  when: node_evacuate_item.action in ['surge', 'restart']
+  block:
+    - name: Restart {{ node_evacuate_item.name }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ node_evacuate_kubectl }} -n {{ node_evacuate_item.namespace }}
+          rollout restart {{ node_evacuate_item.kind | lower }}/{{ node_evacuate_item.name }}
+      delegate_to: "{{ node_evacuate_delegate }}"
+      changed_when: true
+
+    - name: Wait for the new pod to be Ready elsewhere, {{ node_evacuate_item.name }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ node_evacuate_kubectl }} -n {{ node_evacuate_item.namespace }}
+          rollout status {{ node_evacuate_item.kind | lower }}/{{ node_evacuate_item.name }}
+          --timeout={{ node_evacuate_timeout }}
+      delegate_to: "{{ node_evacuate_delegate }}"
+      changed_when: false
+
+    # An operator that owns the Deployment can undo the restart: flux-operator
+    # (Flux's controllers) and virt-operator (KubeVirt's) put their template
+    # back, the new ReplicaSet goes to 0 and the old pod stays on this node
+    # while rollout status reports success. Then the
+    # pods are deleted below, as for delete.
+    - name: Check whether the restart moved the pods off the node, {{ node_evacuate_item.name }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ node_evacuate_kubectl }} -n {{ node_evacuate_item.namespace }}
+          get pod {{ node_evacuate_item.pods | join(' ') }} --ignore-not-found -o name
+      delegate_to: "{{ node_evacuate_delegate }}"
+      register: node_evacuate_left
+      changed_when: false
+
+- name: Delete and wait
+  when: >-
+    node_evacuate_item.action == 'delete'
+    or (node_evacuate_item.action in ['surge', 'restart']
+        and node_evacuate_left.stdout | default('') | trim | length > 0)
+  block:
+    # Waits until the pods are gone, so their RWO volumes are released.
+    - name: Delete the pods on the node of {{ node_evacuate_item.name }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ node_evacuate_kubectl }} -n {{ node_evacuate_item.namespace }}
+          delete pod {{ node_evacuate_item.pods | join(' ') }} --ignore-not-found --wait=true
+          --timeout={{ node_evacuate_timeout }}
+      delegate_to: "{{ node_evacuate_delegate }}"
+      changed_when: true
+
+    - name: Wait for a pod Ready elsewhere, {{ node_evacuate_item.name }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ node_evacuate_kubectl }} -n {{ node_evacuate_item.namespace }}
+          get pods -l {{ node_evacuate_item.selector }} -o json
+      delegate_to: "{{ node_evacuate_delegate }}"
+      register: node_evacuate_pods_cmd
+      until: node_evacuate_pods_cmd.rc == 0 and node_evacuate_ready_elsewhere | bool
+      retries: "{{ node_evacuate_poll_retries }}"
+      delay: "{{ node_evacuate_poll_delay }}"
+      changed_when: false
+
+# A surge has no downtime; the others cost about this long.
+- name: Record how long it took, {{ node_evacuate_item.name }}
+  ansible.builtin.set_fact:
+    node_evacuate_timings: >-
+      {{ node_evacuate_timings
+         + [{'workload': node_evacuate_item.action ~ ' ' ~ node_evacuate_item.namespace ~ '/' ~ node_evacuate_item.name,
+             'seconds': (now(utc=true).timestamp() - node_evacuate_started | float) | round(1)}] }}
+  when: node_evacuate_item.action != 'surge'

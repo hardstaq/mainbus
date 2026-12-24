@@ -1,0 +1,20 @@
+---
+# Makes the Barman Cloud plugin the WAL archiver of the platform cluster,
+# writing to the ObjectStore "backup" (objectstore.yaml) under this
+# cluster's own server name: platform-<id>, the id being the first eight
+# characters of the kube-system namespace's UID, which the flux role
+# publishes as backup_cluster_id. Every new cluster (mainbus down, mainbus
+# up) gets a new name, so it never archives into the history of the cluster
+# before it, which is what a restore reads (https://docs.hardstaq.com/mainbus/backups.html).
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: platform
+  namespace: mainbus-db
+spec:
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: backup
+        serverName: platform-${backup_cluster_id}

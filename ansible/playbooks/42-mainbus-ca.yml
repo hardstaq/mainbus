@@ -1,0 +1,15 @@
+---
+# The platform CA's intermediate (ADR-0030, platform/mainbus-ca/README.md).
+# After Flux, which creates the namespace cert-manager and the ClusterIssuer
+# mainbus-ca; before cluster access, which reads the root from this Secret's
+# ca.crt. Signs a new intermediate on the workstation with the root kept
+# there when the cluster has none, when it does not chain to the root, or
+# when it has less than 90 days left; then re-issues every certificate of
+# mainbus-ca that still carries the previous one. Stops, changing nothing,
+# while the old in-cluster root's Certificate still exists (the migration:
+# push first).
+- name: The platform CA's intermediate
+  hosts: "{{ groups['rke2_servers'] | first }}"
+  gather_facts: false
+  roles:
+    - mainbus_ca

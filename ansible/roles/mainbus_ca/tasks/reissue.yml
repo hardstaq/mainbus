@@ -1,0 +1,133 @@
+---
+# Every certificate mainbus-ca issued keeps the intermediate that signed it
+# until it renews, and cert-manager does not re-issue because its CA
+# changed. So after a new intermediate (and on every run, in case one was
+# interrupted), each Certificate of the ClusterIssuer mainbus-ca whose
+# Secret does not carry the intermediate and root now in place is re-issued
+# the way `cmctl renew` does it: the condition Issuing=True, reason
+# ManuallyTriggered, on its status. The old Secret serves until the new one
+# replaces it: no gap, no deleted Secret. Without anything stale, this reads
+# and changes nothing.
+
+- name: Read the intermediate now in place
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} -n cert-manager get secret mainbus-ca
+      -o 'jsonpath={.metadata.name}|{.data.tls\.crt}|{.data.ca\.crt}'
+  register: mainbus_ca_now
+  changed_when: false
+  check_mode: false
+
+# Fails while cert-manager's CRDs do not exist yet (a fresh environment):
+# then there is nothing to re-issue.
+- name: List the Certificates
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} get certificates.cert-manager.io -A -o json"
+  register: mainbus_ca_certificates_cmd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# Public keys only, never tls.key.
+- name: List the TLS Secrets' certificates
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} get secrets -A --field-selector type=kubernetes.io/tls
+      -o 'jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}|{.data.tls\.crt}|{.data.ca\.crt}{"\n"}{end}'
+  register: mainbus_ca_tls_secrets
+  changed_when: false
+  check_mode: false
+  when: mainbus_ca_ours | length > 0
+
+# Frozen here: what this run re-issues, and which of those change root.
+- name: Keep what is stale
+  ansible.builtin.set_fact:
+    mainbus_ca_reissue: "{{ mainbus_ca_stale }}"
+    mainbus_ca_reissue_names: "{{ mainbus_ca_stale_names }}"
+    mainbus_ca_root_secrets: >-
+      {{ mainbus_ca_stale | select('search', '/root$')
+         | map('regex_replace', '^([^/]+)/[^/]+/([^/]+)/.*$', '\1/\2') | list }}
+
+- name: Say what is re-issued
+  ansible.builtin.debug:
+    msg: "mainbus-ca: re-issuing {{ mainbus_ca_reissue_names | join(', ') }}"
+  when: mainbus_ca_reissue | length > 0
+
+- name: Trigger the re-issue (as cmctl renew)
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} -n {{ cert.metadata.namespace }} patch certificates.cert-manager.io
+      {{ cert.metadata.name }} --subresource=status --type=json -p {{ patch | to_json | quote }}
+  loop: "{{ mainbus_ca_ours | selectattr('metadata.namespace', 'defined') | list }}"
+  loop_control:
+    loop_var: cert
+    label: "{{ cert.metadata.namespace }}/{{ cert.metadata.name }}"
+  when:
+    - (cert.metadata.namespace ~ '/' ~ cert.metadata.name) in mainbus_ca_reissue_names
+    # The patch appends to the conditions; an issued Certificate has them.
+    - cert.status.conditions is defined
+    # Already issuing: nothing to trigger, only to wait for.
+    - cert.status.conditions | selectattr('type', 'equalto', 'Issuing')
+      | selectattr('status', 'equalto', 'True') | list | length == 0
+  vars:
+    patch:
+      - op: add
+        path: /status/conditions/-
+        value:
+          type: Issuing
+          status: "True"
+          reason: ManuallyTriggered
+          message: Re-issued under the current mainbus-ca intermediate by mainbus up (ADR-0030)
+          lastTransitionTime: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+          observedGeneration: "{{ cert.metadata.generation | int }}"
+  changed_when: true
+
+- name: Wait until every certificate carries the current intermediate
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} get secrets -A --field-selector type=kubernetes.io/tls
+      -o 'jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}|{.data.tls\.crt}|{.data.ca\.crt}{"\n"}{end}'
+  register: mainbus_ca_tls_secrets
+  until: mainbus_ca_stale | length == 0
+  retries: "{{ mainbus_ca_reissue_retries }}"
+  delay: 10
+  changed_when: false
+  failed_when: false
+  when: mainbus_ca_reissue | length > 0
+
+- name: Stop if a certificate was not re-issued
+  ansible.builtin.assert:
+    that: mainbus_ca_stale | length == 0
+    fail_msg: >-
+      Not re-issued in time under the current intermediate:
+      {{ mainbus_ca_stale_names | join(', ') }}. Look at
+      `kubectl describe certificate` and the CertificateRequests of each, and
+      at `kubectl get clusterissuer mainbus-ca`; then run mainbus up again.
+    quiet: true
+  when: mainbus_ca_reissue | length > 0
+
+# Only after a change of root (the migration): the pods that read ca.crt
+# from a re-issued Secret at start. A renewed intermediate under the same
+# root needs no restart.
+- name: List the pods and the Secrets they mount
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} get pods -A -o 'jsonpath={{ fields | join('|') }}{\"\\n\"}{end}'"
+  vars:
+    fields:
+      - "{range .items[*]}{.metadata.namespace}"
+      - "{.metadata.name}"
+      - "{.status.phase}"
+      - "{.metadata.ownerReferences[0].kind}"
+      - "{range .spec.volumes[*]}{.secret.secretName} {range .projected.sources[*]}{.secret.name} {end}{end}"
+  register: mainbus_ca_pods
+  changed_when: false
+  check_mode: false
+  when: mainbus_ca_root_secrets | length > 0
+
+- name: Restart them, so they trust the new root
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} -n {{ pod.split('/')[0] }} delete pod {{ pod.split('/')[1] }} --wait=false"
+  loop: "{{ mainbus_ca_restart if mainbus_ca_root_secrets | length > 0 else [] }}"
+  loop_control:
+    loop_var: pod
+  changed_when: true

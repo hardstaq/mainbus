@@ -1,0 +1,118 @@
+---
+# mainbus status on aws (https://docs.hardstaq.com/mainbus/aws.html#status-drift-and-failover), with the
+# cluster_read key: the stack and its protection, the instances, who holds
+# the VPN's Elastic IP and its floating private address, the load
+# balancer's targets and their health, and CloudTrail's last events that
+# touch the environment. Reads only.
+- name: The key is the environment's
+  ansible.builtin.include_role:
+    name: aws_reserve
+    tasks_from: identity
+  vars:
+    aws_reserve_identity_kind: cluster_read
+
+- name: The environment as AWS has it, every call on its region
+  module_defaults:
+    mainbus_aws:
+      kind: cluster_read
+      region: "{{ mainbus_aws_region }}"
+      endpoint_override: "{{ mainbus_aws_endpoint_override }}"
+  block:
+    - name: Look up the stack
+      mainbus_aws:
+        kind: cluster_read
+        service: cloudformation
+        action: DescribeStacks
+        params:
+          StackName: "{{ mainbus_aws_stack }}"
+        allow_errors: [ValidationError]
+      register: aws_ops_stack
+
+    - name: Look up the environment's instances
+      mainbus_aws:
+        kind: cluster_read
+        service: ec2
+        action: DescribeInstances
+        params:
+          Filter: "{{ aws_ops_tag_filter }}"
+        paginate: true
+      register: aws_ops_instances
+
+    - name: Look up the environment's Elastic IPs
+      mainbus_aws:
+        kind: cluster_read
+        service: ec2
+        action: DescribeAddresses
+        params:
+          Filter: "{{ aws_ops_tag_filter }}"
+      register: aws_ops_addresses
+
+    - name: Look up the environment's network interfaces
+      mainbus_aws:
+        kind: cluster_read
+        service: ec2
+        action: DescribeNetworkInterfaces
+        params:
+          Filter: "{{ aws_ops_tag_filter }}"
+        paginate: true
+      register: aws_ops_interfaces
+
+    - name: Look up the load balancer's target groups
+      mainbus_aws:
+        kind: cluster_read
+        service: elasticloadbalancing
+        action: DescribeTargetGroups
+        params:
+          Names: "{{ ['http', 'https', 'api'] | map('regex_replace', '^', mainbus_aws_stack ~ '-') | list }}"
+        allow_errors: [TargetGroupNotFound]
+      register: aws_ops_groups
+
+    - name: Read each target group's health
+      mainbus_aws:
+        kind: cluster_read
+        service: elasticloadbalancing
+        action: DescribeTargetHealth
+        params:
+          TargetGroupArn: "{{ item.TargetGroupArn }}"
+      register: aws_ops_health
+      loop: "{{ aws_ops_groups.result.TargetGroups | default([]) }}"
+      loop_control:
+        label: "{{ item.TargetGroupName }}"
+
+    - name: Read CloudTrail's last events
+      mainbus_aws:
+        kind: cluster_read
+        service: cloudtrail
+        action: LookupEvents
+        params:
+          MaxResults: "{{ aws_ops_events_read | int }}"
+      register: aws_ops_events
+
+- name: The environment on AWS
+  vars:
+    stack: "{{ aws_ops_stack.result.Stacks | default([]) | first | default({}) }}"
+    found: "{{ aws_ops_instances.result | aws_ops_instances(aws_ops_env) }}"
+    vpn: >-
+      {{ aws_ops_addresses.result | aws_ops_vpn(aws_ops_interfaces.result, aws_ops_vpn_allocation, aws_ops_vpn_ip,
+                                                aws_ops_node_enis) }}
+    names: >-
+      {{ [mainbus_aws_stack, stack.StackId | default('')] + found | map(attribute='id') | list
+         + aws_ops_node_eni_list + aws_ops_node_allocations + [aws_ops_vpn_allocation]
+         + ((mainbus_provider_aws | default({})).values() | list) }}
+  ansible.builtin.debug:
+    msg: >-
+      {{ ['Stack ' ~ mainbus_aws_stack ~ ': ' ~ (('%s, termination protection %s, drift %s' | format(
+            stack.StackStatus, 'on' if stack.EnableTerminationProtection | string | lower == 'true' else 'OFF',
+            (stack.DriftInformation | default({})).StackDriftStatus | default('NOT_CHECKED')))
+           if stack else 'none (mainbus reserve creates it)')]
+         + (aws_ops_nodes | map('aws_ops_node_line', found) | list)
+         + ['VPN ' ~ (vpn.public_ip or 'Elastic IP not found') ~ ': associated to '
+            ~ ((vpn.eip_node ~ ' (' ~ vpn.eip_private_ip ~ ')') if vpn.eip_eni else 'nothing')
+            ~ '; floating ' ~ aws_ops_vpn_ip ~ ' on ' ~ (vpn.floating | join(', ') or 'no node')]
+         + (aws_ops_groups.result.TargetGroups | default([])
+            | aws_ops_target_lines(aws_ops_health.results | default([]) | map(attribute='result') | list)
+            | map('regex_replace', '^', 'Targets ') | list)
+         + (aws_ops_events.result.Events | default([])
+            | aws_ops_event_lines(names | select | list, aws_ops_events_shown | int)
+            | map('regex_replace', '^', 'CloudTrail ') | list
+            or ['CloudTrail: no recent event touches the environment']) }}

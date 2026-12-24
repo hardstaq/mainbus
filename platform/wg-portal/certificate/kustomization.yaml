@@ -1,0 +1,8 @@
+---
+# wg-portal's Ingress certificate, applied before wg-portal by the Flux
+# Kustomization wg-portal-certificate (certificate.yaml). Not listed in
+# ../kustomization.yaml: it is its own step.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - certificate.yaml

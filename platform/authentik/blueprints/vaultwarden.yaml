@@ -1,0 +1,226 @@
+---
+# The password manager, Vaultwarden (ADR-0007, platform/vaultwarden), signs
+# its people in through authentik over OIDC, and nothing else: its
+# deployment sets SSO_ONLY=true. A confidential client: Vaultwarden's server
+# exchanges the code with its client secret (and PKCE). The client side is
+# platform/vaultwarden/deployment.yaml (SSO_*).
+#
+# Who may sign in: members of mainbus-vpn-users (the customer's people with
+# VPN access: Vaultwarden is behind the VPN, ADR-0026), mainbus-admins (the
+# operator) and customer-admins (ADR-0024's customer admins). The same three
+# groups as the VPN portal, checked here by an expression policy before
+# authentik issues a token. The policy looks the groups up by name;
+# customer-admins is declared by customer-admins.yaml. No user is created
+# here.
+#
+# What the tokens carry: Vaultwarden links an account to {issuer}/{sub} on
+# the first sign-in and never by e-mail address afterwards (sub_mode
+# hashed_user_id: stable per user and application, whatever the address
+# becomes), reads email and email_verified, and names the account after
+# preferred_username. email_verified is the one claim authentik's default
+# scope never sets true: see the scope mapping below.
+#
+# Tokens (authentik 2026.8.4, authentik/providers/oauth2/models.py): the
+# Bitwarden clients treat an access token that expires within 5 minutes as
+# expiring, so it must outlive that (authentik's default is an hour);
+# Vaultwarden's session lasts as long as the refresh token, which
+# authentik renews on every use (refresh_token_threshold seconds=0), so a
+# person who opens the vault within 30 days stays signed in
+# (platform/vaultwarden/README.md, "Sessions"). All three are set here, with
+# authentik's own defaults, so that a change in the UI is reverted.
+# authentik 2026.11 adds refresh token families
+# (token/refresh_token.py): a rotated refresh token used again more than 30 s
+# later (refresh_token_reuse_grace_period) revokes every token of that
+# sign-in (refresh_token_revoke_family_on_reuse, on by default). Not set
+# here: authentik's defaults, left as they are.
+#
+# ${mainbus_domain} is substituted by Flux from the ConfigMap
+# mainbus-environment. The client secret comes from the worker's environment
+# (MAINBUS_VAULTWARDEN_CLIENT_SECRET, Secret authentik-client-vaultwarden); if
+# it is missing the blueprint fails as a whole and nothing is changed.
+version: 1
+metadata:
+  name: MainBus - Vaultwarden
+  labels:
+    blueprints.goauthentik.io/description: >-
+      OIDC provider, application, e-mail scope and access policy for the
+      password manager (Vaultwarden). Managed in Git
+      (platform/authentik/blueprints); changes made in the UI are reverted.
+entries:
+  # The default flows and scope mappings this refers to come from authentik's
+  # own blueprints; apply them first (discovery order is not guaranteed).
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: Default - Provider authorization flow (implicit consent)
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: Default - Provider invalidation flow
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: System - OAuth2 Provider - Scopes
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: MainBus - Claims
+      required: true
+
+  # The email scope for Vaultwarden. authentik's default
+  # (blueprints/system/providers-oauth2.yaml, scope-email, the same in 2026.8
+  # and 2026.11) returns "email_verified": False for everybody, and
+  # Vaultwarden refuses the first sign-in of anyone whose provider does not
+  # say true (SSO_ALLOW_UNKNOWN_EMAIL_VERIFICATION=false, src/api/identity.rs,
+  # sso_login). authentik does not verify addresses by mail, so what it
+  # really knows is who can set one. This claim is true only for an active
+  # internal user who cannot change their own address, decided the way
+  # authentik's user settings flow decides it
+  # (blueprints/default/flow-default-user-settings-flow.yaml): the
+  # attribute goauthentik.io/user/can-change-email (USER_ATTRIBUTE_CHANGE_EMAIL
+  # in authentik/core/models.py) on the brand, on any of the user's groups or on
+  # the user, merged by user.group_attributes(http_request) (the request
+  # matters: it brings the brand's attributes), and only where none of them
+  # sets it, the system setting default_user_change_email (off by default).
+  # authentik 2026.11 removed multi-tenancy and the module authentik.tenants
+  # with it: the setting is a field of authentik.admin.models.SystemSettings,
+  # read through authentik.admin.utils.get_system_settings() exactly as the
+  # 2026.11 user settings flow reads it. Up to 2026.8 it was the tenant's,
+  # read through authentik.tenants.utils.get_current_tenant(), and 2026.8 has
+  # no authentik.admin.utils: the ImportError falls back to it, so the same
+  # mapping is right on 2026.8.7 and on 2026.11. That is what keeps the
+  # upgrade from breaking Vaultwarden's sign-in: the 2026.8 mapping, still in
+  # the database when 2026.11 starts, raises out on the import, authentik
+  # then sends no email claim, and Vaultwarden refuses every SSO sign-in
+  # without one, returning accounts included (src/sso.rs, exchange_code);
+  # this one, applied while 2026.8.7 still runs, works on both
+  # (CHANGELOG.md, the authentik 2026.11 upgrade notes). Both imports are inside the outer
+  # try: if neither can be imported, the claim fails closed like any other
+  # read, with the address still sent.
+  # The system setting alone is not enough: a group the customer's
+  # administrator fills can switch the permission on for its members while
+  # the setting stays off. If it is on anywhere, or anything cannot be read,
+  # the claim turns false and no new account links to an address, while the
+  # accounts already linked go on signing in: the link is {iss}/{sub}.
+  # tests/customer_layer/test_vaultwarden_email.py runs this expression
+  # against fake users, groups and brands.
+  - model: authentik_providers_oauth2.scopemapping
+    id: vaultwarden-email-scope
+    state: present
+    identifiers:
+      name: "MainBus: OpenID 'email' (Vaultwarden)"
+    attrs:
+      scope_name: email
+      description: Email address
+      expression: |
+        user = request.user
+        try:
+            try:
+                from authentik.admin.utils import get_system_settings
+            except ImportError:
+                from authentik.tenants.utils import get_current_tenant as get_system_settings
+
+            users_set_own_email = user.group_attributes(request.http_request).get(
+                "goauthentik.io/user/can-change-email",
+                get_system_settings().default_user_change_email,
+            )
+        except Exception:
+            users_set_own_email = True
+        return {
+            "email": user.email,
+            "email_verified": bool(
+                user.email
+                and user.is_active
+                and user.type == "internal"
+                and not users_set_own_email
+            ),
+        }
+
+  - model: authentik_providers_oauth2.oauth2provider
+    id: vaultwarden-provider
+    state: present
+    identifiers:
+      name: vaultwarden
+    attrs:
+      # A first-party platform tool: no consent screen.
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      client_type: confidential
+      client_id: vaultwarden
+      client_secret: !Env MAINBUS_VAULTWARDEN_CLIENT_SECRET
+      # authentik 2026.8 allows only the grants listed here (README.md,
+      # "Configuration as code"). refresh_token: Vaultwarden renews its
+      # session with it (offline_access).
+      grant_types:
+        - authorization_code
+        - refresh_token
+      redirect_uris:
+        # Vaultwarden 1.37.4 builds it from DOMAIN: <DOMAIN>/identity/connect/oidc-signin
+        # (src/config.rs, generate_sso_callback_path), whichever client signs
+        # in (web, browser extension, desktop, mobile, CLI): those return to
+        # Vaultwarden, never to authentik. DOMAIN is https://${vaultwarden_host}
+        # in platform/vaultwarden/deployment.yaml; mainbus test checks both agree.
+        - matching_mode: strict
+          url: https://${vaultwarden_host}/identity/connect/oidc-signin
+      sub_mode: hashed_user_id
+      issuer_mode: per_provider
+      include_claims_in_id_token: true
+      access_token_validity: hours=1
+      refresh_token_validity: days=30
+      refresh_token_threshold: seconds=0
+      # RS256: the self-signed key is RSA. With no signing key authentik signs
+      # with the client secret (HS256), which Vaultwarden does not read.
+      # No encryption key: an encrypted token (JWE) fails to parse in
+      # Vaultwarden.
+      signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+      # openid, email (the mapping above), profile, offline_access. profile is
+      # MainBus's (claims.yaml): preferred_username names the account, and
+      # the groups claim keeps privileged mainbus-* groups for the operator
+      # (ADR-0024). offline_access gives Vaultwarden a refresh token.
+      property_mappings:
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+        - !KeyOf vaultwarden-email-scope
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "MainBus: OpenID 'profile'"]]
+        # yamllint disable-line rule:line-length
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-offline_access]]
+
+  - model: authentik_core.application
+    id: vaultwarden-application
+    state: present
+    identifiers:
+      slug: vaultwarden
+    attrs:
+      name: Password manager
+      group: Tools
+      meta_icon: fa://fa-key
+      provider: !KeyOf vaultwarden-provider
+      meta_launch_url: https://${vaultwarden_host}/
+      meta_description: Your team's passwords (Vaultwarden)
+      policy_engine_mode: any
+
+  # The access policy: an expression on group names, true for members of any
+  # of the three groups.
+  - model: authentik_policies_expression.expressionpolicy
+    id: vaultwarden-access
+    state: present
+    identifiers:
+      name: mainbus-vaultwarden-access
+    attrs:
+      expression: |
+        return any(
+            ak_is_group_member(request.user, name=group)
+            for group in ("mainbus-vpn-users", "mainbus-admins", "customer-admins")
+        )
+  - model: authentik_policies.policybinding
+    state: present
+    identifiers:
+      policy: !KeyOf vaultwarden-access
+      target: !KeyOf vaultwarden-application
+      order: 0
+    attrs:
+      enabled: true
+      negate: false
+      timeout: 30

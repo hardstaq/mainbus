@@ -1,0 +1,65 @@
+---
+# How long a pod stays bound to a node that stopped answering before
+# Kubernetes evicts it (the API server's DefaultTolerationSeconds admission:
+# every pod without its own toleration gets node.kubernetes.io/not-ready and
+# unreachable, NoExecute, for this many seconds). Kubernetes' default is 300.
+#
+# With 300, measured: a node hard killed is NotReady after 44 s, and its
+# pods are evicted only five minutes
+# later. With the single CloudNativePG operator among them, the platform
+# database's failover waits for it, and every web tool but Grafana answers
+# 503 for about 7 minutes.
+#
+# 60, not 30: the node controller already waits about 45 s without a
+# heartbeat before NotReady, so a lost node's pods move after about 105 s
+# instead of 345 s. Below 60 a short stall of the hypervisor or the network
+# (all three lab VMs share one host) would start moving stateful pods, each
+# move a Longhorn detach and attach; above it the gain shrinks for nothing.
+# Longhorn's nodeDownPodDeletionPolicy (platform/longhorn) force deletes the
+# evicted pods stuck Terminating on the dead node, so pods with RWO volumes
+# follow. Drains (mainbus maintain, mainbus rebuild) are evictions and do not wait
+# for this; DaemonSets tolerate these taints without a limit and stay.
+#
+# Admission sets it when a pod is created: pods that exist when this
+# changes keep 300 s until they are created again.
+rke2_server_pod_eviction_seconds: 60
+
+# Graceful node shutdown (templates/kubelet-shutdown.conf.j2;
+# https://docs.hardstaq.com/mainbus/local-environment.html#graceful-node-shutdown): the kubelet stops
+# the pods in these groups, lowest priority first, before systemd stops
+# anything. A pod belongs to the highest group whose priority is not above
+# its own; a pod below the lowest (the customers' mainbus-customer, -1000)
+# to the lowest. Each group gets up to its seconds and ends once its pods
+# have stopped and unmounted their volumes; an empty group is skipped.
+# Longhorn's class sits above every workload so its instance-manager (the
+# iSCSI target of the v1 engine) and CSI plugin outlive every mount; Canal
+# (system-node-critical) and CoreDNS (system-cluster-critical) go last.
+# Not the control plane: the kubelet groups a pod by its spec.priority,
+# which admission fills in for pods created through the API but not for
+# the static pods it reads from files, and RKE2's (etcd, kube-apiserver,
+# kube-controller-manager, kube-scheduler, kube-proxy, the cloud controller
+# manager) name system-cluster-critical without a priority (rke2
+# pkg/podtemplate), like our kube-vip: all of them count as 0 and stop in
+# the first group, with the workloads. That does not touch the order that
+# matters here, mounts before Longhorn, which needs no API. The sum is
+# logind's InhibitDelayMaxSec (templates/logind-shutdown.conf.j2), and stays
+# under mainbus stop's 300 s wait for the power off with systemd's own 90 s
+# stop timeout added. A CloudNativePG instance still running at a shutdown
+# (mainbus stop hibernates them first) is cut at 90 s, before its 180 s smart
+# shutdown ends: PostgreSQL then recovers from its WAL, which holds every
+# committed transaction.
+rke2_server_shutdown_grace_by_priority:
+  - {priority: 0, seconds: 90, who: "the workloads, every class below Longhorn's and every static pod included"}
+  - {priority: 1000000000, seconds: 60, who: "longhorn-critical and kubevirt-cluster-critical"}
+  - {priority: 2000000000, seconds: 20, who: "system-cluster-critical: CoreDNS"}
+  - {priority: 2000001000, seconds: 20, who: "system-node-critical: Canal"}
+
+# The pull of the VPN pod's image (tasks/wg_portal_image.yml): retries after the
+# first try (2 means three attempts), seconds between tries, and seconds one
+# attempt may take before it is killed (crictl pull has no limit of its own, and
+# a registry that accepts the connection and stalls would hold `mainbus up` for
+# containerd's own progress timeout, 5 minutes, per attempt). The image is about
+# 25 MB; a registry that does not answer in this time is left to the pod.
+rke2_server_wg_portal_image_pull_retries: 2
+rke2_server_wg_portal_image_pull_delay: 10
+rke2_server_wg_portal_image_pull_timeout: 120

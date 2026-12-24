@@ -1,0 +1,153 @@
+---
+# Flux through the Flux Operator (ADR-0003). Runs on the first server with the
+# kubectl RKE2 ships. Order: operator, then the environment's ConfigMap and
+# the sync secret, then the FluxInstance; from there Flux manages the
+# platform layer from Git.
+
+- name: Create the work directory
+  ansible.builtin.file:
+    path: "{{ flux_work_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Download the pinned Flux Operator manifest
+  ansible.builtin.get_url:
+    url: "{{ release.gitops.flux_operator_manifest_url }}"
+    dest: "{{ flux_work_dir }}/flux-operator-{{ release.gitops.flux_operator }}.yaml"
+    checksum: "sha256:{{ release.gitops.flux_operator_manifest_sha256 }}"
+    mode: "0600"
+
+- name: Apply the Flux Operator
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    flux_apply_files:
+      - "{{ flux_work_dir }}/flux-operator-{{ release.gitops.flux_operator }}.yaml"
+
+- name: Wait for the Flux Operator
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} -n flux-system rollout status
+      deployment/flux-operator --timeout={{ flux_operator_timeout }}
+  changed_when: false
+
+# The environment's values for Flux (environment.yml, through
+# mainbus_flux_variables), before the FluxInstance: its sync Kustomization
+# substitutes from this ConfigMap and fails without it.
+# The exposure (ADR-0026), the stage (ADR-0027) and the rest of
+# environment.yml, judged in group_vars (mainbus_env_problems): mainbus test
+# checks the same for every environment in Git, the preflight of mainbus up
+# before anything changes; this stops an environment.yml edited since before
+# anything is published.
+- name: Check the environment's settings
+  ansible.builtin.assert:
+    that: mainbus_env_problems | length == 0
+    fail_msg: "{{ mainbus_env_problems | join(' ') }}"
+    quiet: true
+
+- name: Keep the image Flux runs now
+  ansible.builtin.include_tasks: image.yml
+
+- name: Read the cluster's id for the backups
+  ansible.builtin.include_tasks: cluster-id.yml
+
+# The VM component off: Flux has let go of it before the ConfigMap loses
+# virtualization_infra_replicas (tasks/vms-off-wait.yml).
+- name: Wait for Flux to let go of the VM component
+  ansible.builtin.include_tasks: vms-off-wait.yml
+  when: not (mainbus_vm_component | bool)
+
+- name: Write the environment's ConfigMap for Flux
+  ansible.builtin.template:
+    src: mainbus-environment.yaml.j2
+    dest: "{{ flux_work_dir }}/mainbus-environment.yaml"
+    mode: "0600"
+
+- name: Apply the environment's ConfigMap for Flux
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    flux_apply_files:
+      - "{{ flux_work_dir }}/mainbus-environment.yaml"
+
+# Generated on the workstation by env_secrets (00-hypervisor.yml). Checked
+# here so a missing key fails with the reason, not as a lookup error.
+- name: Check that the environment's age key exists
+  ansible.builtin.assert:
+    that: mainbus_age_key is file
+    fail_msg: >-
+      No age key at {{ mainbus_age_key }}. Run `mainbus secrets-init`; if
+      .sops.yaml already names a recipient, restore the key
+      from your backup instead (https://docs.hardstaq.com/mainbus/secrets.html).
+    quiet: true
+
+# With two sources, each has its deploy key (env_secrets generates both;
+# flux_access has proved they read): a missing one fails with the reason,
+# not as a lookup error in the Secret's template.
+- name: Check that every source's deploy key exists
+  ansible.builtin.assert:
+    that: mainbus_flux_sources | map(attribute='key') | reject('file') | list | length == 0
+    fail_msg: >-
+      No deploy key at {{ mainbus_flux_sources | map(attribute='key') | reject('file') | join(', ') }}.
+      Run `mainbus secrets-init -e {{ mainbus_environment }}` and allow it on its repository, read-only.
+    quiet: true
+
+# The sops-age Secret goes in before the FluxInstance, so the first sync can
+# already decrypt. The secrets carry the deploy keys, one Secret per Git
+# source (flux-system and mainbus-code: ADR-0040,
+# mainbus_flux_sources), and the age key: they are rendered on the
+# controller and piped to kubectl in one batch, never written on the node
+# (apply.yml hides their output). The GitRepository mainbus itself is not
+# applied here: its CRD exists only once the FluxInstance has installed
+# source-controller, so it comes with the sync (clusters/<env>/platform.yaml).
+- name: Apply the sync secrets and the SOPS key secret from stdin
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    flux_apply_files: ["-"]
+    flux_apply_stdin: |-
+      {{ lookup('ansible.builtin.template', 'flux-sync-secret.yaml.j2') }}
+      ---
+      {{ lookup('ansible.builtin.template', 'sops-age-secret.yaml.j2') }}
+
+# Earlier versions of this role left them in the work directory.
+- name: Remove key files earlier runs left on the node
+  ansible.builtin.file:
+    path: "{{ flux_work_dir }}/{{ item }}"
+    state: absent
+  loop:
+    - flux-sync-secret.yaml
+    - sops-age-secret.yaml
+
+- name: Write the FluxInstance
+  ansible.builtin.template:
+    src: flux-instance.yaml.j2
+    dest: "{{ flux_work_dir }}/flux-instance.yaml"
+    mode: "0600"
+
+- name: Apply the FluxInstance
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    flux_apply_files:
+      - "{{ flux_work_dir }}/flux-instance.yaml"
+
+- name: Wait for Flux to be installed and synced from Git
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} -n flux-system wait fluxinstance/flux
+      --for=condition=Ready --timeout={{ flux_sync_timeout }}
+  changed_when: false
+
+# The VM component off (environment.yml without a virtualization section):
+# KubeVirt and CDI removed in order once Flux has let go of them, or nothing
+# where they never ran. After the sync, so Flux has read platform.yaml.
+- name: Remove KubeVirt and CDI where the VM component is off
+  ansible.builtin.include_tasks: vms-off.yml
+  when: not (mainbus_vm_component | bool)
+
+- name: Show what Flux synced
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} -n flux-system get fluxinstance flux -o wide"
+  register: flux_status
+  changed_when: false
+
+- name: Flux status
+  ansible.builtin.debug:
+    var: flux_status.stdout_lines

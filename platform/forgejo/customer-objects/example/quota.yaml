@@ -1,0 +1,17 @@
+---
+# The namespace's quota, at the installation's defaults
+# (environment.yml customer_namespaces.quota, substituted by Flux when the
+# seed is built). Self service may raise it up to max_quota.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: customer-quota
+  namespace: c-example
+spec:
+  hard:
+    requests.cpu: "${customer_quota_cpu}"
+    requests.memory: "${customer_quota_memory}"
+    limits.memory: "${customer_quota_memory}"
+    requests.storage: "${customer_quota_storage}"
+    services.loadbalancers: "0"
+    services.nodeports: "0"

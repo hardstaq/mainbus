@@ -1,0 +1,162 @@
+---
+# After the restore, on the workstation: the API through the VIP, every
+# kubelet on the systemd cgroup driver, the watchers with stale caches
+# restarted, then the cluster healthy as `mainbus
+# start` and `mainbus maintain` judge it, then what a status from the snapshot
+# cannot fake: every node reported since the stop,
+# every Flux Kustomization handled a reconcile requested now, the platform database's
+# primary answers SQL with its replicas streaming. Healthy again after a
+# settle, then the marker: the value from before the snapshot, the object
+# created after it gone.
+
+- name: Wait for the API through the VIP
+  ansible.builtin.command:
+    cmd: "{{ env_power_kubectl }} --request-timeout=5s get --raw /readyz"
+  register: release_drill_etcd_api
+  until: release_drill_etcd_api.rc == 0
+  retries: 120
+  delay: 5
+  changed_when: false
+
+# First: a kubelet on the wrong driver recreates its node's pods, and the
+# health wait below would only time out on what follows.
+- name: Check every kubelet's cgroup driver after the restore
+  ansible.builtin.include_tasks: etcd_kubelets.yml
+  vars:
+    release_drill_etcd_kubelets_why: after the restore
+
+# Clients that watched before the restore keep serving caches from after
+# the snapshot: the restored etcd's resource versions are older than what
+# they hold. Most controllers fail their watch, exit and come back; these
+# two do not: Longhorn's managers report
+# one node's running engines as stopped, so the CSI plugin refuses to mount
+# ("hasn't been attached yet") and pods stay not Ready, and Traefik
+# answers 503 for every tool from its old EndpointSlices. Deleting their
+# pods makes them list again (the engines and instance managers keep
+# running); the DaemonSets stay as Flux and RKE2 applied them.
+- name: Restart the watchers that keep stale caches after a restore
+  ansible.builtin.command:
+    cmd: >-
+      {{ env_power_kubectl }} -n {{ item.namespace }} delete pod
+      -l {{ item.selector }} --wait=true --timeout=300s
+  loop: "{{ release_drill_etcd_restart_after }}"
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.daemonset }}"
+  register: release_drill_etcd_restarted
+  changed_when: "'deleted' in release_drill_etcd_restarted.stdout"
+
+- name: Wait until the restarted watchers are ready again
+  ansible.builtin.command:
+    cmd: >-
+      {{ env_power_kubectl }} -n {{ item.namespace }} rollout status
+      daemonset/{{ item.daemonset }} --timeout=600s
+  loop: "{{ release_drill_etcd_restart_after }}"
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.daemonset }}"
+  changed_when: false
+
+- name: Wait until the cluster is healthy after the restore
+  ansible.builtin.include_tasks: health.yml
+  vars:
+    release_drill_health_why: after the etcd restore
+    release_drill_health_timeout: "{{ release_drill_etcd_healthy_timeout }}"
+    # Read after the settle below, once the members have settled too.
+    release_drill_health_etcd: false
+
+- name: Wait until every node reported since the restore
+  ansible.builtin.command:
+    cmd: "{{ release_drill_kubectl }} get nodes -o json"
+  register: release_drill_etcd_nodes_cmd
+  until: release_drill_etcd_nodes_problems | length == 0
+  retries: 40
+  delay: 15
+  changed_when: false
+  failed_when: release_drill_etcd_nodes_problems | length > 0
+
+# What `flux reconcile` does: the controller echoes the value in
+# status.lastHandledReconcileAt once it reconciled.
+- name: Ask every Flux Kustomization to reconcile
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} annotate kustomizations.kustomize.toolkit.fluxcd.io --all --all-namespaces
+      --overwrite --field-manager={{ release_drill_field_manager }}
+      reconcile.fluxcd.io/requestedAt={{ release_drill_flux_token }}
+  changed_when: true
+
+- name: Wait until every Flux Kustomization reconciled and is Ready
+  ansible.builtin.command:
+    cmd: "{{ release_drill_kubectl }} get kustomizations.kustomize.toolkit.fluxcd.io --all-namespaces -o json"
+  register: release_drill_flux_cmd
+  until: release_drill_flux_problems | length == 0
+  retries: >-
+    {{ (release_drill_etcd_healthy_timeout | int / release_drill_etcd_poll_delay | int) | round(0, 'ceil') | int }}
+  delay: "{{ release_drill_etcd_poll_delay }}"
+  changed_when: false
+  failed_when: release_drill_flux_problems | length > 0
+
+- name: Read the platform database after the restore
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} -n {{ release_drill_cnpg_namespace }}
+      get clusters.postgresql.cnpg.io {{ release_drill_cnpg_name }} -o json
+  register: release_drill_cnpg_cmd
+  changed_when: false
+
+- name: Ask the platform database's primary whether it writes and its replicas stream
+  ansible.builtin.command:
+    argv: >-
+      {{ release_drill_kubectl.split()
+         + ['-n', release_drill_cnpg_namespace, 'exec', release_drill_cnpg_primary, '-c', 'postgres', '--',
+            'psql', '-qAt', '-d', 'postgres', '-c',
+            "select pg_is_in_recovery()::text || '|' || (select count(*) from pg_stat_replication"
+            ~ " where state = 'streaming')"] }}
+  register: release_drill_sql_cmd
+  until: release_drill_sql_problems | length == 0
+  retries: 40
+  delay: 15
+  changed_when: false
+  failed_when: release_drill_sql_problems | length > 0
+
+- name: Let the cluster settle
+  ansible.builtin.pause:
+    seconds: "{{ release_drill_etcd_settle }}"
+
+- name: Check the cluster is still healthy after the settle
+  ansible.builtin.include_tasks: health.yml
+  vars:
+    release_drill_health_why: after the settle
+    release_drill_health_timeout: 300
+
+# What the health checks above cannot see: a Traefik serving from stale
+# EndpointSlices answers 503 for every tool while every pod is Ready. The
+# same probe as mainbus smoke, from the first server, through the vpn
+# entrypoint with the platform's root trusted.
+- name: Check every tool answers through Traefik after the restore
+  ansible.builtin.uri:
+    url: "https://{{ item }}.{{ mainbus_domain }}/"
+    ca_path: /etc/rancher/rke2/mainbus-ca.crt
+    follow_redirects: none
+    timeout: 10
+    status_code: [200, 204, 301, 302, 303, 307, 308, 401]
+  delegate_to: "{{ groups['rke2_servers'] | first }}"
+  loop: "{{ mainbus_platform_hostnames }}"
+  register: release_drill_etcd_https
+  until: release_drill_etcd_https is succeeded
+  retries: 12
+  delay: 10
+
+- name: Read the marker
+  ansible.builtin.command:
+    cmd: "{{ release_drill_kubectl }} -n {{ release_drill_etcd_namespace }} get configmaps -o json"
+  register: release_drill_etcd_marker_cmd
+  changed_when: false
+  failed_when: false
+
+- name: Check that the marker is as it was at the snapshot
+  ansible.builtin.assert:
+    that: release_drill_etcd_marker_problems | length == 0
+    fail_msg: "etcd drill FAILED: {{ release_drill_etcd_marker_problems | join('; ') }}"
+    success_msg: >-
+      etcd drill passed: {{ release_drill_etcd_namespace }}/{{ release_drill_etcd_marker }} holds
+      {{ release_drill_etcd_marker_value }} again and {{ release_drill_etcd_after }} is gone; nodes,
+      etcd, Longhorn, the platform database and every Flux Kustomization healthy after the restore.

@@ -1,0 +1,15 @@
+---
+# What Ingresses and Certificates use: cert-manager.io/cluster-issuer:
+# mainbus-ca. It signs with the intermediate in the Secret
+# cert-manager/mainbus-ca (tls.crt the intermediate then the root, tls.key,
+# ca.crt the root), which mainbus up writes from the workstation, where the
+# root is kept (ADR-0030, README.md). Not Flux's: Flux never sees the key.
+# Until mainbus up has written the Secret, this issuer is not Ready, and Flux
+# retries this Kustomization.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: mainbus-ca
+spec:
+  ca:
+    secretName: mainbus-ca

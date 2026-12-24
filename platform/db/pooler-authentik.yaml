@@ -1,0 +1,110 @@
+---
+# authentik's connection pool (README.md, "Connection budget"; ADR-0010).
+# PgBouncer in transaction mode, run by
+# CloudNativePG, in front of platform-rw. authentik's web server opens one
+# database connection per request in flight, with no upper bound (uvicorn
+# workers, a thread per request, authentik's own pool forced off in
+# 2026.8.4); in a load test about 300 people signing in at once took 86
+# of the 100 slots and locked Forgejo, the exporter and replication out.
+# Behind this Pooler authentik waits in PgBouncer's queue instead: at most
+# instances x max_db_connections server connections, whatever the load.
+#
+# Only authentik connects here (pg_hba below); its LISTEN/NOTIFY and
+# session advisory locks bypass the pooler (postgresql.direct in
+# platform/authentik/helmrelease.yaml). Every number is in the budget that
+# mainbus test sums against max_connections (cluster.yaml).
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: platform-pooler-authentik
+  namespace: mainbus-db
+spec:
+  cluster:
+    name: platform
+  # Always the primary (the Service platform-rw).
+  type: rw
+  # Two, one per node (ADR-0032), with the PodDisruptionBudget below.
+  instances: 2
+  # A rolling update replaces one pod at a time and never runs a third: a
+  # surge pod would add max_db_connections server connections (and its
+  # auth_query pool) beyond the budget. The other pod serves meanwhile.
+  deploymentStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  pgbouncer:
+    # PgBouncer 1.26.1, CloudNativePG 1.30.2's default (in the operator
+    # binary), pinned by digest. Must match releases/<version>.yaml
+    # (db.pgbouncer.image); mainbus test checks it.
+    # yamllint disable-line rule:line-length
+    image: ghcr.io/cloudnative-pg/pgbouncer:1.26.1@sha256:9f648625e11f67f5171f1edd31648c7d02a1a4a5e1b8adf7d4a9db30dce8c22b
+    # A server connection is held for one transaction, not for a client's
+    # life. authentik supports it with postgresql.use_pgbouncer (no
+    # server-side cursors) and postgresql.direct for session state.
+    poolMode: transaction
+    parameters:
+      # Per instance: 10 server connections to the authentik database, never
+      # more (max_db_connections caps every user of the database together),
+      # and no reserve pool on top. Two instances: 20 (the budget).
+      default_pool_size: "10"
+      max_db_connections: "10"
+      reserve_pool_size: "0"
+      # Client connections are cheap (no backend behind them while idle).
+      # authentik's web server opens one per request in flight and closes it
+      # at the request's end (asgiref runs each request on a new thread;
+      # conn_max_age 0, platform/authentik/README.md); 500 per instance
+      # leaves room for the load tests' peak (about 86) several times
+      # over.
+      max_client_conn: "500"
+      # A query that waited 30 s for a server connection fails instead of
+      # queueing on: a sign-in that slow has failed for the person anyway.
+      # (gunicorn's 30 s timeout is a worker heartbeat, not a request
+      # timeout: nothing in authentik ends a slow request sooner.)
+      query_wait_timeout: "30"
+    # Only the authentik role, to its own database, over TLS. CloudNativePG
+    # puts these lines before its catch-all md5 rules (first match wins), so
+    # the reject lines keep every other role and database out of the pooler.
+    pg_hba:
+      - hostssl authentik authentik 0.0.0.0/0 scram-sha-256
+      - host all all 0.0.0.0/0 reject
+      - host all all ::/0 reject
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pgbouncer
+        app.kubernetes.io/instance: platform-pooler-authentik
+    spec:
+      # One per node, required (ADR-0032), as authentik's own pods.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              cnpg.io/poolerName: platform-pooler-authentik
+      containers:
+        - name: pgbouncer
+          # PgBouncer is one single-threaded process; it idles at a few MiB.
+          # No CPU limit (no throttling on a login burst). 50m is the load
+          # tests' estimate for 50 people (up to
+          # 195m under 300); memory at its measured 78 MiB working set.
+          resources:
+            requests:
+              cpu: ${sizing_db_pooler_authentik_requests_cpu:=50m}
+              memory: ${sizing_db_pooler_authentik_requests_memory:=96Mi}
+            limits:
+              memory: ${sizing_db_pooler_authentik_limits_memory:=128Mi}
+---
+# Keeps one pooler pod while a node drains (ADR-0032).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: platform-pooler-authentik
+  namespace: mainbus-db
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      cnpg.io/poolerName: platform-pooler-authentik

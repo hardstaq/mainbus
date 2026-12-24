@@ -1,0 +1,132 @@
+---
+# Cluster access through authentik (ADR-0017) on one RKE2 server: the API server's
+# authentication configuration, and the RKE2 drop-in that makes the API
+# server read it. Run from a play with `serial: 1` and `any_errors_fatal`,
+# after tasks/ca.yml has read the platform CA on the first server.
+#
+# The rke2_server role already wrote the drop-in and a configuration without
+# authenticators before RKE2's first start (tasks/first_start.yml), so the
+# API server runs with --authentication-config from its first boot. Here only
+# the configuration file changes (the first real one, a new client line, a
+# renewed CA): the API server reloads it by itself, without a restart, and
+# the run waits until it has (tasks/applied.yml). Only a server installed
+# before rke2_server did that is restarted once (tasks/restart.yml), and the
+# cluster is checked before the next server.
+
+- name: Skip without the platform CA
+  ansible.builtin.debug:
+    msg: >-
+      mainbus-ca does not exist yet (Flux has not deployed cert-manager and
+      mainbus-ca), so the API server does not trust authentik yet. Run `mainbus up`
+      again once `kubectl -n flux-system get kustomization mainbus-ca` is Ready.
+  when: cluster_access_ca_pem | length == 0
+
+- name: Stop here without the platform CA
+  ansible.builtin.meta: end_host
+  when: cluster_access_ca_pem | length == 0
+
+# /etc changed now would miss a snapshot that is already waiting for the next
+# boot, and the node would come back without this configuration.
+# node_maintenance's check, with this message.
+- name: Read the snapshot state and stop if one is pending
+  ansible.builtin.import_role:
+    name: node_maintenance
+    tasks_from: check_no_pending_snapshot
+  vars:
+    node_maintenance_snapshot_fail_msg: >-
+      {{ inventory_hostname }} has a snapshot that was never booted; changes
+      to /etc now would be lost at the next boot. See "A snapshot is pending"
+      in https://docs.hardstaq.com/mainbus/maintenance.html, then run again.
+
+# Before the API server is told to call authentik: it resolves auth.<domain>
+# through this entry (vars/main.yml, ADR-0026). Under the pending-snapshot
+# check above, since it changes /etc.
+- name: Resolve the platform names to Traefik's vpn entrypoint on the node
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "{{ cluster_access_hosts_marker }}"
+    block: "{{ cluster_access_hosts_block }}"
+    mode: "0644"
+
+# The kubelet gives the API server's pod (host network) a copy of
+# /etc/hosts made when the pod was created, so a block written or changed
+# after that (a node from before node_base wrote it, a new domain) never
+# reaches the running API server: "lookup
+# auth.<domain> on 185.12.64.1:53: no such host" with the block on disk.
+# Read the copy the running API server has; without the block, recreate its
+# pod, which the kubelet starts again from the same manifest with a new copy.
+- name: Read whether the running API server sees the platform names
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      pid=$(pgrep -xo kube-apiserver) || { echo no-apiserver; exit 0; }
+      grep -qxF -- {{ cluster_access_hosts_block | quote }} /proc/$pid/root/etc/hosts && echo sees || echo stale
+    executable: /bin/bash
+  register: cluster_access_apiserver_hosts
+  changed_when: false
+
+- name: Recreate this server's API server pod so it reads the node's /etc/hosts
+  ansible.builtin.include_tasks: recreate.yml
+  when: cluster_access_apiserver_hosts.stdout == 'stale'
+
+# containerd trusts the installation's registry (git.<domain>, Forgejo)
+# with this file: rke2_server's registries.yaml names it, and containerd
+# reads it at each pull from that host, so no restart. Public certificate.
+- name: Write mainbus-ca for pulls from the installation's registry
+  ansible.builtin.copy:
+    content: "{{ cluster_access_ca_pem | trim }}\n"
+    dest: "{{ mainbus_registry_ca_file }}"
+    mode: "0644"
+
+- name: Create the directory of the authentication configuration
+  ansible.builtin.file:
+    path: "{{ cluster_access_host_dir }}"
+    state: directory
+    mode: "0700"
+
+# What the API server may run now, for tasks/applied.yml: whether it already
+# trusted authentik (cluster_access_had_authentik in vars/main.yml).
+- name: Read the authentication configuration before writing it
+  ansible.builtin.slurp:
+    src: "{{ cluster_access_host_dir }}/{{ cluster_access_config_name }}"
+  register: cluster_access_previous
+  failed_when: false
+
+# Before the drop-in: when the drop-in is new, the restart below starts the
+# API server with this file already in place.
+- name: Write the authentication configuration
+  ansible.builtin.template:
+    src: authentication-config.yaml.j2
+    dest: "{{ cluster_access_host_dir }}/{{ cluster_access_config_name }}"
+    mode: "0600"
+  vars:
+    cluster_access_ca: "{{ cluster_access_ca_pem }}"
+
+- name: Label the directory for the API server
+  ansible.builtin.include_tasks: selinux.yml
+
+- name: Write the RKE2 drop-in
+  ansible.builtin.include_tasks: dropin.yml
+
+# Restart on what is running, not only on what changed in this run: a run
+# that wrote the drop-in and then failed before the restart would otherwise
+# leave the API server without the configuration for good, since the next
+# run sees the drop-in unchanged.
+- name: Check whether the running API server uses the authentication configuration
+  ansible.builtin.command:
+    cmd: pgrep -f -- '--authentication-config={{ cluster_access_pod_dir }}/{{ cluster_access_config_name }}'
+  register: cluster_access_running
+  changed_when: false
+  failed_when: cluster_access_running.rc > 1
+
+# Here, not in a handler: Ansible cannot run include_role from a handler,
+# and this server must be restarted and checked before the next one starts
+# (serial: 1). A fallback: a server rke2_server prepared before its first
+# start runs with the argument, and its drop-in is unchanged.
+- name: Restart this server's API server
+  ansible.builtin.include_tasks: restart.yml
+  when: cluster_access_dropin_result is changed or cluster_access_running.rc != 0
+
+# Before the next server (serial: 1): this one runs the file on disk.
+- name: Wait for the API server to apply the authentication configuration
+  ansible.builtin.include_tasks: applied.yml

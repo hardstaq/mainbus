@@ -1,0 +1,17 @@
+---
+# MainBus's own image (ADR-0029, platform/mainbus-ui/README.md "Image"):
+# once Flux has Forgejo and its registry account (forgejo-customer-objects
+# Ready), the image of mainbus-ui and vpn-leavers is built on the workstation
+# (mainbus image-oci), checked against the release file's digest and pushed to
+# the installation's own Forgejo registry, through `kubectl port-forward` to
+# Forgejo's Service. Nothing when the registry already has the digest. Then,
+# and only then, Flux's mainbus_image in mainbus-environment becomes this
+# image (40-flux.yml keeps the one Flux runs), so Flux never rolls the two
+# components to an image the registry does not have yet. If
+# Forgejo is not ready in time, it says so and changes nothing; the two
+# components wait for their image, the rest of the installation does not.
+- name: MainBus's own image in the installation's registry
+  hosts: hypervisor
+  gather_facts: false
+  roles:
+    - mainbus_image

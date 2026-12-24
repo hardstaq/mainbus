@@ -1,0 +1,59 @@
+---
+# Removes what the first version of this blueprint made: a deny stage that
+# refused sign-in to a person without an email address of their own, and the
+# alert and notification when such a user was created or changed. They are
+# not wanted: a customer may legitimately give one person two users
+# (an administrator and a regular one) with the same address, and a stage in
+# the authorization flow put one more flow page in front of every tool's
+# sign-in. A person without a usable address now notices where a tool needs
+# one (Vaultwarden, wg-portal, the recovery mail), as before.
+#
+# Every entry is state: absent, a no-op where the object never existed (a new
+# installation). Deleting the stage and the policies deletes, by Django's
+# cascade, their flow stage bindings (in default-authentication-flow,
+# default-recovery-flow and default-provider-authorization-implicit-consent)
+# and their policy bindings; the flows themselves were never changed. The
+# rules go first, as they name the transports and the policy.
+#
+# Kept while any installation may still hold those objects; once every one
+# has applied it (its BlueprintInstance "MainBus - User email" successful),
+# this file and its line in kustomization.yaml can go.
+version: 1
+metadata:
+  name: MainBus - User email
+  labels:
+    blueprints.goauthentik.io/description: >-
+      Removes the email address checks of an earlier version. Managed in Git (platform/authentik/blueprints).
+entries:
+  - model: authentik_events.notificationrule
+    state: absent
+    identifiers:
+      name: mainbus-user-email-invalid
+  - model: authentik_events.notificationrule
+    state: absent
+    identifiers:
+      name: mainbus-user-email-invalid-customer-admins
+  - model: authentik_events.notificationtransport
+    state: absent
+    identifiers:
+      name: mainbus-alertmanager-user-email
+  - model: authentik_events.notificationtransport
+    state: absent
+    identifiers:
+      name: mainbus-local-user-email
+  - model: authentik_events.notificationwebhookmapping
+    state: absent
+    identifiers:
+      name: mainbus-user-email-body
+  - model: authentik_stages_deny.denystage
+    state: absent
+    identifiers:
+      name: mainbus-user-email-refused
+  - model: authentik_policies_expression.expressionpolicy
+    state: absent
+    identifiers:
+      name: mainbus-user-email-refused
+  - model: authentik_policies_expression.expressionpolicy
+    state: absent
+    identifiers:
+      name: mainbus-user-email-invalid

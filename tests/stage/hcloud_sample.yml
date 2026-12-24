@@ -1,0 +1,148 @@
+---
+# The provider switch on a real inventory: run by
+# mainbus test with examples/environments/hcloud-sample's inventory, so environment.yml
+# and provider.yml are read as Ansible reads them. provider.yml's addresses
+# reach the shared variables (group_vars sets none that would win over
+# them), each node's private mainbus_node_ip wins over the group_vars
+# default and its ansible_host is provider.yml's, the sample selects no VM
+# component (no virtualization section, no
+# virtualization_infra_replicas), Traefik trusts the Load Balancer's
+# private address alone (ingress_trusted_ips, its /32), and
+# it passes mainbus up's judgement with
+# the one warning of its open operator sources.
+- name: The hcloud sample's provider values
+  hosts: localhost
+  gather_facts: false
+  vars:
+    sample_env: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/environment.yml')
+          | from_yaml).all.vars.mainbus_env }}
+    sample_provider: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/provider.yml')
+          | from_yaml).all.vars.mainbus_provider_addresses }}
+  tasks:
+    - name: The sample is hcloud, its addresses from provider.yml, its nodes' private addresses its own
+      ansible.builtin.assert:
+        that:
+          - mainbus_environment == 'hcloud-sample'
+          - mainbus_provider == 'hcloud'
+          - >-
+            mainbus_addresses == {'ingress': sample_provider.loadbalancer, 'vpn': sample_provider.vpn}
+          - mainbus_flux_variables.ingress_ip == sample_provider.loadbalancer
+          - mainbus_flux_variables.forgejo_ssh_ip is not defined
+          - mainbus_flux_variables.forgejo_ssh_host is not defined
+          - mainbus_flux_variables.vpn_ip == sample_provider.vpn
+          - mainbus_flux_variables.ingress_trusted_ips == sample_env.hcloud.network.loadbalancer_ip ~ '/32'
+          - mainbus_api_endpoint == sample_provider.loadbalancer
+          - >-
+            mainbus_node_ips == {'mainbus-node-1': '10.0.1.11', 'mainbus-node-2': '10.0.1.12',
+                                 'mainbus-node-3': '10.0.1.13'}
+          - groups['mainbus_nodes'] | map('extract', hostvars, 'ansible_host') | list
+            == ['203.0.113.11', '203.0.113.12', '203.0.113.13']
+          - mainbus_pod_nameservers == []
+          - not (mainbus_vm_component | bool)
+          - "'virtualization_infra_replicas' not in mainbus_flux_variables"
+          - mainbus_env_problems == []
+          - mainbus_env_warnings | length == 1
+          - mainbus_env_warnings[0] is search('operator_sources is open')
+        fail_msg: >-
+          provider {{ mainbus_provider }}, addresses {{ mainbus_addresses }}, API {{ mainbus_api_endpoint }},
+          nodes {{ mainbus_node_ips }}, problems {{ mainbus_env_problems }}, warnings {{ mainbus_env_warnings }}
+        quiet: true
+
+    # mainbus reserve's own judgement (roles/hcloud_reserve): only what it
+    # builds from, so the sample passes as it is, and an environment
+    # with no hosts and no firewall section
+    # is told what to add.
+    - name: The judgement of mainbus reserve reads only what it builds from
+      vars:
+        reserve: "{{ sample_env | mainbus_hcloud_reserve_problems(mainbus_env_file, mainbus_node_ips) }}"
+        bare: "{{ {'hcloud': sample_env.hcloud} | mainbus_hcloud_reserve_problems(mainbus_env_file, {}) }}"
+        closed: >-
+          {{ sample_env | combine({'firewall': {'operator_sources': []}})
+             | mainbus_hcloud_reserve_problems(mainbus_env_file, mainbus_node_ips) }}
+        elsewhere: >-
+          {{ sample_env | combine({'hcloud': {'location': 'ash'}}, recursive=true)
+             | mainbus_hcloud_reserve_problems(mainbus_env_file, mainbus_node_ips) }}
+      ansible.builtin.assert:
+        that:
+          - reserve == []
+          - bare | select('search', 'lacks firewall.operator_sources') | list | length == 1
+          - bare | select('search', 'No hosts in mainbus_nodes') | list | length == 1
+          - closed | select('search', 'firewall.operator_sources must list') | list | length == 1
+          - elsewhere | select('search', 'hcloud.location must be fsn1, nbg1 or hel1') | list | length == 1
+        fail_msg: "sample {{ reserve }}, bare {{ bare }}, closed {{ closed }}, elsewhere {{ elsewhere }}"
+        quiet: true
+
+    # The optional sizes (hcloud.volumes.data_gb, images_gb,
+    # hcloud.loadbalancer_type): the sample has none, which passes, and so
+    # do sizes Hetzner sells; others are refused by mainbus up's preflight, the
+    # nodes and mainbus reserve.
+    - name: The Volume sizes and the Load Balancer type are judged
+      vars:
+        sized: "{{ {'hcloud': {'volumes': {'data_gb': 200, 'images_gb': 10}, 'loadbalancer_type': 'lb21'}} }}"
+        bad: >-
+          {{ {'hcloud': {'volumes': {'data_gb': 5, 'images_gb': '40'}, 'loadbalancer_type': 'big'}}
+             | mainbus_hcloud_size_problems }}
+        not_a_map: "{{ {'hcloud': {'volumes': 100}} | mainbus_hcloud_size_problems }}"
+        in_env: >-
+          {{ sample_env | combine({'hcloud': {'volumes': {'data_gb': 20000}}}, recursive=true)
+             | mainbus_hcloud_problems(mainbus_env_file, mainbus_node_ips, sample_provider, mainbus_node_hosts) }}
+      ansible.builtin.assert:
+        that:
+          - sample_env | mainbus_hcloud_size_problems == []
+          - sized | mainbus_hcloud_size_problems == []
+          - bad | length == 3
+          - bad[0] is search('^hcloud.volumes.data_gb must be a whole number of GB from 10 to 10240')
+          - bad[1] is search('^hcloud.volumes.images_gb must be .* Found. 40$')
+          - bad[2] is search('^hcloud.loadbalancer_type must be')
+          - not_a_map | length == 1 and not_a_map[0] is search('^hcloud.volumes must map data_gb and images_gb')
+          - in_env | select('search', 'hcloud.volumes.data_gb must be') | list | length == 1
+        fail_msg: "bad {{ bad }}, not a map {{ not_a_map }}, in the environment {{ in_env }}"
+        quiet: true
+
+    # What mainbus reserve builds and what the rest of the provider layer
+    # expects of it agree, on the sample: the Load Balancer's private
+    # address is the one Traefik trusts (ingress_trusted_ips) and the
+    # node firewall admits on 6443 (mainbus_firewall_lb_sources); the
+    # API's health check is http /readyz with tls, which the API server
+    # answers anonymously on hcloud alone (cluster_access); the Floating
+    # IP is the one the servers' reconcile looks up, on the same
+    # endpoint; the Load Balancer carries no Git over SSH (HTTPS only,
+    # ADR-0038), and Traefik's hcloud values add no host
+    # port for it.
+    - name: Read mainbus reserve's and cluster_access's variables
+      ansible.builtin.include_vars:
+        file: "{{ item }}"
+      loop:
+        - "{{ playbook_dir }}/../../ansible/roles/hcloud_reserve/defaults/main.yml"
+        - "{{ playbook_dir }}/../../ansible/roles/hcloud_reserve/vars/main.yml"
+        - "{{ playbook_dir }}/../../ansible/roles/cluster_access/vars/main.yml"
+
+    - name: What mainbus reserve builds is what the provider layer expects of it
+      vars:
+        traefik: >-
+          {{ (lookup('ansible.builtin.file', playbook_dir ~ '/../../platform/traefik/hcloud/helmchartconfig.yaml')
+              | from_yaml).spec.valuesContent | from_yaml }}
+        services: "{{ hcloud_reserve_services | items2dict(key_name='listen_port', value_name='destination_port') }}"
+        proxied: >-
+          {{ hcloud_reserve_services | selectattr('proxyprotocol') | map(attribute='listen_port') | sort }}
+        api_check: "{{ (hcloud_reserve_services | selectattr('listen_port', 'eq', 6443) | first).health_check }}"
+      ansible.builtin.assert:
+        that:
+          - hcloud_reserve_net.loadbalancer_ip ~ '/32' == mainbus_flux_variables.ingress_trusted_ips
+          - mainbus_firewall_lb_sources == [hcloud_reserve_net.loadbalancer_ip ~ '/32']
+          - >-
+            api_check.protocol == 'http' and api_check.port == 6443 and api_check.http.path == '/readyz'
+            and api_check.http.tls and api_check.http.status_codes == ['200']
+          - cluster_access_anonymous_readyz | bool
+          - hcloud_reserve_names.floating_ip == mainbus_hcloud_vpn_floating_ip
+          - hcloud_reserve_endpoint == mainbus_hcloud_api_endpoint
+          - services.keys() | sort == [80, 443, 6443]
+          - services[6443] == 6443 and proxied == [80, 443]
+          - traefik.ports.values() | selectattr('hostPort', 'defined') | list == []
+        fail_msg: >-
+          reserve {{ hcloud_reserve_net }}, {{ hcloud_reserve_services }}, {{ hcloud_reserve_names }};
+          trusted {{ mainbus_flux_variables.ingress_trusted_ips }}, firewall lb {{ mainbus_firewall_lb_sources }},
+          anonymous readyz {{ cluster_access_anonymous_readyz }}, floating IP {{ mainbus_hcloud_vpn_floating_ip }}
+        quiet: true

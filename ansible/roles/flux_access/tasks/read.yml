@@ -1,0 +1,75 @@
+---
+# Proves each deploy key can read its repository and the ref Flux reads is
+# there, so a missing key fails with instructions instead of as a
+# FluxInstance or a GitRepository that never becomes ready. One check per
+# Git source (mainbus_flux_sources, group_vars): the environment's, the
+# FluxInstance's sync, and the code's (ADR-0040), each with
+# its own key, URL, ref and pinned host keys (flux_access_sources, defaults:
+# the preflight passes those whose key exists). Part of the preflight
+# (roles/preflight), and of tasks/main.yml when no preflight ran. Changes
+# nothing but the pinned host keys files. Sets:
+#   flux_access_problem     empty, or what is wrong and how to fix it, for
+#                           every source
+#   flux_access_remote_sha  the commit of the environment's sync branch on
+#                           the remote, or ''
+#   flux_access_code_sha    the commit of the code's ref
+#                           (the peeled commit of an annotated tag), or ''
+
+- name: Write the pinned host keys for the check
+  ansible.builtin.copy:
+    content: |
+      {% for line in item.known_hosts %}
+      {{ line }}
+      {% endfor %}
+    dest: "{{ flux_access_known_hosts_dir }}/{{ flux_access_known_hosts_files[item.name] }}"
+    mode: "0600"
+  loop: "{{ flux_access_sources }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# `git ls-remote` reads without cloning; the git module has no such mode.
+# Any full ref, not only branches: the ref itself, and its peeled line
+# <ref>^{} where it is an annotated tag (the commit Flux checks out).
+- name: Check that each deploy key can read its repository
+  ansible.builtin.command:
+    argv: [git, ls-remote, "{{ item.url }}", "{{ flux_access_full_ref }}", "{{ flux_access_full_ref }}^{}"]
+  vars:
+    flux_access_source: "{{ item }}"
+  # Only the deploy key: no ~/.ssh/config (which may add a personal key for
+  # github.com) and no agent, or the check would pass with the wrong key.
+  environment:
+    SSH_AUTH_SOCK: ""
+    GIT_SSH_COMMAND: >-
+      ssh -F /dev/null -i {{ item.key }} -o IdentitiesOnly=yes
+      -o UserKnownHostsFile={{ flux_access_known_hosts_dir }}/{{ flux_access_known_hosts_files[item.name] }}
+      -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10
+  loop: "{{ flux_access_sources }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: flux_access_ls_all
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Nothing judged yet in this run
+  ansible.builtin.set_fact:
+    flux_access_judged: []
+
+- name: Judge each source
+  ansible.builtin.set_fact:
+    flux_access_judged: "{{ flux_access_judged + [{'name': item.item.name, 'sha': flux_access_sha,
+                                                    'problem': flux_access_source_problem}] }}"
+  vars:
+    flux_access_source: "{{ item.item }}"
+    flux_access_ls: "{{ item }}"
+  loop: "{{ flux_access_ls_all.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Judge the access to the repositories
+  ansible.builtin.set_fact:
+    flux_access_remote_sha: "{{ flux_access_judged | selectattr('name', 'equalto', 'flux-system')
+                                | map(attribute='sha') | first | default('') }}"
+    flux_access_code_sha: "{{ flux_access_judged | selectattr('name', 'equalto', 'mainbus-code')
+                              | map(attribute='sha') | first | default('') }}"
+    flux_access_problem: "{{ flux_access_judged | map(attribute='problem') | select | join(' ') }}"

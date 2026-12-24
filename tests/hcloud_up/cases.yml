@@ -1,0 +1,439 @@
+---
+# The cases of stub_run.yml, in order, on one stub: the first mainbus up of an
+# environment from nothing, step by step as the operator runs it, then
+# every step again.
+
+# 0. An hcloud environment without a platform yet
+# (https://docs.hardstaq.com/mainbus/environments.html#an-environment-without-a-release):
+# the hcloud sample's hosts and its hcloud and firewall sections, nothing else, in Hetzner projects of its own
+# (the sample sits next to it). mainbus reserve builds from it, and mainbus
+# up's preflight names what it still lacks, with no call. Then mainbus
+# reserve's absent, so the sample starts from an empty project (the Primary IPs
+# are named like the nodes in both).
+- name: An environment without a platform yet, in a directory of its own
+  vars:
+    sample: >-
+      {{ (lookup('ansible.builtin.file', repo ~ '/examples/environments/hcloud-sample/inventory/environment.yml')
+          | from_yaml).all }}
+    projects: {projects: {cluster: mainbus-early, backup: mainbus-early-backup}}
+  block:
+    - name: The directory of the environment early
+      ansible.builtin.file:
+        path: "{{ up_dir }}/environments/early/inventory"
+        state: directory
+        mode: "0700"
+
+    - name: Its environment.yml, the sample's provider sections only
+      ansible.builtin.copy:
+        content: >-
+          {{ {'all': {'vars': {'mainbus_env': {'hcloud': sample.vars.mainbus_env.hcloud | combine(projects),
+                                               'firewall': sample.vars.mainbus_env.firewall}},
+                      'children': sample.children}} | to_nice_yaml }}
+        dest: "{{ up_dir }}/environments/early/inventory/environment.yml"
+        mode: "0644"
+
+- name: Make reserve of early
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: mainbus reserve of early
+    run_playbook: 05-reserve.yml
+    env_dir: "{{ up_dir }}/environments/early"
+
+- name: What mainbus reserve made for early
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/objects"
+    return_content: true
+  register: early_objects
+
+- name: Make reserve takes early as it is, in the sample's location, for its three nodes
+  vars:
+    early_provider: "{{ (lookup('ansible.builtin.file', up_dir ~ '/environments/early/inventory/provider.yml')
+                         | from_yaml).all }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - early_provider.children.mainbus_nodes.hosts.keys() | sort == nodes
+      - early_objects.json.primary_ips | map(attribute='name') | sort == nodes
+      - early_objects.json.primary_ips | map(attribute='labels.mainbus/env') | unique == ['early']
+      - early_objects.json.load_balancers | map(attribute='location.name') | list == ['nbg1']
+      # No hcloud.loadbalancer_type in the sample: the default.
+      - early_objects.json.load_balancers | map(attribute='load_balancer_type.name') | list == ['lb11']
+    fail_msg: "rc {{ run.rc }}: {{ run.failed }} {{ early_objects.json.primary_ips | to_json }}"
+    quiet: true
+
+- name: Make up's preflight of early
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: mainbus up's preflight of early
+    run_playbook: preflight.yml
+    env_dir: "{{ up_dir }}/environments/early"
+
+# Before its onboarding
+# (https://docs.hardstaq.com/mainbus/hcloud.html#the-first-mainbus-up)
+# it lacks the keys every environment holds, and pod traffic encryption,
+# which hcloud requires: the preflight is refused with no call.
+- name: Make up refuses early for what it still lacks, with no call
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - run.problems | select('search', 'environment.yml lacks release, domain, ') | list | length == 1
+      - run.problems | select('search', 'encrypt_pod_traffic must be true on hcloud') | list | length == 1
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.problems }}"
+    quiet: true
+
+- name: Make reserve's absent for early
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: mainbus reserve's absent for early
+    run_playbook: 05-reserve.yml
+    env_dir: "{{ up_dir }}/environments/early"
+    run_extra: {hcloud_reserve_state: absent}
+
+- name: Nothing of early is left
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/objects"
+    return_content: true
+  register: after_early
+
+- name: The project is empty again
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - after_early.json.values() | map('length') | sum == 0
+    fail_msg: "rc {{ run.rc }}: {{ run.failed }} {{ after_early.json | to_json }}"
+    quiet: true
+
+# 1. mainbus up before anything: the preflight sends nothing to Hetzner (no
+# provider.yml, so nothing to compare) and names mainbus reserve.
+- name: The preflight before mainbus reserve
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the preflight before mainbus reserve
+    run_playbook: preflight.yml
+
+- name: Before mainbus reserve the preflight is refused, names mainbus reserve and calls nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - run.problems | length == 1
+      - run.problems[0] is search("The provider's addresses are missing.*Run mainbus reserve")
+      - run.failed | select('search', 'Nothing was changed') | list | length == 1
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.problems }} {{ run.failed }}"
+    quiet: true
+
+# 2. mainbus reserve, with the environment's own sizes (hcloud.volumes,
+# hcloud.loadbalancer_type) instead of the defaults.
+- name: The sample's own Volume sizes and Load Balancer type
+  ansible.builtin.replace:
+    path: "{{ env_file }}"
+    regexp: '^(\s+)server_type: cpx42$'
+    replace: "\\1server_type: cpx42\n\\1volumes: {data_gb: 120, images_gb: 50}\n\\1loadbalancer_type: lb21"
+
+- name: Make reserve
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: mainbus reserve
+    run_playbook: 05-reserve.yml
+
+- name: What mainbus reserve made
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/objects"
+    return_content: true
+  register: after_reserve
+
+- name: Make reserve wrote provider.yml, the Load Balancer of the environment's type
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - provider_file is file
+      - (env_dir ~ '/.secrets/id_ed25519.pub') is file
+      - after_reserve.json.load_balancers | map(attribute='load_balancer_type.name') | list == ['lb21']
+    fail_msg: "{{ run.failed }} {{ after_reserve.json.load_balancers | to_json }}"
+    quiet: true
+
+- name: The addresses mainbus reserve gave
+  ansible.builtin.set_fact:
+    provider: "{{ (lookup('ansible.builtin.file', provider_file) | from_yaml).all }}"
+
+# 3. The VPN's endpoint is the Floating IP mainbus reserve got: until the
+# operator writes it into environment.yml, mainbus up refuses.
+- name: The preflight with the sample's vpn.endpoint
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the preflight with another vpn.endpoint
+    run_playbook: preflight.yml
+
+- name: A vpn.endpoint that is not the Floating IP is refused, with GETs only
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.problems | select('search', 'vpn.endpoint on hcloud is the VPN Floating IP on port 51821, '
+                                       ~ provider.vars.mainbus_provider_addresses.vpn ~ ':51821') | list | length == 1
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.problems }}"
+    quiet: true
+  when: provider.vars.mainbus_provider_addresses.vpn != '203.0.113.20'
+
+- name: The operator writes the Floating IP into vpn.endpoint
+  ansible.builtin.replace:
+    path: "{{ env_file }}"
+    regexp: '^(\s+endpoint:) 203\.0\.113\.20:51821$'
+    replace: '\1 {{ provider.vars.mainbus_provider_addresses.vpn }}:51821'
+
+# 4. Before mainbus node-image: the preflight names it, and nothing else.
+- name: The preflight before mainbus node-image
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the preflight before mainbus node-image
+    run_playbook: preflight.yml
+
+- name: Before mainbus node-image the preflight is refused, names mainbus node-image, with GETs only
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.log | length > 0
+      - run.problems | length == 1
+      - run.problems[0] is search('No snapshot labelled mainbus/os=.*Run mainbus node-image -e hcloud-sample')
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.problems }} {{ run.failed }}"
+    quiet: true
+
+# 5. mainbus node-image.
+- name: Make node-image
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: mainbus node-image
+    run_playbook: 07-node-image.yml
+
+- name: Make node-image made the snapshot and deleted its server
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/objects"
+    return_content: true
+  register: after_image
+
+- name: One snapshot, labelled for the environment, and no server
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - after_image.json.servers == []
+      - >-
+        after_image.json.images | selectattr('type', 'eq', 'snapshot') | map(attribute='labels.mainbus/env') | list
+        == [env]
+    fail_msg: "rc {{ run.rc }}: {{ run.failed }}"
+    quiet: true
+
+# 6. mainbus up's preflight passes, with GETs only and the warning of the
+# open operator sources; then the nodes.
+- name: The preflight after mainbus node-image
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the preflight of the first mainbus up
+    run_playbook: preflight.yml
+
+- name: The preflight of the first mainbus up passes with GETs only
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes == []
+      - run.problems == []
+      - run.warnings | select('search', 'operator_sources is open') | list | length == 1
+      # The servers' failover token was asked for the VPN Floating IP too.
+      - >-
+        run.log | selectattr('path', 'eq', '/v1/floating_ips') | map(attribute='token') | unique | list == ['write']
+        and run.log | selectattr('path', 'eq', '/v1/floating_ips') | list | length == 2
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.problems }} {{ run.warnings }} {{ run.log }}"
+    quiet: true
+
+- name: The nodes, as mainbus up runs them after its preflight
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the nodes of the first mainbus up
+    run_playbook: 10-hcloud-nodes.yml
+
+- name: Read what the stub holds after the first mainbus up
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/objects"
+    return_content: true
+  register: after_up
+
+- name: The nodes run, each from the snapshot and at its Primary IP
+  vars:
+    snapshot_id: "{{ after_up.json.images | selectattr('type', 'eq', 'snapshot') | map(attribute='id') | first }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - after_up.json.servers | map(attribute='name') | sort == nodes
+      - after_up.json.servers | map(attribute='status') | unique == ['running']
+      - after_up.json.servers | map(attribute='rescue_enabled') | unique == [false]
+      - after_up.json.servers | map(attribute='image.id') | unique == [snapshot_id | int]
+      - >-
+        after_up.json.servers | map(attribute='public_net.ipv4.ip') | list
+        == nodes | map('extract', provider.children.mainbus_nodes.hosts) | map(attribute='ansible_host') | list
+      # The environment's sizes; the seeds are gone after the first boot.
+      - >-
+        after_up.json.volumes | map(attribute='name') | sort
+        == nodes | product(['data', 'images']) | map('join', '-') | sort
+      - after_up.json.volumes | selectattr('name', 'search', '-data$') | map(attribute='size') | unique == [120]
+      - after_up.json.volumes | selectattr('name', 'search', '-images$') | map(attribute='size') | unique == [50]
+    fail_msg: "rc {{ run.rc }}: {{ run.failed }} {{ after_up.json.servers | to_json }} {{ after_up.json.volumes }}"
+    quiet: true
+
+# 7. Every step again, as a rerun of the whole sequence: nothing is written.
+- name: Every step again writes nothing
+  ansible.builtin.include_tasks: again.yml
+  loop: [05-reserve.yml, 07-node-image.yml, preflight.yml, 10-hcloud-nodes.yml]
+  loop_control:
+    loop_var: step
+
+# 7b. Smaller sizes than the environment has: a Volume never shrinks, so
+# mainbus up's preflight and the nodes refuse with GETs only; the Load
+# Balancer's type is changed by mainbus reserve, with its one call, and the
+# environment keeps that type from then on.
+- name: Smaller Volumes and another Load Balancer type in environment.yml
+  ansible.builtin.replace:
+    path: "{{ env_file }}"
+    regexp: "{{ item.from }}"
+    replace: "{{ item.to }}"
+  loop:
+    - {from: 'data_gb: 120,', to: 'data_gb: 100,'}
+    - {from: 'loadbalancer_type: lb21$', to: 'loadbalancer_type: lb11'}
+
+- name: Make up's preflight with smaller Volumes
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the preflight with smaller Volumes
+    run_playbook: preflight.yml
+
+- name: A Volume that would shrink is refused by the preflight, with GETs only
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.problems | length == 3
+      - >-
+        run.problems | select('search', '^The Volume mainbus-node-[123]-data is 120 GB, more than'
+                                         ~ ' hcloud.volumes.data_gb 100: Hetzner never shrinks a Volume')
+        | list | length == 3
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.problems }}"
+    quiet: true
+
+- name: The nodes with smaller Volumes
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the nodes with smaller Volumes
+    run_playbook: 10-hcloud-nodes.yml
+
+- name: The nodes refuse a Volume that would shrink before any write
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.failed | select('search', 'is 120 GB, more than hcloud.volumes.data_gb 100') | list | length == 1
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: Make reserve with another Load Balancer type
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: mainbus reserve with another Load Balancer type
+    run_playbook: 05-reserve.yml
+
+- name: Read the Load Balancer after mainbus reserve
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/objects"
+    return_content: true
+  register: after_change
+
+- name: Make reserve changes the Load Balancer's type, with that one write
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes | length == 1
+      - run.writes[0] is match('POST /load_balancers/[0-9]+/actions/change_type$')
+      - after_change.json.load_balancers | map(attribute='load_balancer_type.name') | list == ['lb11']
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: The environment's Volume sizes again
+  ansible.builtin.replace:
+    path: "{{ env_file }}"
+    regexp: 'data_gb: 100,'
+    replace: 'data_gb: 120,'
+
+# 8. The preflight's refusals, each with GETs only.
+- name: The preflight with a Write token Hetzner does not take
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the preflight with an unknown Write token
+    run_playbook: preflight.yml
+    run_token: "{{ other_token }}"
+
+- name: A Write token Hetzner refuses is refused before anything
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.problems | length == 1
+      - run.problems[0] is search('Hetzner did not answer .* with the Write token \(HCLOUD_TOKEN\)')
+      - run.problems[0] is search('mainbus hcloud-token-set -e hcloud-sample --project cluster --force')
+    fail_msg: "rc {{ run.rc }}: {{ run.problems }} {{ run.failed }}"
+    quiet: true
+
+- name: The preflight with a failover token Hetzner does not take
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the preflight with an unknown failover token
+    run_playbook: preflight.yml
+    run_failover: "{{ other_token }}"
+
+- name: A failover token Hetzner refuses is refused, never written to the servers
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.problems | length == 1
+      - run.problems[0] is search('failover token .*--kind failover --force')
+    fail_msg: "rc {{ run.rc }}: {{ run.problems }} {{ run.failed }}"
+    quiet: true
+
+- name: The preflight without the failover token
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the preflight without the failover token
+    run_playbook: preflight.yml
+    run_no_failover: true
+
+- name: A run without the tokens bin/mainbus decrypts is refused before any call
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - run.problems | length == 1
+      - run.problems[0] is search('MAINBUS_HCLOUD_FAILOVER_TOKEN.*mainbus up -e hcloud-sample')
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.problems }}"
+    quiet: true
+
+- name: A provider.yml whose Load Balancer address is not Hetzner's
+  ansible.builtin.replace:
+    path: "{{ provider_file }}"
+    regexp: '^(\s+loadbalancer:) \S+$'
+    replace: '\1 198.51.100.99'
+
+- name: The preflight with that provider.yml
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the preflight with another Load Balancer address
+    run_playbook: preflight.yml
+
+- name: Hetzner and provider.yml disagreeing is refused
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.problems | length == 1
+      - run.problems[0] is search("provider.yml gives the Load Balancer's address 198.51.100.99, but")
+      - run.problems[0] is search('Run mainbus reserve -e hcloud-sample')
+    fail_msg: "rc {{ run.rc }}: {{ run.problems }}"
+    quiet: true

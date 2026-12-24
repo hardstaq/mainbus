@@ -1,0 +1,6 @@
+---
+- name: Create and start the node VMs
+  hosts: hypervisor
+  gather_facts: false
+  roles:
+    - libvirt_vm

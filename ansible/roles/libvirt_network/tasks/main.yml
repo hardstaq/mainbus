@@ -1,0 +1,14 @@
+---
+# The environment's own NAT network. Never touches any other libvirt network
+# or the host's interfaces: it creates one bridge, named after the
+# environment, and NATs out through whatever the host already uses.
+
+# The domains whose network a restart would cut (tasks/pending.yml): the
+# selection is env_teardown's, as for env_power.
+- name: Select the domains MainBus created for this environment
+  ansible.builtin.import_role:
+    name: env_teardown
+    tasks_from: targets
+
+- name: Define and start the network
+  ansible.builtin.include_tasks: network.yml

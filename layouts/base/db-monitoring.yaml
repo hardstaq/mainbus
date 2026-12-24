@@ -1,0 +1,28 @@
+---
+# Monitoring scrapes the platform database's instances (platform/db/README.md,
+# "Monitoring"): the PodMonitor, after monitoring-metrics has installed its CRD.
+# Its own Kustomization so that db, which authentik, Forgejo, Vaultwarden
+# and the VPN wait for, never waits for monitoring. Nothing depends on it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: db-monitoring
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: monitoring-metrics
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/db/monitoring
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

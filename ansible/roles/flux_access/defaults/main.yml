@@ -1,0 +1,6 @@
+---
+# The Git sources tasks/read.yml checks: every source Flux reads
+# (mainbus_flux_sources, group_vars). The preflight names only those whose
+# deploy key exists (roles/preflight, preflight_flux_sources_keyed): it
+# reports a missing key itself and still checks the other source.
+flux_access_sources: "{{ mainbus_flux_sources }}"

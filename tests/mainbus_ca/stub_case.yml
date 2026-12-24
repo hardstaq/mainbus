@@ -1,0 +1,87 @@
+---
+# One case of stub_run.yml. A case with ca: sets the cluster's state from
+# scratch (old: the in-cluster CA and its certificates, none: a fresh
+# cluster); without it, the state the previous case left goes on.
+- name: Set the cluster's state ({{ case.name }})
+  ansible.builtin.copy:
+    dest: "{{ state }}/{{ item.key }}"
+    content: "{{ item.value }}"
+    mode: "0600"
+  loop: "{{ (fixtures[case.ca] | dict2items) if case.ca is defined else [] }}"
+  vars:
+    old_b64: "{{ lookup('ansible.builtin.file', stub_dir ~ '/old.crt') | b64encode }}"
+    leaf: >-
+      {{ (leaf_pem ~ lookup('ansible.builtin.file', stub_dir ~ '/old.crt')) | b64encode }}
+    leaf_pem: "-----BEGIN CERTIFICATE-----\nLEAF\n-----END CERTIFICATE-----\n"
+    # Namespace, name (the Secret's too) and issuer of each Certificate.
+    certificates:
+      - [mainbus-monitoring, grafana-tls, mainbus-ca]
+      - [mainbus-other, other-tls, elsewhere]
+      - [mainbus-vpn, wg-portal-tls, mainbus-ca]
+    cert: >-
+      {"items": [{% for c in certificates %}{{ ',' if not loop.first }}{"metadata": {"namespace": "{{ c[0] }}",
+      "name": "{{ c[1] }}", "generation": 1}, "spec": {"secretName": "{{ c[1] }}", "issuerRef":
+      {"kind": "ClusterIssuer", "name": "{{ c[2] }}"}}, "status": {"conditions": [{"type": "Ready",
+      "status": "True"}]}}{% endfor %}]}
+    fixtures:
+      old:
+        ca: "mainbus-ca|{{ old_b64 }}|{{ old_b64 }}"
+        old: "{{ case.old | default('') }}"
+        certs.json: "{{ cert }}"
+        tls: |
+          cert-manager/mainbus-ca|{{ old_b64 }}|{{ old_b64 }}
+          mainbus-monitoring/grafana-tls|{{ leaf }}|{{ old_b64 }}
+          mainbus-other/other-tls|{{ leaf }}|{{ old_b64 }}
+          mainbus-vpn/wg-portal-tls|{{ leaf }}|{{ old_b64 }}
+        pods: |
+          mainbus-monitoring|grafana-abc|Running|ReplicaSet| grafana-tls kube-api-access
+          mainbus-monitoring|bare|Running|| grafana-tls
+          mainbus-monitoring|done|Succeeded|Job| grafana-tls
+          mainbus-other|other|Running|ReplicaSet| other-tls
+      none:
+        ca: ""
+        old: ""
+        tls: ""
+        pods: ""
+
+- name: No Certificate CRD on a fresh cluster ({{ case.name }})
+  ansible.builtin.file:
+    path: "{{ state }}/certs.json"
+    state: absent
+  when: case.ca | default('') == 'none'
+
+- name: Forget the calls ({{ case.name }})
+  ansible.builtin.copy:
+    dest: "{{ state }}/calls"
+    content: ""
+    mode: "0600"
+
+- name: Run the role ({{ case.name }})
+  block:
+    - name: Include mainbus_ca ({{ case.name }})
+      ansible.builtin.include_role:
+        name: mainbus_ca
+      vars:
+        mainbus_ca_script_env: >-
+          {{ {'MAINBUS_SECRETS_DIR': mainbus_secrets_dir, 'AGE': mainbus_bin_dir ~ '/age',
+              'AGE_KEYGEN': mainbus_bin_dir ~ '/age-keygen', 'MAINBUS_DOMAIN': mainbus_domain,
+              'MAINBUS_CA_RENEW_DAYS': case.renew_days | default(90) | string} }}
+
+    - name: Not refused ({{ case.name }})
+      ansible.builtin.set_fact:
+        case_result: ""
+  rescue:
+    - name: Keep the refusal ({{ case.name }})
+      ansible.builtin.set_fact:
+        case_result: "{{ ansible_failed_result.msg | default('failed without a message') }}"
+
+- name: The calls that changed something ({{ case.name }})
+  ansible.builtin.assert:
+    that:
+      - lookup('ansible.builtin.file', state ~ '/calls').splitlines() | map('trim') | list == case.calls
+      - (case.refused | default('')) == '' and case_result == ''
+        or (case.refused | default('')) != '' and case_result is search(case.refused)
+    fail_msg: >-
+      {{ case.name }}: calls {{ lookup('ansible.builtin.file', state ~ '/calls').splitlines() }},
+      result '{{ case_result }}'
+    quiet: true

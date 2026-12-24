@@ -1,0 +1,40 @@
+---
+# Whose key a kind is, before any write with it (ADR-0046, "Credentials";
+# https://docs.hardstaq.com/mainbus/aws.html#how-a-run-gets-the-keys): sts:GetCallerIdentity (no
+# permission needed) must answer the environment's account and the kind's
+# IAM user, mainbus-<env>-<kind>, or the run stops here having written
+# nothing. A key of another environment, another account or a person's
+# own is refused. Every aws play includes it once per kind it uses
+# (include_role aws_reserve, tasks_from identity, with
+# aws_reserve_identity_kind); a kind already proven in this run is not asked
+# again.
+- name: Ask AWS whose the key is, {{ aws_reserve_identity_kind }}
+  mainbus_aws:
+    kind: "{{ aws_reserve_identity_kind }}"
+    service: sts
+    region: "{{ mainbus_aws_region }}"
+    action: GetCallerIdentity
+    endpoint_override: "{{ mainbus_aws_endpoint_override }}"
+  register: aws_reserve_identity
+  when: aws_reserve_identity_kind not in aws_reserve_identity_proven | default([])
+
+- name: Stop unless it is the environment's user in its account, {{ aws_reserve_identity_kind }}
+  vars:
+    user: "{{ mainbus_aws_user_prefix }}{{ aws_reserve_identity_kind | replace('_', '-') }}"
+    expected: arn:aws:iam::{{ mainbus_aws_account_id }}:user/{{ user }}
+  ansible.builtin.assert:
+    that:
+      - aws_reserve_identity.result.Account | default('') | string == mainbus_aws_account_id
+      - aws_reserve_identity.result.Arn | default('') == expected
+    fail_msg: >-
+      The {{ aws_reserve_identity_kind }} key stored for {{ mainbus_environment }} belongs to
+      {{ aws_reserve_identity.result.Arn | default('nobody') }} in account
+      {{ aws_reserve_identity.result.Account | default('?') }}, not to {{ expected }}: a key of another environment,
+      account or person. Nothing was changed. Store the right one: mainbus aws-key-set -e {{ mainbus_environment }}
+      --kind {{ aws_reserve_identity_kind }} --force (https://docs.hardstaq.com/mainbus/aws.html#the-key-ceremony).
+    quiet: true
+  when: aws_reserve_identity_kind not in aws_reserve_identity_proven | default([])
+
+- name: Remember that the key is proven, {{ aws_reserve_identity_kind }}
+  ansible.builtin.set_fact:
+    aws_reserve_identity_proven: "{{ aws_reserve_identity_proven | default([]) | union([aws_reserve_identity_kind]) }}"

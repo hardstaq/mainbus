@@ -1,0 +1,94 @@
+---
+# One run of a playbook as bin/mainbus runs it for mainbus reserve, mainbus
+# node-image or mainbus up, with the test environment's inventory, against the
+# stub API and the two stub ssh programs (mainbus node-image's and the
+# nodes'), the tokens in the environment only: HCLOUD_TOKEN (the Write
+# token unless run_token says otherwise) and, unless run_no_failover,
+# MAINBUS_HCLOUD_FAILOVER_TOKEN (run_failover, else the Write token: the
+# stub knows only the project's Write and Read tokens, and the servers'
+# own is a Read & Write token of the same project). HCLOUD_ENDPOINT is a
+# decoy that answers nothing: every role must give its modules their own
+# endpoint. run_playbook names the playbook; preflight.yml runs the groups
+# of mainbus up's preflight that need no workstation, no secrets and no
+# cluster. Sets `run`: rc, its text, the stub's log of this run, its writes
+# (every request but a GET, as "METHOD /path"), the messages of its failed
+# tasks and the warnings it showed.
+- name: Mark the stub's log before {{ run_name }}
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/log?since=0"
+    return_content: true
+  register: run_mark
+
+- name: Run the playbook, {{ run_name }}
+  ansible.builtin.command:
+    argv: >-
+      {{ [ansible_playbook_python | dirname ~ '/ansible-playbook',
+          '-i', 'ansible/inventory', '-i', env_dir ~ '/inventory',
+          'ansible/playbooks/' ~ run_playbook,
+          '-e', ({'hcloud_reserve_endpoint': stub.url, 'hcloud_image_endpoint': stub.url,
+                  'hcloud_nodes_endpoint': stub.url,
+                  'hcloud_image_ssh': repo ~ '/tests/hcloud_image/stub-ssh', 'hcloud_image_ssh_delay': 0,
+                  'hcloud_image_poll_delay': 0, 'hcloud_image_api_delay': 0,
+                  'hcloud_nodes_ssh': repo ~ '/tests/hcloud_nodes/stub_ssh.py',
+                  'hcloud_nodes_ssh_retries': 2, 'hcloud_nodes_ssh_delay': 0,
+                  'preflight_checks': ['environment', 'hcloud']}
+                 | combine(run_extra | default({}))) | to_json] }}
+    chdir: "{{ repo }}"
+  environment: >-
+    {{ {'HCLOUD_TOKEN': run_token | default(write_token),
+        'HCLOUD_ENDPOINT': 'http://127.0.0.1:9/v1',
+        'ANSIBLE_STDOUT_CALLBACK': 'ansible.posix.json',
+        'ANSIBLE_LOCALHOST_WARNING': 'False',
+        'STUB_CONTROL': stub.control,
+        'STUB_SSH_LOG': up_dir ~ '/ssh/log',
+        'STUB_SSH_SCRIPTS': up_dir ~ '/scripts',
+        'STUB_SSH_DIR': up_dir ~ '/ssh',
+        'STUB_SSH_NODE_DOWN': ''}
+       | combine({} if run_no_failover | default(false)
+                 else {'MAINBUS_HCLOUD_FAILOVER_TOKEN': run_failover | default(write_token)}) }}
+  register: run_out
+  changed_when: false
+  failed_when: false
+
+- name: Read the stub's log after {{ run_name }}
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/log?since={{ run_mark.json.length }}"
+    return_content: true
+  register: run_log
+
+- name: The result of {{ run_name }}
+  vars:
+    log: "{{ run_log.json.log }}"
+    run_tasks: >-
+      {{ (run_out.stdout | from_json).plays | map(attribute='tasks') | flatten
+         | map(attribute='hosts.localhost') | select('defined') | list }}
+  ansible.builtin.set_fact:
+    run:
+      rc: "{{ run_out.rc }}"
+      text: "{{ run_out.stdout ~ run_out.stderr }}"
+      log: "{{ log }}"
+      writes: >-
+        {{ log | rejectattr('method', 'eq', 'GET') | map(attribute='method')
+           | zip(log | rejectattr('method', 'eq', 'GET') | map(attribute='path'))
+           | map('join', ' ') | map('regex_replace', ' /v1', ' ') | list }}
+      failed: >-
+        {{ run_tasks | selectattr('failed', 'defined') | selectattr('failed')
+           | map(attribute='msg', default='(no msg: no_log)') | list }}
+      problems: >-
+        {{ run_tasks | selectattr('ansible_facts.preflight_result', 'defined')
+           | map(attribute='ansible_facts.preflight_result.problems') | list | last | default([]) }}
+      warnings: >-
+        {{ run_tasks | selectattr('ansible_facts.preflight_result', 'defined')
+           | map(attribute='ansible_facts.preflight_result.warnings') | list | last | default([]) }}
+
+# Nor the rescue system's root password: Hetzner answers every
+# enable_rescue with one (the stub too), and the server module returns it.
+- name: No token and no root password in the output of {{ run_name }}
+  ansible.builtin.assert:
+    that:
+      - write_token not in run.text
+      - read_token not in run.text
+      - other_token not in run.text
+      - run.text is not search('"root_password":\s*"')
+    fail_msg: a token or the rescue system's root password is in the output of {{ run_name }}
+    quiet: true

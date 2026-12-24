@@ -1,0 +1,21 @@
+---
+# Alloy reads PodMonitors cluster-wide (platform/monitoring-metrics/
+# README.md): the spawner's counters on its ops port (../README.md,
+# "Metrics"). Applied by ci-runners-monitoring, after the monitoring stack
+# has installed the PodMonitor CRD.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: runner-spawner
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/name: runner-spawner
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: runner-spawner
+  podMetricsEndpoints:
+    - port: ops
+      path: /metrics
+      interval: 60s

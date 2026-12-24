@@ -1,0 +1,32 @@
+---
+# Issue form (Forgejo 15): a question.
+name: Question
+about: Ask how to do something on the platform.
+labels:
+  - type/question
+  - status/new
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Every user of this installation can read this ticket. Do not put
+        passwords, tokens, keys or other secrets in it. The wiki and the
+        closed issues may already have the answer.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: What you are trying to do, and what you tried already.
+  - type: checkboxes
+    id: no-secrets
+    attributes:
+      label: Before you submit
+      options:
+        - label: This ticket contains no passwords, tokens, keys or other secrets.
+          required: true

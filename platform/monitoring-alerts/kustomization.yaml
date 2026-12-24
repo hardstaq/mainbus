@@ -1,0 +1,11 @@
+---
+# MainBus's own alerts (https://docs.hardstaq.com/mainbus/alerts.html): the PrometheusRule mainbus-alerts,
+# and Alertmanager's egress NetworkPolicy. Alertmanager's routing is in
+# monitoring-metrics (the HelmRelease's alertmanager.config); authentik's invariant
+# alerts are a blueprint in platform/authentik. Applied after monitoring-metrics,
+# which installs the PrometheusRule CRD.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - rules.yaml
+  - networkpolicy.yaml

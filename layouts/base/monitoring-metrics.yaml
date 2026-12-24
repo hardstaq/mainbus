@@ -1,0 +1,46 @@
+---
+# Monitoring metrics (ADR-0012): Prometheus, Alertmanager, Grafana,
+# kube-state-metrics, and the Prometheus Operator CRDs the rest of monitoring
+# uses. Depends on monitoring-metrics-certificate for Grafana's Ingress
+# certificate (the pod mounts its ca.crt), and on
+# namespaces (the mainbus-monitoring namespace) and monitoring-secrets (Grafana's OIDC client
+# secret for authentik, read at start). Not on db, though Grafana's role and
+# database are there: its pods wait for the database and start again until
+# db has applied them, and a dependency would hold Prometheus, Alertmanager
+# and everything that depends on this whenever db is not Ready. What bounds
+# that wait is the HelmRelease's 30 minute timeout, after which Helm's
+# remediation uninstalls or rolls back the release, not this Kustomization's
+# timeout, which only marks it not Ready; so this one is longer
+# (platform/monitoring-metrics/README.md, "Start order").
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: monitoring-metrics
+  namespace: flux-system
+spec:
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/monitoring-metrics
+  # The operator's receiver (environment.yml alerting: webhook or discord;
+  # https://docs.hardstaq.com/mainbus/alerts.html#receivers): platform/monitoring-metrics/webhook or
+  # discord, appended by kustomize-controller.
+  components:
+    - ${alerting_receiver}
+  prune: true
+  wait: true
+  timeout: 35m
+  dependsOn:
+    - name: longhorn
+    - name: monitoring-metrics-certificate
+    # >>> authentik (ADR-0008) >>>
+    - name: namespaces
+    - name: monitoring-secrets
+    # <<< authentik <<<
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

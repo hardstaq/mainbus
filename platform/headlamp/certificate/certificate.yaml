@@ -1,0 +1,26 @@
+---
+# Headlamp's Ingress certificate, declared here and applied by its own Flux
+# Kustomization (headlamp-certificate) instead of by cert-manager's
+# ingress-shim from an annotation on the Ingress. Headlamp's pod mounts the
+# ca.crt of this Secret (its trust in authentik, README.md "Trust"), so the Secret
+# must exist before the pod: headlamp depends on headlamp-certificate, which
+# waits for this Certificate to be Ready. Created by ingress-shim, it came
+# with the Helm release, after the pod, and every install logged
+# `MountVolume.SetUp failed for volume "mainbus-ca": secret "headlamp-tls"
+# not found` until it was issued.
+#
+# The same name, Secret and spec ingress-shim produced. ${mainbus_domain} is
+# substituted by Flux from the ConfigMap mainbus-environment.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: headlamp-tls
+  namespace: mainbus-headlamp
+spec:
+  secretName: headlamp-tls
+  dnsNames:
+    - ${headlamp_host}
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: mainbus-ca

@@ -1,0 +1,218 @@
+---
+# Offline checks of what mainbus down and mainbus purge select on Hetzner Cloud
+# (roles/hcloud_teardown, vars/main.yml): only servers, Volumes, snapshots
+# and addresses labelled mainbus/env=<env>, checked again whatever the API
+# answered; any other server in the project refuses both; servers of the
+# environment outside the inventory are removed and named. Fixtures shaped
+# like the hetzner.hcloud info modules' results in, the selection out. Run
+# by mainbus test with examples/environments/hcloud-sample's inventory; no API.
+- name: Teardown selection on Hetzner Cloud
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/hcloud_teardown/defaults/main.yml
+    - ../../ansible/roles/hcloud_teardown/vars/main.yml
+  vars:
+    env: "{{ mainbus_environment }}"
+    ours: {mainbus/env: "{{ mainbus_environment }}", mainbus/role: server}
+    node1: "{{ groups['mainbus_nodes'][0] }}"
+    node2: "{{ groups['mainbus_nodes'][1] }}"
+    servers:
+      - {id: 1, name: "{{ node1 }}", labels: "{{ ours }}"}
+      - {id: 2, name: "{{ node2 }}", labels: "{{ ours }}"}
+  tasks:
+    - name: The fixtures are an hcloud environment with three nodes
+      ansible.builtin.assert:
+        that:
+          - mainbus_provider == 'hcloud'
+          - groups['mainbus_nodes'] | length == 3
+          - hcloud_teardown_selector == 'mainbus/env=' ~ env
+        quiet: true
+
+    - name: Without the typed code nothing is confirmed, and down is not a purge
+      ansible.builtin.assert:
+        that:
+          - not hcloud_teardown_confirmed
+          - not hcloud_teardown_purge
+        quiet: true
+
+    - name: The environment's servers are the targets, and nothing is refused
+      ansible.builtin.assert:
+        that:
+          - hcloud_teardown_target_servers | map(attribute='name') | list == [node1, node2]
+          - hcloud_teardown_foreign_servers == []
+          - hcloud_teardown_unlisted_servers == []
+          - hcloud_teardown_refusals == []
+        fail_msg: "{{ hcloud_teardown_target_servers }} {{ hcloud_teardown_refusals }}"
+        quiet: true
+      vars:
+        hcloud_teardown_server_info: {hcloud_server_info: "{{ servers }}"}
+
+    - name: An empty project selects nothing and refuses nothing
+      ansible.builtin.assert:
+        that:
+          - hcloud_teardown_target_servers == []
+          - hcloud_teardown_target_volumes == []
+          - hcloud_teardown_target_snapshots == []
+          - hcloud_teardown_refusals == []
+          - hcloud_teardown_left_addresses == []
+        quiet: true
+      vars:
+        hcloud_teardown_server_info: {hcloud_server_info: []}
+        hcloud_teardown_volume_info: {hcloud_volume_info: []}
+        hcloud_teardown_snapshot_info: {hcloud_image_info: []}
+
+    # A server without labels, one with another environment's, one with a
+    # label of the same value under another key: each is refused, and the
+    # message names every one of them.
+    - name: Any server not labelled for this environment refuses the run
+      ansible.builtin.assert:
+        that:
+          - hcloud_teardown_foreign_servers == ['by-hand', 'other-env', 'other-key']
+          - hcloud_teardown_refusals | length == 1
+          - "'by-hand, other-env, other-key' in hcloud_teardown_refusals[0]"
+          - "'mainbus/env=' ~ env in hcloud_teardown_refusals[0]"
+          - hcloud_teardown_target_servers | map(attribute='name') | list == [node1, node2]
+        fail_msg: "{{ hcloud_teardown_refusals }}"
+        quiet: true
+      vars:
+        hcloud_teardown_server_info:
+          hcloud_server_info: >-
+            {{ servers + [{'id': 3, 'name': 'by-hand', 'labels': {}},
+                          {'id': 4, 'name': 'other-env', 'labels': {'mainbus/env': 'other'}},
+                          {'id': 5, 'name': 'other-key', 'labels': {'env': env}}] }}
+
+    - name: A server of the environment outside the inventory is removed and named
+      ansible.builtin.assert:
+        that:
+          - hcloud_teardown_target_servers | map(attribute='name') | list == [node1, 'mainbus-node-image-x']
+          - hcloud_teardown_unlisted_servers == ['mainbus-node-image-x']
+          - hcloud_teardown_refusals == []
+        fail_msg: "{{ hcloud_teardown_unlisted_servers }}"
+        quiet: true
+      vars:
+        hcloud_teardown_server_info:
+          hcloud_server_info:
+            - {id: 1, name: "{{ node1 }}", labels: "{{ ours }}"}
+            - {id: 6, name: mainbus-node-image-x, labels: {mainbus/env: "{{ env }}"}}
+
+    # As if the API had answered more than the label selector asked (the
+    # stub's ignore_selector): the labels are checked again.
+    - name: Volumes, snapshots and addresses only with this environment's label
+      ansible.builtin.assert:
+        that:
+          - hcloud_teardown_target_volumes | map(attribute='name') | list == [node1 ~ '-data']
+          - hcloud_teardown_target_snapshots | map(attribute='id') | list == [21]
+          - >-
+            hcloud_teardown_left_addresses == ['Primary IP ' ~ node1, 'Floating IP mainbus-' ~ env ~ '-vpn',
+                                               'Load Balancer mainbus-' ~ env ~ '-ingress']
+        fail_msg: >-
+          {{ hcloud_teardown_target_volumes }} {{ hcloud_teardown_target_snapshots }}
+          {{ hcloud_teardown_left_addresses }}
+        quiet: true
+      vars:
+        hcloud_teardown_volume_info:
+          hcloud_volume_info:
+            - {id: 11, name: "{{ node1 }}-data", labels: {mainbus/env: "{{ env }}"}}
+            - {id: 12, name: by-hand, labels: {}}
+            - {id: 13, name: other, labels: {mainbus/env: other}}
+        hcloud_teardown_snapshot_info:
+          hcloud_image_info:
+            - {id: 21, type: snapshot, labels: {mainbus/env: "{{ env }}", mainbus/os: leap-micro-6.2}}
+            - {id: 22, type: snapshot, labels: {mainbus/os: leap-micro-6.2}}
+            - {id: 23, type: snapshot, labels: {mainbus/env: other}}
+            - {id: 24, type: backup, labels: {mainbus/env: "{{ env }}"}}
+        hcloud_teardown_primary_ip_info:
+          hcloud_primary_ip_info:
+            - {id: 31, name: "{{ node1 }}", labels: {mainbus/env: "{{ env }}"}}
+            - {id: 32, name: by-hand, labels: {}}
+        hcloud_teardown_floating_ip_info:
+          hcloud_floating_ip_info:
+            - {id: 41, name: "mainbus-{{ env }}-vpn", labels: {mainbus/env: "{{ env }}"}}
+            - {id: 42, name: other, labels: {mainbus/env: other}}
+        hcloud_teardown_load_balancer_info:
+          hcloud_load_balancer_info:
+            - {id: 51, name: "mainbus-{{ env }}-ingress", labels: {mainbus/env: "{{ env }}"}}
+
+    - name: The typed code and purge come from bin/mainbus's variables
+      ansible.builtin.assert:
+        that:
+          - hcloud_teardown_confirmed
+          - hcloud_teardown_purge
+        quiet: true
+      vars:
+        mainbus_down_confirmed: "true"
+        mainbus_purge: "true"
+
+    # mainbus purge --logs-bucket deletes the logs bucket Loki writes to, so
+    # only once the servers are gone: refused with them, and only with the
+    # option; a plain purge or down is not.
+    - name: Servers still present refuse a delete of the logs bucket, and only that
+      ansible.builtin.assert:
+        that:
+          - mainbus_purge_logs_bucket | default(false) | bool
+          - hcloud_teardown_refusals | length == 1
+          - "'still has servers: ' ~ node1 ~ ', ' ~ node2 in hcloud_teardown_refusals[0]"
+          - "'mainbus down -e ' ~ env ~ ' first' in hcloud_teardown_refusals[0]"
+          - "'Nothing was changed' in hcloud_teardown_refusals[0]"
+        fail_msg: "{{ hcloud_teardown_refusals }}"
+        quiet: true
+      vars:
+        mainbus_purge_logs_bucket: "true"
+        hcloud_teardown_server_info: {hcloud_server_info: "{{ servers }}"}
+
+    - name: The same servers do not refuse a purge or a down without the option
+      ansible.builtin.assert:
+        that:
+          - not (mainbus_purge_logs_bucket | default(false) | bool)
+          - hcloud_teardown_refusals == []
+        quiet: true
+      vars:
+        hcloud_teardown_server_info: {hcloud_server_info: "{{ servers }}"}
+
+    - name: No servers do not refuse a delete of the logs bucket
+      ansible.builtin.assert:
+        that: hcloud_teardown_refusals == []
+        quiet: true
+      vars:
+        mainbus_purge_logs_bucket: "true"
+        hcloud_teardown_server_info: {hcloud_server_info: []}
+
+    - name: A foreign server and the option are refused together, both named
+      ansible.builtin.assert:
+        that:
+          - hcloud_teardown_refusals | length == 2
+          - "'by-hand' in hcloud_teardown_refusals[0]"
+          - "'still has servers' in hcloud_teardown_refusals[1]"
+        fail_msg: "{{ hcloud_teardown_refusals }}"
+        quiet: true
+      vars:
+        mainbus_purge_logs_bucket: "true"
+        hcloud_teardown_server_info:
+          hcloud_server_info: "{{ servers + [{'id': 3, 'name': 'by-hand', 'labels': {}}] }}"
+
+    # mainbus purge runs mainbus reserve's absent, so it is refused before its
+    # first call where that would be; mainbus down never is.
+    - name: A purge of the sample environment is not refused
+      ansible.builtin.assert:
+        that: hcloud_teardown_purge_problems == []
+        fail_msg: "{{ hcloud_teardown_purge_problems }}"
+        quiet: true
+      vars:
+        mainbus_purge: "true"
+
+    - name: A purge of an environment without nodes is refused
+      ansible.builtin.assert:
+        that: hcloud_teardown_purge_problems | select('search', 'No hosts in mainbus_nodes') | list | length == 1
+        fail_msg: "{{ hcloud_teardown_purge_problems }}"
+        quiet: true
+      vars:
+        mainbus_purge: "true"
+        mainbus_node_ips: {}
+
+    - name: A down of an environment without nodes is not
+      ansible.builtin.assert:
+        that: hcloud_teardown_purge_problems == []
+        quiet: true
+      vars:
+        mainbus_node_ips: {}

@@ -1,0 +1,96 @@
+---
+# Delete what mainbus reserve created, in order: the Load Balancer (its
+# services, targets and network attachment go with it) before the Network,
+# the addresses (the Floating IP unassigned first: Hetzner refuses to
+# delete an assigned one, 422 must_be_unassigned), the Firewall, the
+# placement group, the Network, the SSH key last. Protection is lifted on
+# each just before its delete. Only objects the guard found with this
+# environment's label are touched. The servers are mainbus down's:
+# a Primary IP still on one stops the run before anything is deleted.
+- name: Stop while a node's Primary IP is still on a server
+  ansible.builtin.assert:
+    that: held | length == 0
+    fail_msg: >-
+      The Primary IPs {{ held | join(', ') }} are still assigned to servers: run mainbus down first, which
+      deletes the servers and keeps the addresses (ADR-0038).
+    quiet: true
+  vars:
+    held: >-
+      {{ hcloud_reserve_found_primary_ips.values() | reject('none')
+         | selectattr('assignee_id', 'ne', none) | map(attribute='name') | list }}
+
+- name: Lift the Load Balancer's protection
+  hetzner.hcloud.load_balancer:
+    name: "{{ hcloud_reserve_names.load_balancer }}"
+    delete_protection: false
+  when: hcloud_reserve_found.load_balancer is not none
+
+- name: Delete the Load Balancer
+  hetzner.hcloud.load_balancer:
+    name: "{{ hcloud_reserve_names.load_balancer }}"
+    state: absent
+  when: hcloud_reserve_found.load_balancer is not none
+
+- name: Lift the VPN Floating IP's protection
+  hetzner.hcloud.floating_ip:
+    name: "{{ hcloud_reserve_names.floating_ip }}"
+    server: "{{ hcloud_reserve_found.floating_ip.server | default(omit, true) }}"
+    delete_protection: false
+  when: hcloud_reserve_found.floating_ip is not none
+
+# force: unassign, then delete; without it the module only warns on an
+# assigned address and deletes nothing.
+- name: Delete the VPN Floating IP, unassigned first
+  hetzner.hcloud.floating_ip:
+    name: "{{ hcloud_reserve_names.floating_ip }}"
+    force: true
+    state: absent
+  when: hcloud_reserve_found.floating_ip is not none
+
+- name: Lift the Primary IPs' protection
+  hetzner.hcloud.primary_ip:
+    name: "{{ item }}"
+    delete_protection: false
+  loop: "{{ hcloud_reserve_nodes | select('in', hcloud_reserve_present_primary_ips) | list }}"
+
+- name: Delete the Primary IPs
+  hetzner.hcloud.primary_ip:
+    name: "{{ item }}"
+    state: absent
+  loop: "{{ hcloud_reserve_nodes | select('in', hcloud_reserve_present_primary_ips) | list }}"
+
+- name: Delete the Firewall
+  hetzner.hcloud.firewall:
+    name: "{{ hcloud_reserve_names.firewall }}"
+    state: absent
+  when: hcloud_reserve_found.firewall is not none
+
+- name: Delete the placement group
+  hetzner.hcloud.placement_group:
+    name: "{{ hcloud_reserve_names.placement_group }}"
+    state: absent
+  when: hcloud_reserve_found.placement_group is not none
+
+- name: Lift the Network's protection
+  hetzner.hcloud.network:
+    name: "{{ hcloud_reserve_names.network }}"
+    delete_protection: false
+  when: hcloud_reserve_found.network is not none
+
+- name: Delete the Network and its subnets
+  hetzner.hcloud.network:
+    name: "{{ hcloud_reserve_names.network }}"
+    state: absent
+  when: hcloud_reserve_found.network is not none
+
+- name: Delete the SSH key from the project
+  hetzner.hcloud.ssh_key:
+    name: "{{ hcloud_reserve_names.ssh_key }}"
+    state: absent
+  when: hcloud_reserve_found.ssh_key is not none
+
+# It names addresses that no longer exist.
+- name: Remove provider.yml
+  ansible.builtin.file:
+    path: "{{ hcloud_reserve_provider_file }}"
+    state: absent

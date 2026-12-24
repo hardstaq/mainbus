@@ -1,0 +1,108 @@
+---
+# Cluster DNS for the VPN entrypoint (ADR-0026). CoreDNS is installed by RKE2
+# (the rke2-coredns HelmChart it ships); this overrides its values. Keys are
+# those of rke2-coredns 1.50.804, the chart v1.36.7+rke2r1 ships
+# (releases/<version>.yaml, networking.coredns); its default server block is
+# 1.47.102's.
+#
+# A server block for ${mainbus_domain} answers every platform hostname with
+# the pinned ClusterIP of traefik-vpn (${traefik_vpn_ip}), for pods (authentik's
+# in-cluster clients, the MainBus UI, customer applications). VPN clients
+# have their own resolver with the same answers (platform/vpn-dns, ADR-0026);
+# peers created before it still ask here,
+# which keeps working. Any other name under the domain (api.,
+# a customer's application) falls through to the upstream
+# resolver as before. The hosts are those of the platform Ingresses, one
+# Flux variable <key>_host each (mainbus_hostnames, https://docs.hardstaq.com/mainbus/naming.html). Flux
+# cannot loop, so a new component adds its line here and in
+# platform/vpn-dns/Corefile; mainbus test fails when either differs.
+#
+# Helm replaces lists: `servers` is the chart's whole default, so the first
+# block is the chart's default server, plugin for plugin. When RKE2 is
+# bumped, compare it with the chart it then ships.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: rke2-coredns
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    # A PDB (ADR-0032, https://docs.hardstaq.com/mainbus/replication.html): the chart has none by default.
+    # The chart's autoscaler keeps two replicas while more than one node is
+    # schedulable (preventSinglePointFailure), and its required
+    # anti-affinity puts them on different nodes, so one always survives a
+    # drain. On a single schedulable node there is one replica and this PDB
+    # blocks its drain, as it should: cluster DNS would go.
+    podDisruptionBudget:
+      minAvailable: 1
+    servers:
+      - zones:
+          - zone: .
+            use_tcp: true
+        port: 53
+        plugins:
+          - name: errors
+          - name: health
+            configBlock: |-
+              lameduck 10s
+          - name: ready
+          - name: kubernetes
+            parameters: in-addr.arpa ip6.arpa
+            configBlock: |-
+              pods insecure
+              fallthrough in-addr.arpa ip6.arpa
+              ttl 30
+          - name: prometheus
+            parameters: 0.0.0.0:9153
+          - name: forward
+            parameters: . /etc/resolv.conf
+          - name: cache
+            parameters: 30
+          - name: loop
+          - name: reload
+          - name: loadbalance
+      - zones:
+          - zone: ${mainbus_domain}
+        port: 53
+        plugins:
+          - name: errors
+          - name: hosts
+            configBlock: |-
+              ${traefik_vpn_ip} ${authentik_host}
+              ${traefik_vpn_ip} ${forgejo_host}
+              ${traefik_vpn_ip} ${monitoring_metrics_host}
+              ${traefik_vpn_ip} ${headlamp_host}
+              ${traefik_vpn_ip} ${vaultwarden_host}
+              ${traefik_vpn_ip} ${wg_portal_host}
+              ${traefik_vpn_ip} ${mainbus_ui_host}
+              ttl 30
+              fallthrough
+          - name: prometheus
+            parameters: 0.0.0.0:9153
+          - name: forward
+            parameters: . /etc/resolv.conf
+          - name: cache
+            parameters: 30
+      # VPN-only customer applications (ADR-0026, Corrections): every name
+      # under int.${mainbus_domain}, at
+      # any depth, is traefik-vpn's, for pods and VPN clients alike, so a
+      # customer needs no DNS record for it. The more specific zone wins
+      # over the block above. A answered; AAAA and every other type answered
+      # NOERROR with no record (the cluster has no IPv6 address for it), so
+      # nothing under int. reaches the upstream resolver or a public
+      # wildcard. No platform hostname may be under int. (https://docs.hardstaq.com/mainbus/naming.html).
+      - zones:
+          - zone: int.${mainbus_domain}
+        port: 53
+        plugins:
+          - name: errors
+          - name: template
+            parameters: IN A
+            configBlock: |-
+              answer "{{ .Name }} 30 IN A ${traefik_vpn_ip}"
+          - name: template
+            parameters: ANY ANY
+            configBlock: |-
+              rcode NOERROR
+          - name: prometheus
+            parameters: 0.0.0.0:9153

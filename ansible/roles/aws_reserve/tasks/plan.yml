@@ -1,0 +1,71 @@
+---
+# mainbus drift's part of mainbus reserve, with the cluster_read key: what
+# an apply would change, as aws_reserve_plan {exists, action, changes,
+# refused}. Without a stack it reads only (a change set of type CREATE would
+# leave an empty stack behind); with one whose template differs from the
+# rendered one it makes a change set, reads it and deletes it, never
+# executing it (the Read key cannot).
+- name: The plan without a stack, or with the stack as rendered
+  ansible.builtin.set_fact:
+    aws_reserve_plan:
+      exists: "{{ aws_reserve_judged.stack is not none }}"
+      action: "{{ aws_reserve_judged.action }}"
+      changes: >-
+        {{ (aws_reserve_template | aws_reserve_resource_lines)
+           if aws_reserve_judged.action == 'create' else aws_reserve_judged.reasons }}
+      refused: []
+  when: aws_reserve_judged.action != 'update'
+
+- name: Name this run's change set
+  ansible.builtin.set_fact:
+    aws_reserve_change_set: mainbus-plan-{{ now(utc=true).strftime('%Y%m%d%H%M%S') }}
+  when: aws_reserve_judged.action == 'update'
+
+- name: Make a change set of the rendered template, never executed
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: cloudformation
+    action: CreateChangeSet
+    # The stack's tags only when they differ: tags on a change set may need
+    # cloudformation:TagResource, which the Read key lacks. Left out, they stay as they are.
+    params: >-
+      {{ {'StackName': aws_reserve_stack, 'ChangeSetName': aws_reserve_change_set, 'ChangeSetType': 'UPDATE',
+          'TemplateBody': aws_reserve_body, 'ClientToken': aws_reserve_change_set}
+         | combine({'Tags': aws_reserve_stack_tags | mainbus_aws_tag_list}
+                   if aws_reserve_judged.reasons | select('match', 'stack tag ') | list else {}) }}
+  when: aws_reserve_judged.action == 'update'
+
+- name: Read the change set and delete it
+  when: aws_reserve_judged.action == 'update'
+  block:
+    - name: Wait for the change set
+      ansible.builtin.include_tasks: change_set.yml
+  always:
+    - name: Delete the change set
+      mainbus_aws:
+        kind: "{{ aws_reserve_kind }}"
+        service: cloudformation
+        action: DeleteChangeSet
+        params:
+          StackName: "{{ aws_reserve_stack }}"
+          ChangeSetName: "{{ aws_reserve_change_set }}"
+
+- name: The plan with a change set
+  ansible.builtin.set_fact:
+    aws_reserve_plan:
+      exists: true
+      action: update
+      # An empty change set of a template that differs (a description, the
+      # order of keys) changes no resource: the template diff says what.
+      changes: >-
+        {{ aws_reserve_changes.lines if aws_reserve_changes.lines
+           else (['the change set failed: ' ~ aws_reserve_changes.reason] if aws_reserve_changes.failed
+                 else aws_reserve_judged.reasons | map('regex_replace', '^', 'template: ') | list) }}
+      refused: "{{ aws_reserve_changes.refused }}"
+  when: aws_reserve_judged.action == 'update'
+
+- name: What mainbus reserve would change
+  ansible.builtin.debug:
+    msg: >-
+      {{ ('The stack ' ~ aws_reserve_stack ~ ': ' ~ aws_reserve_plan.changes | join('; '))
+         if aws_reserve_plan.changes else 'The stack ' ~ aws_reserve_stack ~ ' is as rendered.' }}

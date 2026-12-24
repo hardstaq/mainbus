@@ -1,0 +1,92 @@
+---
+# Deletes the objects that carry the labels in hcloud_smoke_selector, and
+# only those: the listing asks for the labels, and each object's own labels
+# are checked again before its delete (hcloud_smoke_split), for the run
+# hcloud_smoke_owner_run, or for any smoke run when it is empty (sweep).
+- name: List what carries the labels
+  mainbus_hcloud_api:
+    path: /{{ hcloud_smoke_kind }}
+    query: {label_selector: "{{ hcloud_smoke_selector }}", per_page: 50}
+  loop: "{{ hcloud_smoke_kinds }}"
+  loop_control:
+    loop_var: hcloud_smoke_kind
+  register: hcloud_smoke_found
+
+- name: Split it into what to delete and what to refuse
+  ansible.builtin.set_fact:
+    hcloud_smoke_plan: >-
+      {{ hcloud_smoke_found.results | hcloud_smoke_split(hcloud_smoke_env, hcloud_smoke_owner_run or none) }}
+
+- name: Refuse what is not labelled as a smoke object of this environment
+  ansible.builtin.debug:
+    msg: >-
+      REFUSED, not deleted: {{ hcloud_smoke_refused.kind }} {{ hcloud_smoke_refused.id }}
+      '{{ hcloud_smoke_refused.name }}', labels {{ hcloud_smoke_refused.labels | to_json }}
+      (not labelled {{ hcloud_smoke_selector }})
+  loop: "{{ hcloud_smoke_plan.refused }}"
+  loop_control:
+    loop_var: hcloud_smoke_refused
+    label: "{{ hcloud_smoke_refused.kind }} {{ hcloud_smoke_refused.id }}"
+
+# A server still in its create or start Action answers 423 locked (or 409
+# conflict): retried, so a failure right after the create still deletes it.
+- name: Delete the servers
+  mainbus_hcloud_api:
+    method: DELETE
+    path: /servers/{{ hcloud_smoke_target.id }}
+    expect: [200, 404]
+    retry_on: [409, 423]
+    retries: "{{ hcloud_smoke_busy_retries }}"
+  loop: "{{ hcloud_smoke_plan.delete | selectattr('kind', 'eq', 'servers') | list }}"
+  loop_control:
+    loop_var: hcloud_smoke_target
+    label: server {{ hcloud_smoke_target.id }} {{ hcloud_smoke_target.name }}
+
+- name: Wait until the servers are gone
+  mainbus_hcloud_api:
+    path: /servers/{{ hcloud_smoke_target.id }}
+    expect: [200, 404]
+  register: hcloud_smoke_gone
+  until: hcloud_smoke_gone.status == 404
+  retries: "{{ hcloud_smoke_poll_retries }}"
+  delay: "{{ hcloud_smoke_poll_delay }}"
+  loop: "{{ hcloud_smoke_plan.delete | selectattr('kind', 'eq', 'servers') | list }}"
+  loop_control:
+    loop_var: hcloud_smoke_target
+    label: server {{ hcloud_smoke_target.id }}
+
+# A Firewall or Network can stay busy for a moment after its server is gone:
+# 409, 422 and 423 are retried. 404: deleted with the server (its Primary IP).
+- name: Delete the rest, in order
+  mainbus_hcloud_api:
+    method: DELETE
+    path: /{{ hcloud_smoke_target.kind }}/{{ hcloud_smoke_target.id }}
+    expect: [200, 204, 404]
+    retry_on: [409, 422, 423]
+    retries: "{{ hcloud_smoke_busy_retries }}"
+  loop: "{{ hcloud_smoke_plan.delete | rejectattr('kind', 'eq', 'servers') | list }}"
+  loop_control:
+    loop_var: hcloud_smoke_target
+    label: "{{ hcloud_smoke_target.kind }} {{ hcloud_smoke_target.id }} {{ hcloud_smoke_target.name }}"
+
+- name: List again
+  mainbus_hcloud_api:
+    path: /{{ hcloud_smoke_kind }}
+    query: {label_selector: "{{ hcloud_smoke_selector }}", per_page: 50}
+  loop: "{{ hcloud_smoke_kinds }}"
+  loop_control:
+    loop_var: hcloud_smoke_kind
+  register: hcloud_smoke_after
+
+- name: Stop when something deletable is still there
+  vars:
+    left: >-
+      {{ (hcloud_smoke_after.results
+          | hcloud_smoke_split(hcloud_smoke_env, hcloud_smoke_owner_run or none)).delete }}
+  ansible.builtin.assert:
+    that: left | length == 0
+    fail_msg: >-
+      Still there after the deletes: {{ left | map(attribute='kind') | zip(left | map(attribute='id')) | list }}
+    success_msg: >-
+      Deleted {{ hcloud_smoke_plan.delete | length }} object(s), none left with {{ hcloud_smoke_selector }}
+      ({{ hcloud_smoke_plan.delete | map(attribute='kind') | join(', ') or 'nothing to delete' }})

@@ -1,0 +1,30 @@
+---
+# The SMTP egress block (platform/mail-relay/egress, README.md "SMTP
+# egress"): no platform pod but the Mail Relay's reaches TCP 25, 465, 587
+# or 2525, except the relay itself on 587. A ClusterNetworkPolicy of
+# Calico's tier kube-admin, so after calico-tiers, as the customer
+# boundary. Not after mail-relay, which waits for the owner's upstream
+# credential: the block holds from the first mainbus up.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: mail-egress
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: calico-tiers
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/mail-relay/egress
+  prune: true
+  wait: true
+  timeout: 2m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html); none
+    # used today.
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

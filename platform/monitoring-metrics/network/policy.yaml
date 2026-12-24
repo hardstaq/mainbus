@@ -1,0 +1,254 @@
+---
+# Who may reach Loki, Prometheus and Alertmanager (README.md, "The network
+# of the monitoring stack"). Before,
+# every pod of the cluster could: a customer's Flux Provider or source makes
+# flux-system call any Service (platform/customer-namespaces/README.md,
+# "Exceptions"), and Loki has no authentication and one tenant, so what
+# reached port 3100 could read every log, push lines under any namespace's
+# name and, with deletes off, still stop the ingester.
+#
+# ClusterNetworkPolicies of tier Admin, like the customer boundary
+# (platform/customer-namespaces/policy/network.yaml, whose comments say how
+# Canal's Calico reads them) and the SMTP egress block
+# (platform/mail-relay/egress), and not Kubernetes NetworkPolicies, for one
+# reason: Alloy collects from the nodes' host network. Alloy pushes the logs
+# and writes the metrics, and scrapes Loki, Prometheus and Alertmanager,
+# from every node, and a pod on another node sees it as that node's tunnel
+# address, no pod and no address a policy could name (the cluster's pod
+# network, node addresses and tunnel addresses are per environment: a
+# scrape of authentik's metrics arrived from 10.42.1.0, the tunnel address of the node whose pod network is
+# 10.42.1.0/24, and from the node's own address on the same node). A
+# NetworkPolicy that selects Loki would drop it, and a list of those
+# addresses is a Flux variable per environment that goes stale with every
+# node. Here the rules name pods only (a peer of kind pods never includes a
+# host-networked pod or a node: CRD text, policy.networking.k8s.io v1alpha2),
+# so what is no pod passes: Alloy, the kubelet's probes, the API server.
+#
+# Rules run in order, the first match decides. Pass hands the packet to the
+# Kubernetes NetworkPolicies, of which none selects these pods for ingress
+# (Alertmanager's selects it for egress only), so it is admitted. The last
+# rule of each policy denies every other pod of every namespace, customers'
+# included (the customer boundary denies them already; this does not depend on
+# it): flux-system, authentik, Forgejo, Grafana itself and the rest. Denied
+# here, nothing in a namespace can reopen it.
+#
+# Grafana reaches Loki and Prometheus through the data source filter only
+# (../datasource-filter), which answers 403 to the paths of Loki's and
+# Prometheus' management APIs; Grafana's pods are therefore among the denied
+# at both. Alertmanager's API is read through Grafana's data source directly
+# (a Viewer cannot write to it through the data source proxy: Grafana 13.2.4
+# answers 403).
+#
+# Calico replaces a rule it cannot convert with a deny-all for the subject
+# (libcalico-go k8s/conversion/clusternetworkpolicy.go): these rules use pods
+# peers and TCP and UDP port numbers only, as the other two policies do. The
+# ingress conversion is the same function as the egress one.
+#
+# After the other Admin policies (customer boundary 100, SMTP egress 200);
+# the subjects never overlap with theirs for ingress.
+apiVersion: policy.networking.k8s.io/v1alpha2
+kind: ClusterNetworkPolicy
+metadata:
+  name: mainbus-loki-ingress
+spec:
+  tier: Admin
+  priority: 300
+  # Loki's pod (the chart's labels).
+  subject:
+    pods:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: mainbus-monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: loki
+          app.kubernetes.io/component: single-binary
+  ingress:
+    # Grafana's queries, through the filter.
+    - name: datasource-filter
+      action: Pass
+      from:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mainbus-monitoring
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: datasource-filter
+      protocols:
+        - tcp:
+            destinationPort:
+              number: 3100
+    # Loki's own pods: the memberlist ring (7946) and the gRPC ports (9095,
+    # 9096) of its internal components, the compactor among them.
+    - name: loki-itself
+      action: Pass
+      from:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mainbus-monitoring
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: loki
+    # Alloy (host network) and the kubelet are no pods: they match nothing
+    # here and are passed by the tier's default.
+    - name: no-other-pod
+      action: Deny
+      from:
+        - pods:
+            namespaceSelector: {}
+            podSelector: {}
+---
+apiVersion: policy.networking.k8s.io/v1alpha2
+kind: ClusterNetworkPolicy
+metadata:
+  name: mainbus-prometheus-ingress
+spec:
+  tier: Admin
+  priority: 310
+  # Both replicas.
+  subject:
+    pods:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: mainbus-monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
+          operator.prometheus.io/name: monitoring-prometheus
+  ingress:
+    # Grafana's queries, through the filter.
+    - name: datasource-filter
+      action: Pass
+      from:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mainbus-monitoring
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: datasource-filter
+      protocols:
+        - tcp:
+            destinationPort:
+              number: 9090
+    # The Prometheus Operator, which manages the pods and may call their
+    # status and reload endpoints.
+    - name: prometheus-operator
+      action: Pass
+      from:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mainbus-monitoring
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: kube-prometheus-stack-prometheus-operator
+    # Alloy writes and scrapes from the host network (see above).
+    - name: no-other-pod
+      action: Deny
+      from:
+        - pods:
+            namespaceSelector: {}
+            podSelector: {}
+---
+apiVersion: policy.networking.k8s.io/v1alpha2
+kind: ClusterNetworkPolicy
+metadata:
+  name: mainbus-alertmanager-ingress
+spec:
+  tier: Admin
+  priority: 320
+  # Both replicas.
+  subject:
+    pods:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: mainbus-monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: alertmanager
+          alertmanager: monitoring-alertmanager
+  ingress:
+    # The alerts: Prometheus sends them (both replicas to both).
+    - name: prometheus
+      action: Pass
+      from:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mainbus-monitoring
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: prometheus
+      protocols:
+        - tcp:
+            destinationPort:
+              number: 9093
+    # Grafana's Alertmanager data source (the alerts and silences every
+    # notification links to).
+    - name: grafana
+      action: Pass
+      from:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mainbus-monitoring
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: grafana
+      protocols:
+        - tcp:
+            destinationPort:
+              number: 9093
+    # authentik's invariant alert: its notification transport posts to
+    # /api/v2/alerts (platform/authentik/blueprints/authentik-alerts.yaml,
+    # the webhook mainbus-alertmanager), from the worker; server pods may
+    # send a test the same way. Cut, MainBusAuthentikInvariantChanged would
+    # never fire.
+    - name: authentik
+      action: Pass
+      from:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mainbus-authentik
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: authentik
+      protocols:
+        - tcp:
+            destinationPort:
+              number: 9093
+    # The other replica: the cluster's gossip on 9094 (TCP and UDP), and
+    # 9093 for the peers' own calls.
+    - name: alertmanager-peers
+      action: Pass
+      from:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mainbus-monitoring
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: alertmanager
+                alertmanager: monitoring-alertmanager
+    # The Prometheus Operator, which manages the pods.
+    - name: prometheus-operator
+      action: Pass
+      from:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mainbus-monitoring
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: kube-prometheus-stack-prometheus-operator
+    # Alloy scrapes the metrics on 9093 from the host network (see above).
+    - name: no-other-pod
+      action: Deny
+      from:
+        - pods:
+            namespaceSelector: {}
+            podSelector: {}

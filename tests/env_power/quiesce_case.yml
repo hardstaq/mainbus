@@ -1,0 +1,72 @@
+---
+# One case of stop_run.yml: env_power's tasks/quiesce.yml with the stub
+# kubectl in MODE {{ mode }}, then the calls it made and what it said.
+- name: Forget earlier calls ({{ mode }})
+  ansible.builtin.file:
+    path: "{{ calls }}"
+    state: absent
+
+- name: Set the stub's mode ({{ mode }})
+  ansible.builtin.copy:
+    dest: "{{ stub_dir }}/mode"
+    content: "{{ mode }}"
+    mode: "0600"
+
+- name: Stop what uses Longhorn volumes ({{ mode }})
+  ansible.builtin.include_role:
+    name: env_power
+    tasks_from: quiesce
+    public: true
+  vars:
+    env_power_kubectl: "{{ stub }}"
+
+- name: Read the calls ({{ mode }})
+  ansible.builtin.slurp:
+    src: "{{ calls }}"
+  register: calls_file
+
+- name: Check the calls and the summary ({{ mode }})
+  vars:
+    log: "{{ calls_file.content | b64decode }}"
+    patched: "{{ log | regex_findall('patch node ([^ ]+)') }}"
+    deleted: "{{ log | regex_findall('-n ([^ ]+) delete pod ([^ ]+)') | map('join', '/') | list }}"
+    volume_reads: "{{ log | regex_findall('get volumes') | length }}"
+    summary: "{{ env_power_quiesce_summary }}"
+    cordoned_with_mark: >-
+      {{ ('patch node mainbus-node-1 --type=merge --field-manager=mainbus-power -p '
+          ~ '{"spec": {"unschedulable": true}, "metadata": {"annotations": '
+          ~ '{"mainbus.hardstaq.com/cordoned-by": "stop"}}}') in log }}
+  ansible.builtin.assert:
+    that:
+      # Node-2 was cordoned already: left alone. Only the owned, running,
+      # scheduled pods with a claim are deleted; the volume is read until
+      # it is detached.
+      - >-
+        mode != 'up' or (patched == ['mainbus-node-1', 'mainbus-node-3'] and cordoned_with_mark | bool
+        and deleted == ['mainbus-forgejo/forgejo-0', 'mainbus-authentik/redis-7c9d-x2v4q']
+        and volume_reads | int == 2 and 'Every Longhorn volume is detached.' in summary
+        and 'Cordoned 2 nodes' in summary and 'Deleted 2 pods' in summary
+        and 'no controller would recreate them: default/debug-shell.' in summary
+        and 'CloudNativePG instances still running, left to the hibernation' in summary
+        and 'mainbus-db/platform-1.' in summary
+        and env_power_kept_claims == ['default/data', 'mainbus-db/platform-1'])
+      # The volumes of the pods left running stay attached: not waited for,
+      # named in a warning, and not counted as detached.
+      - >-
+        mode != 'kept' or (volume_reads | int == 2 and 'not detached after' not in summary
+        and ('WARNING: 2 Longhorn volumes still attached to the pods left running: '
+             ~ 'pvc-c (attached, claim default/data), pvc-d (attached, claim mainbus-db/platform-1).') in summary
+        and not env_power_detached | bool)
+      - >-
+        mode != 'stuck' or (deleted | length == 2 and volume_reads | int > 1
+        and ('WARNING: 1 Longhorn volumes not detached after 2 s: '
+             ~ 'pvc-a (attached, claim mainbus-forgejo/data-forgejo-0).') in summary)
+      - >-
+        mode != 'down' or (patched == [] and deleted == []
+        and summary is search('^WARNING: the nodes could not be read \(Unable to connect'))
+      # No Longhorn CRD: nothing to wait for, read once.
+      - >-
+        mode != 'nolonghorn' or (deleted | length == 2 and volume_reads | int == 1
+        and 'No Longhorn volumes in this cluster.' in summary)
+    fail_msg: "{{ mode }}: {{ summary }} / calls: {{ log }}"
+    quiet: true

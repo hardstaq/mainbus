@@ -1,0 +1,45 @@
+---
+# The Containerized Data Importer operator (cdi-operator) and the CDI CRD,
+# from the release's cdi-operator.yaml, kept byte for byte as published: mainbus
+# test checks its sha256 against releases/<version>.yaml (vms.cdi). Every
+# MainBus change is made here, on top of it, never in the file itself.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - cdi-operator.yaml
+patches:
+  # The namespace is ../namespace-cdi.yaml (one owner per namespace).
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: cdi
+  # cdi-operator's requests, overridable per environment as
+  # sizing.vms.cdi-operator (ADR-0044, platform/sizing.md). The defaults are
+  # the release manifest's own values, so the build is unchanged without
+  # an override. Inline, not a file of its own: mainbus test reads every
+  # YAML file of this directory as the release's manifests.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: cdi-operator
+        namespace: cdi
+      spec:
+        template:
+          spec:
+            containers:
+              - name: cdi-operator
+                resources:
+                  requests:
+                    cpu: ${sizing_vms_cdi_operator_requests_cpu:=100m}
+                    memory: ${sizing_vms_cdi_operator_requests_memory:=150Mi}
+images:
+  # The operator by digest (multi-arch index) as well as by tag. Must match
+  # releases/<version>.yaml (vms.cdi.image). The components it deploys
+  # (apiserver, controller, uploadproxy, importer pods) are named with their
+  # version tag in the manifest's environment (*_IMAGE).
+  - name: quay.io/kubevirt/cdi-operator
+    newTag: v1.66.1
+    digest: sha256:470b2997b87c152b2573cdb4a3feb2a7925f60602e16c052de94e8d765b97357

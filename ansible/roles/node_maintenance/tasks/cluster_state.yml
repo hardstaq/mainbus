@@ -1,0 +1,33 @@
+---
+# Reads the cluster's state from the peer server, through the VIP. The
+# judgements on it are in vars/main.yml (node_maintenance_*_problems).
+
+- name: Read the nodes
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl_vip }} get nodes -o json"
+  delegate_to: "{{ node_maintenance_peer }}"
+  register: node_maintenance_nodes_cmd
+  changed_when: false
+
+- name: Read the etcd members and their health
+  ansible.builtin.script:
+    cmd: etcd-state.sh
+  delegate_to: "{{ node_maintenance_peer }}"
+  register: node_maintenance_etcd_cmd
+  changed_when: false
+
+# Empty, not an error, before Flux has deployed Longhorn.
+- name: Check whether Longhorn is installed
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl_vip }} get crd volumes.longhorn.io --ignore-not-found -o name"
+  delegate_to: "{{ node_maintenance_peer }}"
+  register: node_maintenance_longhorn_crd
+  changed_when: false
+
+- name: Read the Longhorn volumes
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl_vip }} get volumes.longhorn.io --all-namespaces -o json"
+  delegate_to: "{{ node_maintenance_peer }}"
+  register: node_maintenance_volumes_cmd
+  changed_when: false
+  when: node_maintenance_longhorn | bool

@@ -1,0 +1,493 @@
+---
+# The cases of stub_run.yml, in order, on one stub.
+
+# Drift on an empty project: everything to create, nothing written.
+- name: A check run with the Read token on the empty project
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a check run of the empty project
+    run_token: "{{ read_token }}"
+    run_check: true
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The check run reports changes, sends only GETs and writes no file
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.changed | int > 0
+      - run.writes == []
+      - run.log | selectattr('status', 'eq', 403) | list == []
+      - run.log | selectattr('token', 'eq', 'read') | list | length == run.log | length
+      - objects.values() | map('length') | sum == 0
+      - provider == {}
+    fail_msg: "rc {{ run.rc }}, changed {{ run.changed }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# The first run.
+- name: The first run
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the first run
+    run_token: "{{ write_token }}"
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The objects of the first run
+  ansible.builtin.set_fact:
+    network: "{{ objects.networks | first | default({}) }}"
+    firewall: "{{ objects.firewalls | first | default({}) }}"
+    lb: "{{ objects.load_balancers | first | default({}) }}"
+    fip: "{{ objects.floating_ips | first | default({}) }}"
+    primary_ips: "{{ objects.primary_ips | items2dict(key_name='name', value_name='ip') }}"
+    first_sum: "{{ provider_sum }}"
+
+- name: The first run creates every object, labelled for the environment, protected where Hetzner can
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - objects.networks | map(attribute='name') | list == ['mainbus-' ~ env]
+      - objects.firewalls | map(attribute='name') | list == ['mainbus-' ~ env ~ '-nodes']
+      - objects.placement_groups | map(attribute='name') | list == ['mainbus-' ~ env]
+      - objects.placement_groups | map(attribute='type') | list == ['spread']
+      - objects.ssh_keys | map(attribute='name') | list == ['mainbus-' ~ env]
+      - objects.primary_ips | map(attribute='name') | sort == nodes
+      - objects.floating_ips | map(attribute='name') | list == ['mainbus-' ~ env ~ '-vpn']
+      - objects.load_balancers | map(attribute='name') | list == ['mainbus-' ~ env ~ '-ingress']
+      - objects.servers == []
+      - >-
+        objects.values() | flatten | map(attribute='labels') | map(attribute='mainbus/env', default='')
+        | reject('eq', env) | list == []
+      - >-
+        (objects.networks + objects.primary_ips + objects.floating_ips + objects.load_balancers)
+        | map(attribute='protection.delete') | reject | list == []
+      - objects.primary_ips | map(attribute='labels') | map(attribute='mainbus/node') | sort == nodes
+      - objects.primary_ips | map(attribute='location.name') | unique == ['nbg1']
+      - objects.primary_ips | map(attribute='auto_delete') | unique == [false]
+      - objects.primary_ips | map(attribute='assignee_id') | unique == [none]
+      - fip.type == 'ipv4' and fip.home_location.name == 'nbg1' and fip.server is none
+    fail_msg: "{{ objects | to_json }} {{ run.failed }}"
+    quiet: true
+
+- name: The Network has its two cloud subnets, the Firewall ADR-0038's rules
+  ansible.builtin.assert:
+    that:
+      - network.ip_range == '10.0.0.0/16'
+      - >-
+        network.subnets | map(attribute='ip_range') | list == ['10.0.1.0/24', '10.0.2.0/24']
+      - network.subnets | map(attribute='type') | unique == ['cloud']
+      - network.subnets | map(attribute='network_zone') | unique == ['eu-central']
+      - >-
+        firewall.rules | map(attribute='protocol') | zip(firewall.rules | map(attribute='port'))
+        | map('list') | list == [['tcp', '22'], ['udp', '51821'], ['icmp', none]]
+      - firewall.rules | map(attribute='direction') | unique == ['in']
+      - firewall.rules[0].source_ips == ['0.0.0.0/0']
+      - firewall.rules[1].source_ips == ['0.0.0.0/0', '::/0']
+      - firewall.rules[2].source_ips == ['0.0.0.0/0', '::/0']
+      - firewall.applied_to == []
+    fail_msg: "{{ network }} {{ firewall }}"
+    quiet: true
+
+- name: The Load Balancer, its address, services and targets
+  vars:
+    services: "{{ lb.services | items2dict(key_name='listen_port', value_name='health_check') }}"
+  ansible.builtin.assert:
+    that:
+      - lb.load_balancer_type.name == 'lb11' and lb.location.name == 'nbg1'
+      - lb.algorithm.type == 'round_robin' and lb.public_net.enabled
+      - lb.private_net | map(attribute='ip') | list == ['10.0.2.10']
+      - lb.private_net[0].network == network.id
+      - >-
+        lb.services | map(attribute='listen_port') | zip(lb.services | map(attribute='destination_port'),
+        lb.services | map(attribute='proxyprotocol'), lb.services | map(attribute='protocol')) | map('list') | list
+        == [[80, 80, true, 'tcp'], [443, 443, true, 'tcp'], [6443, 6443, false, 'tcp']]
+      - >-
+        [services[80], services[443]] | map(attribute='interval') | unique == [5]
+        and [services[80], services[443]] | map(attribute='timeout') | unique == [3]
+        and [services[80], services[443]] | map(attribute='retries') | unique == [2]
+      - services[80].port == 80 and services[443].port == 443
+      - >-
+        [services[80], services[443]] | map(attribute='protocol') | unique == ['tcp']
+        and services[6443].protocol == 'http'
+      - >-
+        services[6443].http.path == '/readyz' and services[6443].http.tls
+        and services[6443].http.status_codes == ['200']
+      - services[6443].port == 6443 and services[6443].interval == 3 and services[6443].timeout == 2
+      - services[6443].retries == 2
+      - >-
+        lb.targets == [{'type': 'label_selector', 'use_private_ip': true, 'targets': [],
+                        'label_selector': {'selector': 'mainbus/env=' ~ env ~ ',mainbus/role=server'}}]
+    fail_msg: "{{ lb | to_json }}"
+    quiet: true
+
+- name: The file provider.yml holds the addresses the stub gave
+  ansible.builtin.assert:
+    that:
+      - >-
+        provider.all.vars.mainbus_provider_addresses == {'loadbalancer': lb.public_net.ipv4.ip, 'vpn': fip.ip}
+      - >-
+        provider.all.children.mainbus_nodes.hosts | dict2items | map(attribute='key') | list == nodes
+      - >-
+        provider.all.children.mainbus_nodes.hosts | dict2items
+        | map(attribute='value.ansible_host') | list == nodes | map('extract', primary_ips) | list
+      - provider_stat.stat.mode == '0644'
+    fail_msg: "{{ provider }} {{ lb.public_net }} {{ fip.ip }} {{ primary_ips }}"
+    quiet: true
+
+# What mainbus up reads of provider.yml is checked on the sample's
+# hand-written one (tests/stage/hcloud_sample.yml, tests/render): the
+# addresses as mainbus_addresses and mainbus_api_endpoint, the
+# VPN address on lo and in the reconcile, each node's ansible_host
+# (node-external-ip and tls-san). The file mainbus reserve writes has the
+# same keys, so those roles read it alike.
+- name: The file provider.yml has exactly the keys of the sample's, which mainbus up reads
+  vars:
+    sample: >-
+      {{ lookup('ansible.builtin.file', repo ~ '/examples/environments/hcloud-sample/inventory/provider.yml')
+         | from_yaml }}
+  ansible.builtin.assert:
+    that:
+      - provider.all.keys() | sort == sample.all.keys() | sort
+      - provider.all.vars.keys() | sort == sample.all.vars.keys() | sort
+      - >-
+        provider.all.vars.mainbus_provider_addresses.keys() | sort
+        == sample.all.vars.mainbus_provider_addresses.keys() | sort
+      - provider.all.children.keys() | sort == sample.all.children.keys() | sort
+      - provider.all.children.mainbus_nodes.keys() | sort == sample.all.children.mainbus_nodes.keys() | sort
+      - >-
+        provider.all.children.mainbus_nodes.hosts.keys() | sort
+        == sample.all.children.mainbus_nodes.hosts.keys() | sort
+      - >-
+        provider.all.children.mainbus_nodes.hosts.values() | map('list') | map('sort') | unique | list
+        == sample.all.children.mainbus_nodes.hosts.values() | map('list') | map('sort') | unique | list
+    fail_msg: "written {{ provider }}, sample {{ sample }}"
+    quiet: true
+
+# A second run changes nothing.
+- name: The second run
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the second run
+    run_token: "{{ write_token }}"
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The second run changes nothing and sends only GETs
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.changed | int == 0
+      - run.writes == []
+      - provider_sum == first_sum
+    fail_msg: "rc {{ run.rc }}, changed {{ run.changed }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# Drift by hand: the ICMP rule gone, the API's health check slower, the Git
+# over SSH service 22 to 8022 an older version made (ADR-0038);
+# and the VPN Floating IP on a server, as
+# keepalived leaves it.
+- name: Drop the Firewall's ICMP rule by hand
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/firewalls/{{ firewall.id }}/actions/set_rules"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body: {rules: "{{ firewall.rules[:2] }}"}
+    status_code: [201]
+
+- name: Slow the API's health check by hand
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/load_balancers/{{ lb.id }}/actions/update_service"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body: {listen_port: 6443, health_check: {interval: 10}}
+    status_code: [201]
+
+- name: The retired Git over SSH service, as an older mainbus reserve made it
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/load_balancers/{{ lb.id }}/actions/add_service"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body:
+      protocol: tcp
+      listen_port: 22
+      destination_port: 8022
+      proxyprotocol: true
+      health_check: {protocol: tcp, port: 8022, interval: 5, timeout: 3, retries: 2}
+    status_code: [201]
+
+- name: A server of the environment
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/seed"
+    method: POST
+    body_format: json
+    body: {kind: servers, name: mainbus-node-1, labels: {mainbus/env: "{{ env }}", mainbus/role: server}}
+  register: seeded_server
+
+- name: The VPN Floating IP on it
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/floating_ips/{{ fip.id }}/actions/assign"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body: {server: "{{ seeded_server.json.id }}"}
+    status_code: [201]
+
+- name: A check run with the Read token after the drift
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a check run after the drift
+    run_token: "{{ read_token }}"
+    run_check: true
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The check run reports the drift and changes nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.changed | int > 0
+      - run.writes == []
+      - run.log | selectattr('status', 'eq', 403) | list == []
+      - (objects.firewalls | first).rules | length == 2
+      - (objects.load_balancers | first).services | selectattr('listen_port', 'eq', 6443)
+        | map(attribute='health_check.interval') | list == [10]
+      - (objects.load_balancers | first).services | map(attribute='listen_port') | sort == [22, 80, 443, 6443]
+      - provider_sum == first_sum
+    fail_msg: "rc {{ run.rc }}, changed {{ run.changed }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: A run that puts the drift back
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run after the drift
+    run_token: "{{ write_token }}"
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The run puts the rule and the health check back, deletes the service 22, and leaves the Floating IP where it is
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - >-
+        run.writes | sort == ['POST /firewalls/' ~ firewall.id ~ '/actions/set_rules',
+                              'POST /load_balancers/' ~ lb.id ~ '/actions/delete_service',
+                              'POST /load_balancers/' ~ lb.id ~ '/actions/update_service']
+      - (objects.firewalls | first).rules == firewall.rules
+      - (objects.load_balancers | first).services | selectattr('listen_port', 'eq', 6443)
+        | map(attribute='health_check.interval') | list == [3]
+      - (objects.load_balancers | first).services == lb.services
+      - (objects.floating_ips | first).server == seeded_server.json.id
+      - provider_sum == first_sum
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# The target remade by hand without use_private_ip: the module never
+# changes an existing target, and over the public addresses the Cloud
+# Firewall drops 80, 443 and 6443, so the run refuses it.
+- name: The label target remade by hand over the public addresses
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/load_balancers/{{ lb.id }}/actions/{{ item.action }}"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body:
+      type: label_selector
+      label_selector: "{{ lb.targets[0].label_selector }}"
+      use_private_ip: "{{ item.private }}"
+    status_code: [201]
+  loop: [{action: remove_target, private: true}, {action: add_target, private: false}]
+
+- name: A run with the public target
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run with the public target
+    run_token: "{{ write_token }}"
+
+- name: The run refuses the public target and writes nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.text is search('without use_private_ip')
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: The label target put back by hand
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/load_balancers/{{ lb.id }}/actions/{{ item.action }}"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body:
+      type: label_selector
+      label_selector: "{{ lb.targets[0].label_selector }}"
+      use_private_ip: "{{ item.private }}"
+    status_code: [201]
+  loop: [{action: remove_target, private: false}, {action: add_target, private: true}]
+
+# The environment's key made again (its .secrets lost): the project's key of
+# that name is another one, which the module only warns about, and servers
+# made from it would not take the environment's key. Refused.
+- name: Keep the environment's key aside
+  ansible.builtin.command:
+    argv: [mv, "{{ reserve_dir }}/{{ item }}", "{{ reserve_dir }}/{{ item }}.kept"]
+  loop: [id_ed25519, id_ed25519.pub]
+  changed_when: true
+
+- name: Another key in its place
+  ansible.builtin.command:
+    argv: [ssh-keygen, -q, -t, ed25519, -N, "", -f, "{{ reserve_dir }}/id_ed25519"]
+  changed_when: true
+
+- name: A run with another local key
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run with another local key
+    run_token: "{{ write_token }}"
+
+- name: The run refuses the project's other key and writes nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.text is search('holds another public key')
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: The environment's key back
+  ansible.builtin.command:
+    argv: [mv, -f, "{{ reserve_dir }}/{{ item }}.kept", "{{ reserve_dir }}/{{ item }}"]
+  loop: [id_ed25519, id_ed25519.pub]
+  changed_when: true
+
+- name: A run after both are put back
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run after the target and the key are back
+    run_token: "{{ write_token }}"
+
+- name: The run changes nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes == []
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# state absent, the Floating IP still assigned.
+- name: A run with state absent
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run with state absent
+    run_token: "{{ write_token }}"
+    run_state: absent
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: Absent deletes in order, the Floating IP unassigned first, and removes provider.yml
+  vars:
+    deletes: >-
+      {{ run.writes | select('match', 'DELETE ') | map('regex_replace', '^DELETE /([a-z_]+)/.*$', '\1') | list }}
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - >-
+        deletes == ['load_balancers', 'floating_ips', 'primary_ips', 'primary_ips', 'primary_ips', 'firewalls',
+                    'placement_groups', 'networks', 'ssh_keys']
+      - >-
+        run.writes.index('POST /floating_ips/' ~ fip.id ~ '/actions/unassign')
+        < run.writes.index('DELETE /floating_ips/' ~ fip.id)
+      - run.log | selectattr('status', 'ge', 400) | list == []
+      - objects.values() | map('length') | sum == 1
+      - objects.servers | map(attribute='name') | list == ['mainbus-node-1']
+      - provider == {}
+    fail_msg: >-
+      rc {{ run.rc }}, writes {{ run.writes }}, left {{ objects.values() | flatten | map(attribute='name') }}:
+      {{ run.failed }}
+    quiet: true
+
+# Objects of the same name without the environment's label.
+- name: Another environment's Network with this environment's name
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/seed"
+    method: POST
+    body_format: json
+    body: {kind: networks, name: "mainbus-{{ env }}", labels: {mainbus/env: other}}
+
+- name: The environment's SSH key in the project under another name, made by hand
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/ssh_keys"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body:
+      name: operator-laptop
+      public_key: "{{ lookup('ansible.builtin.file', reserve_dir ~ '/id_ed25519.pub') }}"
+    status_code: [201]
+
+- name: A run with the foreign objects there
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run with foreign objects
+    run_token: "{{ write_token }}"
+
+- name: The run is refused before any change
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - >-
+        run.text is search("named like this environment's but without its label mainbus/env=" ~ env
+                           ~ ': mainbus-' ~ env)
+      - run.text is search("environment's SSH key .* is already in the project as operator-laptop")
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: A run with state absent with the foreign objects there
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run with state absent and foreign objects
+    run_token: "{{ write_token }}"
+    run_state: absent
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: Absent is refused too, and deletes nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - objects.networks | map(attribute='labels.mainbus/env') | list == ['other']
+      - objects.ssh_keys | map(attribute='name') | list == ['operator-laptop']
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# The environment itself refused: no call at all.
+- name: A run in a location outside fsn1, nbg1 and hel1
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run in ash
+    run_token: "{{ write_token }}"
+    run_extra:
+      mainbus_env: >-
+        {{ (lookup('ansible.builtin.file', repo ~ '/examples/environments/' ~ env ~ '/inventory/environment.yml')
+            | from_yaml).all.vars.mainbus_env | combine({'hcloud': {'location': 'ash'}}, recursive=true) }}
+
+- name: The run is refused before any call
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - run.text is search('hcloud.location must be fsn1, nbg1 or hel1')
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.failed }}"
+    quiet: true

@@ -1,0 +1,175 @@
+---
+# Grafana Alloy, the only collector (ADR-0012): a DaemonSet on every node
+# collecting metrics (ServiceMonitors, PodMonitors, node metrics) into
+# Prometheus and logs (pod logs, the journal) into Loki. The pipeline is in
+# config.alloy.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: alloy
+  namespace: mainbus-monitoring
+spec:
+  interval: 30m
+  timeout: 10m
+  chart:
+    spec:
+      chart: alloy
+      # Must match releases/<version>.yaml (monitoring.alloy).
+      version: 1.16.0
+      sourceRef:
+        kind: HelmRepository
+        name: grafana
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  values:
+    # The token Alloy presents when scraping the API server, kubelets, CoreDNS,
+    # scheduler and controller manager (named in the ServiceMonitors of
+    # platform/monitoring-metrics). Kubernetes fills it in for the alloy service
+    # account; nothing secret is stored in Git. Rendered by the chart, not
+    # applied by Flux next to it: Kubernetes deletes a service account token
+    # whose service account does not exist yet, and the chart creates the
+    # service account. Helm installs ServiceAccounts before Secrets.
+    extraObjects:
+      - apiVersion: v1
+        kind: Secret
+        metadata:
+          name: alloy-token
+          namespace: mainbus-monitoring
+          annotations:
+            kubernetes.io/service-account.name: alloy
+        type: kubernetes.io/service-account-token
+    # The PodLogs CRD is not used: pod logs are read from the node's files.
+    crds:
+      create: false
+
+    alloy:
+      # Generated from config.alloy by kustomization.yaml.
+      configMap:
+        create: false
+        name: alloy-config
+        key: config.alloy
+      # Splits cluster-wide scrape targets between the instances.
+      clustering:
+        enabled: true
+      # The address each instance gives its peers: the pod's, which is the
+      # node's (hostNetwork). Alloy otherwise takes the first address of
+      # eth0 or en0 (--cluster.advertise-interfaces) and falls back to
+      # 127.0.0.1 when neither exists. Hetzner Cloud's nodes have enp1s0 and enp7s0,
+      # so every peer advertised 127.0.0.1:12345: memberlist pinged itself,
+      # marked the others failed and rejoined about 100 times an hour, the
+      # instances disagreed on who owned a target, two of them scraped it,
+      # and Prometheus refused about 2100 samples an hour as out of order. Port
+      # 12345 is the one the peers join on.
+      extraArgs:
+        - --cluster.advertise-address=$(POD_IP):12345
+      # No phone-home (architecture.md: the customer can leave).
+      enableReporting: false
+      # File positions and the remote-write WAL, kept on the node so a
+      # restart neither re-sends nor loses logs.
+      storagePath: /var/lib/alloy/data
+      extraEnv:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        # For --cluster.advertise-address (extraArgs above).
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+      mounts:
+        # /var/log/pods for pod logs, /var/log/journal for the journal.
+        varlog: true
+        extra:
+          - name: host-proc
+            mountPath: /host/proc
+            readOnly: true
+          - name: host-sys
+            mountPath: /host/sys
+            readOnly: true
+          - name: host-root
+            mountPath: /host/root
+            readOnly: true
+            mountPropagation: HostToContainer
+          - name: alloy-data
+            mountPath: /var/lib/alloy/data
+      # Nodes run SELinux in enforcing mode (rke2_server: selinux: true).
+      # Reading host logs and /proc needs the super-privileged container
+      # type; the image runs as root already.
+      securityContext:
+        seLinuxOptions:
+          type: spc_t
+      # Peak working set 767 MiB against a 768Mi limit over 6 h: one more burst
+      # and it is OOM-killed, losing logs. At a
+      # 1Gi limit it held 963 MiB at p95 and
+      # 987 MiB at most, 92 to 96%, idle included:
+      # its memory follows the series and log streams, not the people.
+      # Limit 2Gi, twice the highest seen (the load tests' 2368 MiB rounded
+      # down), for the series a customer's pods add. Request 512Mi, not the
+      # load tests' 1184 MiB: one pod per node, and 1 GiB on each would leave the local
+      # lab no room to drain a node (https://docs.hardstaq.com/mainbus/environments.html#the-kubelet-section).
+      # CPU 100m: p95 96m at rest and 92 to 99m under load,
+      # flat with the load.
+      resources:
+        requests:
+          cpu: ${sizing_monitoring_collector_alloy_requests_cpu:=100m}
+          memory: ${sizing_monitoring_collector_alloy_requests_memory:=512Mi}
+        limits:
+          memory: ${sizing_monitoring_collector_alloy_limits_memory:=2Gi}
+
+    configReloader:
+      resources:
+        requests:
+          cpu: ${sizing_monitoring_collector_config_reloader_requests_cpu:=5m}
+          memory: ${sizing_monitoring_collector_config_reloader_requests_memory:=16Mi}
+        limits:
+          memory: ${sizing_monitoring_collector_config_reloader_limits_memory:=64Mi}
+
+    controller:
+      type: daemonset
+      # The node's network namespace, so node metrics report the node's
+      # interfaces (as node-exporter does), not the pod's.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # Every node, whatever its taints (ADR-0012: on every node).
+      tolerations:
+        - operator: Exists
+      volumes:
+        extra:
+          - name: host-proc
+            hostPath:
+              path: /proc
+          - name: host-sys
+            hostPath:
+              path: /sys
+          - name: host-root
+            hostPath:
+              path: /
+          - name: alloy-data
+            hostPath:
+              path: /var/lib/alloy/data
+              type: DirectoryOrCreate
+
+    # Alloy's own metrics, scraped by Alloy like every other target.
+    serviceMonitor:
+      enabled: true
+
+    # Narrower than the chart default, which reads every Secret and
+    # ConfigMap in the cluster. The few it needs in this namespace (scrape
+    # token and CA) are granted in rbac.yaml.
+    rbac:
+      rules:
+        - apiGroups: ["", "discovery.k8s.io", "networking.k8s.io"]
+          resources: ["endpoints", "endpointslices", "ingresses", "pods", "services", "namespaces"]
+          verbs: ["get", "list", "watch"]
+        - apiGroups: ["monitoring.coreos.com"]
+          resources: ["podmonitors", "servicemonitors", "probes", "scrapeconfigs"]
+          verbs: ["get", "list", "watch"]

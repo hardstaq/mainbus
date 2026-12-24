@@ -1,0 +1,297 @@
+---
+# The preflight: everything a run needs that can be checked without changing
+# anything, within seconds, before the first task that changes something.
+# Every problem goes into one message, each with its fix
+# (vars/main.yml, preflight_problems). Each check lives in the role that
+# needs it, which keeps at most a cheap assert for runs without a preflight;
+# here they only run and are reported. Groups (defaults, preflight_checks):
+#   workstation  hypervisor_check (KVM, libvirt), the commands on PATH, the
+#                pinned tools
+#   environment  environment.yml (mainbus_env_problems, group_vars), and what
+#                it shares with another environment the workstation knows
+#                (next to it, or in a registered repository; never the
+#                code checkout's environments/) that only one may have
+#                (mainbus_env_cross_problems, the pass of mainbus check --all)
+#   window       on stage prod, the maintenance window (maintain and
+#                rebuild; mainbus_maintenance_window, group_vars)
+#   running      the environment is not stopped (env_power not_stopped), and
+#                the platform database is not hibernated when the API answers (env_power
+#                not_hibernated)
+#   secrets      the irreplaceable files (env_secrets records), the age key
+#                and .sops.yaml (env_secrets age_read), the generated
+#                secrets (generated_secrets plan), the typed secrets, the
+#                registry account the nodes and the image push decrypt
+#   hcloud       on Hetzner Cloud only, with GETs only: the
+#                tokens bin/mainbus decrypted, mainbus reserve's objects and
+#                their addresses against provider.yml, mainbus node-image's
+#                snapshot, what the nodes' run would refuse (hcloud_nodes
+#                check)
+#   aws          on AWS only (ADR-0046), with Describe, Get and DryRun calls
+#                only: the keys bin/mainbus decrypted and whose they are,
+#                mainbus reserve's stack and its objects against provider.yml,
+#                mainbus node-image's AMI, the type in the zone, the quotas,
+#                RunInstances in DryRun, mkfs.ext4 -d (aws_nodes check)
+#   objectstore  on Hetzner Cloud only, with GETs only (roles/object_store
+#                check): with each key the buckets it sees, refused when the
+#                logs key sees the backup bucket or the backup key the logs
+#                bucket; on stage pre and prod the backup bucket's Object
+#                Lock. On AWS (aws_buckets check): each bucket's owner,
+#                region and, on stage pre and prod, Object Lock, read with
+#                cluster_write and backup_write; the typed keys backup-store
+#                and logs-store, whose IAM users they are (sts, by curl)
+#   flux         each deploy key reads its repository and the ref is there (the
+#                environment's and the code's)
+#                (flux_access read), and every secret is in what Flux reads
+#   image        docker can build MainBus's image
+#   kubeconfig   the environment's kubeconfig exists
+#   cluster      when the API answers: the old in-cluster root's Certificate
+#                (mainbus_ca old_certificate); with preflight_cluster_required
+#                the API must answer
+# Always first, on its own: the code root holds ansible.cfg. A judgement of
+# another role counts only when that role ran here (preflight_ran_*), never a
+# fact left by an earlier run. Writes nothing but the pinned GitHub host keys
+# files flux_access checks with.
+
+- name: Not passed yet
+  ansible.builtin.set_fact:
+    preflight_done: false
+    preflight_result: {problems: [], warnings: [], message: ""}
+
+# First and on its own: with the code root wrong (MAINBUS_CODE_DIR, group_vars
+# mainbus_code_dir) the release file and the scripts are not where the
+# checks below read them.
+- name: Check that the code root is MainBus's checkout
+  ansible.builtin.assert:
+    that: (mainbus_code_dir ~ '/ansible.cfg') is file
+    fail_msg: >-
+      mainbus {{ preflight_command }} {{ mainbus_environment }}: the preflight found no ansible.cfg in
+      the code root {{ mainbus_code_dir }}. Nothing was changed. Set MAINBUS_CODE_DIR to MainBus's
+      checkout, or unset it to use the one this playbook is in.
+    quiet: true
+
+# >>> workstation >>>
+- name: Check the hypervisor
+  ansible.builtin.include_role:
+    name: hypervisor_check
+  when: preflight_ran_hypervisor | bool
+
+- name: Look for the commands and the pinned tools
+  ansible.builtin.command:
+    argv:
+      - bash
+      - -c
+      - "{{ preflight_tools_script }}"
+      - preflight
+      - "{{ mainbus_bin_dir }}"
+      - "{{ preflight_system_tools | join(' ') }}"
+      - "{{ preflight_pinned_tools | join(' ') }}"
+  register: preflight_tools
+  changed_when: false
+  check_mode: false
+  when: "'workstation' in preflight_checks"
+
+- name: Check that docker can build MainBus's image
+  ansible.builtin.shell:
+    cmd: "{{ preflight_docker_check }}"
+    executable: /bin/bash
+  register: preflight_docker
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: "'image' in preflight_checks"
+# <<< workstation <<<
+
+# >>> running >>>
+- name: Check that the environment is not stopped
+  ansible.builtin.include_role:
+    name: env_power
+    tasks_from: not_stopped
+  when: preflight_ran_running | bool
+
+# Needs the API, not libvirt: also where the nodes are not VMs.
+- name: Check that the platform database is not hibernated
+  ansible.builtin.include_role:
+    name: env_power
+    tasks_from: not_hibernated
+  vars:
+    env_power_kubectl: timeout {{ preflight_timeout | int + 2 }} {{ preflight_kubectl }}
+  when: preflight_ran_db | bool
+# <<< running <<<
+
+# >>> secrets >>>
+- name: Check the files an existing environment cannot do without
+  ansible.builtin.include_role:
+    name: env_secrets
+    tasks_from: records
+  when: preflight_ran_secrets | bool
+
+- name: Check the age key against .sops.yaml
+  ansible.builtin.include_role:
+    name: env_secrets
+    tasks_from: age_read
+  when: preflight_ran_secrets | bool
+
+- name: Check that every generated secret exists
+  ansible.builtin.include_role:
+    name: generated_secrets
+    tasks_from: plan
+  when: preflight_ran_secrets | bool
+
+- name: Check that every typed secret exists
+  ansible.builtin.stat:
+    path: "{{ mainbus_data_dir }}/{{ item }}"
+  loop: "{{ preflight_typed_files }}"
+  register: preflight_typed
+  when: preflight_ran_secrets | bool
+
+# The nodes' registry account (rke2_server) and the image push
+# (mainbus_image) decrypt it; the plaintext goes to /dev/null.
+- name: Check that the registry account decrypts
+  ansible.builtin.shell:
+    cmd: "{{ mainbus_bin_dir }}/sops decrypt {{ mainbus_registry_secret_file | quote }} >/dev/null"
+    executable: /bin/bash
+  environment:
+    SOPS_AGE_KEY_FILE: "{{ mainbus_age_key }}"
+  register: preflight_registry
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: >-
+    preflight_ran_secrets | bool and env_secrets_age_problem | length == 0
+    and not env_secrets_age_new | bool and mainbus_registry_secret_file is file
+    and (mainbus_bin_dir ~ '/sops') is file
+# <<< secrets <<<
+
+# >>> hcloud >>>
+- name: Check Hetzner Cloud
+  ansible.builtin.include_role:
+    name: hcloud_nodes
+    tasks_from: check
+  when: preflight_ran_hcloud | bool
+# <<< hcloud <<<
+
+# >>> aws >>>
+- name: Check AWS
+  ansible.builtin.include_role:
+    name: aws_nodes
+    tasks_from: check
+  when: preflight_ran_aws | bool
+# <<< aws <<<
+
+# >>> objectstore >>>
+- name: Check the buckets on Hetzner Object Storage
+  ansible.builtin.include_role:
+    name: object_store
+    tasks_from: check
+  when: preflight_ran_objectstore | bool
+
+- name: Check the buckets on S3
+  ansible.builtin.include_role:
+    name: aws_buckets
+    tasks_from: check
+  vars:
+    # The secrets group says which typed files are missing, the aws group
+    # which keys, when they ran.
+    aws_buckets_check_typed_reported: "{{ preflight_ran_secrets | bool }}"
+    aws_buckets_check_keys_reported: "{{ preflight_ran_aws | bool }}"
+  when: preflight_ran_objectstore_aws | bool
+# <<< objectstore <<<
+
+# >>> flux >>>
+- name: Check for the Flux deploy key
+  ansible.builtin.stat:
+    path: "{{ mainbus_flux_deploy_key }}"
+  register: preflight_deploy_key
+  when: "'flux' in preflight_checks"
+
+# The code's own deploy key too (two sources, ADR-0040).
+- name: Check for the Flux code key
+  ansible.builtin.stat:
+    path: "{{ mainbus_flux_code_key }}"
+  register: preflight_code_key
+  when: "'flux' in preflight_checks"
+
+- name: Check that each deploy key there reads its repository
+  ansible.builtin.include_role:
+    name: flux_access
+    tasks_from: read
+  vars:
+    flux_access_sources: "{{ preflight_flux_sources_keyed }}"
+  when: preflight_ran_flux_access | bool
+
+# Each secret's blob in the commit Flux reads, and on disk: "<file> <remote
+# blob or -> <local blob or ->". rc 3: this checkout lacks that commit.
+- name: Check that every secret is in what Flux reads
+  ansible.builtin.command:
+    argv: "{{ ['bash', '-c', preflight_pushed_script, 'preflight', mainbus_data_dir, flux_access_remote_sha]
+              + preflight_secret_files }}"
+  register: preflight_pushed
+  changed_when: false
+  failed_when: preflight_pushed.rc not in [0, 3]
+  check_mode: false
+  when: preflight_ran_flux_access | bool and flux_access_remote_sha | length > 0
+# <<< flux <<<
+
+# >>> kubeconfig, cluster >>>
+- name: Check for the kubeconfig
+  ansible.builtin.stat:
+    path: "{{ mainbus_kubeconfig }}"
+  register: preflight_kubeconfig
+  when: "'cluster' in preflight_checks or 'kubeconfig' in preflight_checks"
+
+- name: Ask whether the cluster answers
+  ansible.builtin.command:
+    cmd: timeout {{ preflight_timeout | int + 2 }} {{ preflight_kubectl }} get --raw /readyz
+  register: preflight_api
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: >-
+    'cluster' in preflight_checks and preflight_kubeconfig.stat.exists
+    and (mainbus_bin_dir ~ '/kubectl') is file
+
+- name: Check for the old in-cluster root Certificate
+  ansible.builtin.include_role:
+    name: mainbus_ca
+    tasks_from: old_certificate
+  vars:
+    mainbus_ca_kubectl: "{{ preflight_kubectl }}"
+  when: preflight_cluster_answers | bool
+
+# flannel's backend as the running cluster has it (rke2-canal's ConfigMap):
+# changing it live partitions the pod network
+# (https://docs.hardstaq.com/mainbus/node-firewall.html#pod-traffic-encryption),
+# so the judgement below refuses a change.
+- name: Read the pod network's backend
+  ansible.builtin.command:
+    cmd: "{{ preflight_kubectl }} -n kube-system get configmap rke2-canal-config -o json"
+  register: preflight_pod_network
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: preflight_cluster_answers | bool
+# <<< kubeconfig, cluster <<<
+
+# Fixed once, for the tasks below and for tests/preflight.
+- name: Judge everything that was read
+  ansible.builtin.set_fact:
+    preflight_result:
+      problems: "{{ preflight_problems }}"
+      warnings: "{{ preflight_warnings }}"
+      message: "{{ preflight_message }}"
+
+- name: Show what the preflight could not check
+  ansible.builtin.debug:
+    msg: "{{ preflight_result.warnings }}"
+  when: preflight_result.warnings | length > 0
+
+- name: Stop on every problem at once
+  ansible.builtin.assert:
+    that: preflight_result.problems | length == 0
+    fail_msg: "{{ preflight_result.message }}"
+    quiet: true
+
+# Later roles skip what was checked here (env_secrets records, flux_access).
+- name: Note that the preflight passed
+  ansible.builtin.set_fact:
+    preflight_done: true

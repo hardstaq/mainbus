@@ -1,0 +1,2028 @@
+{
+ "title": "authentik under load",
+ "uid": "mainbus-authentik-load",
+ "description": "What breaks inside authentik under sign-in load, per pod: Django requests and latency, flow stages and policies, Django's database calls, the Pooler (PgBouncer), the platform database, CPU, memory, probes, restarts and the scrapes (platform/authentik/README.md, \"Under load: what to read\"). Written for MainBus (scripts/dashboard-authentik-load.py), no community source.",
+ "tags": [
+  "mainbus",
+  "authentik"
+ ],
+ "editable": false,
+ "schemaVersion": 41,
+ "graphTooltip": 1,
+ "time": {
+  "from": "now-1h",
+  "to": "now"
+ },
+ "refresh": "30s",
+ "timezone": "utc",
+ "templating": {
+  "list": [
+   {
+    "name": "view",
+    "label": "Views",
+    "type": "custom",
+    "multi": true,
+    "includeAll": false,
+    "query": "authentik_api:flow-executor,authentik_providers_oauth2:authorize,authentik_providers_oauth2:token,authentik_providers_oauth2:userinfo,health-live,health-ready",
+    "current": {
+     "text": [
+      "authentik_api:flow-executor",
+      "authentik_providers_oauth2:authorize",
+      "authentik_providers_oauth2:token",
+      "authentik_providers_oauth2:userinfo",
+      "health-live",
+      "health-ready"
+     ],
+     "value": [
+      "authentik_api:flow-executor",
+      "authentik_providers_oauth2:authorize",
+      "authentik_providers_oauth2:token",
+      "authentik_providers_oauth2:userinfo",
+      "health-live",
+      "health-ready"
+     ]
+    },
+    "options": [
+     {
+      "text": "authentik_api:flow-executor",
+      "value": "authentik_api:flow-executor",
+      "selected": true
+     },
+     {
+      "text": "authentik_providers_oauth2:authorize",
+      "value": "authentik_providers_oauth2:authorize",
+      "selected": true
+     },
+     {
+      "text": "authentik_providers_oauth2:token",
+      "value": "authentik_providers_oauth2:token",
+      "selected": true
+     },
+     {
+      "text": "authentik_providers_oauth2:userinfo",
+      "value": "authentik_providers_oauth2:userinfo",
+      "selected": true
+     },
+     {
+      "text": "health-live",
+      "value": "health-live",
+      "selected": true
+     },
+     {
+      "text": "health-ready",
+      "value": "health-ready",
+      "selected": true
+     }
+    ]
+   },
+   {
+    "name": "latency_view",
+    "label": "Latency view",
+    "type": "custom",
+    "multi": false,
+    "includeAll": false,
+    "query": "authentik_api:flow-executor,authentik_providers_oauth2:authorize,authentik_providers_oauth2:token,authentik_providers_oauth2:userinfo,health-live,health-ready",
+    "current": {
+     "text": "authentik_api:flow-executor",
+     "value": "authentik_api:flow-executor"
+    },
+    "options": [
+     {
+      "text": "authentik_api:flow-executor",
+      "value": "authentik_api:flow-executor",
+      "selected": true
+     },
+     {
+      "text": "authentik_providers_oauth2:authorize",
+      "value": "authentik_providers_oauth2:authorize",
+      "selected": false
+     },
+     {
+      "text": "authentik_providers_oauth2:token",
+      "value": "authentik_providers_oauth2:token",
+      "selected": false
+     },
+     {
+      "text": "authentik_providers_oauth2:userinfo",
+      "value": "authentik_providers_oauth2:userinfo",
+      "selected": false
+     },
+     {
+      "text": "health-live",
+      "value": "health-live",
+      "selected": false
+     },
+     {
+      "text": "health-ready",
+      "value": "health-ready",
+      "selected": false
+     }
+    ]
+   }
+  ]
+ },
+ "annotations": {
+  "list": [
+   {
+    "builtIn": 1,
+    "datasource": {
+     "type": "grafana",
+     "uid": "-- Grafana --"
+    },
+    "enable": true,
+    "hide": true,
+    "iconColor": "rgba(0, 211, 255, 1)",
+    "name": "Annotations & Alerts",
+    "type": "dashboard"
+   }
+  ]
+ },
+ "links": [
+  {
+   "type": "dashboards",
+   "tags": [
+    "mainbus"
+   ],
+   "asDropdown": true,
+   "title": "MainBus",
+   "includeVars": false,
+   "keepTime": true,
+   "icon": "external link",
+   "targetBlank": false
+  }
+ ],
+ "panels": [
+  {
+   "id": 1,
+   "type": "stat",
+   "title": "Server pods ready",
+   "description": "authentik-server containers ready now (kube-state-metrics). Red at none, orange below 2.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 0
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum(kube_pod_container_status_ready{namespace=\"mainbus-authentik\", container=\"server\"}) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "green",
+        "value": 2
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "No data"
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   }
+  },
+  {
+   "id": 2,
+   "type": "stat",
+   "title": "Server restarts in range",
+   "description": "Container restarts of authentik-server over the time range (kube-state-metrics).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 0
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum(increase(kube_pod_container_status_restarts_total{namespace=\"mainbus-authentik\", container=\"server\"}[$__range])) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "No data"
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   }
+  },
+  {
+   "id": 3,
+   "type": "stat",
+   "title": "Liveness failures in range",
+   "description": "Failed liveness probes of authentik-server over the time range (kubelet, prober_probe_total). Six in a row (10 s each) restart the container (README.md, \"Liveness\").",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 0
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum(increase(prober_probe_total{namespace=\"mainbus-authentik\", container=\"server\", probe_type=\"Liveness\", result=\"failed\"}[$__range])) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 3
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "No data"
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   }
+  },
+  {
+   "id": 4,
+   "type": "stat",
+   "title": "Readiness failures in range",
+   "description": "Failed readiness probes of authentik-server over the time range. Six in a row (10 s each) take the pod out of the Service.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 12,
+    "y": 0
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum(increase(prober_probe_total{namespace=\"mainbus-authentik\", container=\"server\", probe_type=\"Readiness\", result=\"failed\"}[$__range])) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "No data"
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   }
+  },
+  {
+   "id": 5,
+   "type": "stat",
+   "title": "Pooler clients waiting (peak)",
+   "description": "The highest cl_waiting of the authentik pool on either PgBouncer pod over the time range: requests that had a query ready and no server connection.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 0
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(max_over_time(cnpg_pgbouncer_pools_cl_waiting{namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\"}[$__range]))",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 20
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "No data: Pooler not scraped"
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   }
+  },
+  {
+   "id": 6,
+   "type": "stat",
+   "title": "Pooler max wait (peak)",
+   "description": "The longest any client waited for a server connection, at its peak over the time range (maxwait). query_wait_timeout fails a query at 30 s.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 0
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(max_over_time(cnpg_pgbouncer_pools_maxwait{namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\"}[$__range]))",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 10
+       }
+      ]
+     },
+     "unit": "s",
+     "decimals": 1,
+     "noValue": "No data: Pooler not scraped"
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   }
+  },
+  {
+   "id": 11,
+   "type": "timeseries",
+   "title": "Requests by view",
+   "description": "Requests per second per server pod and Django view (django-prometheus). The Views variable picks the views.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 0,
+    "y": 4
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod, view) (rate(django_http_requests_latency_seconds_by_view_method_count{namespace=\"mainbus-authentik\", container=\"server\", view=~\"$view\"}[$__rate_interval]))",
+     "legendFormat": "{{view}} {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 12,
+   "type": "timeseries",
+   "title": "Latency p95 by view",
+   "description": "95th percentile time in the Django view, per pod (django-prometheus; buckets up to 75 s). Excludes the wait before Django picks the request up: compare with the Rust front.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 6,
+    "y": 4
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "histogram_quantile(0.95, sum by (le, pod, view) (rate(django_http_requests_latency_seconds_by_view_method_bucket{namespace=\"mainbus-authentik\", container=\"server\", view=~\"$view\"}[$__rate_interval])))",
+     "legendFormat": "{{view}} {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 13,
+   "type": "timeseries",
+   "title": "Latency p50 / p95 / p99: $latency_view",
+   "description": "Percentiles of one view, per pod. The Latency view variable picks it; the flow executor carries the identification and password stages.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 12,
+    "y": 4
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "histogram_quantile(0.5, sum by (le, pod) (rate(django_http_requests_latency_seconds_by_view_method_bucket{namespace=\"mainbus-authentik\", container=\"server\", view=\"$latency_view\"}[$__rate_interval])))",
+     "legendFormat": "p50 {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "histogram_quantile(0.95, sum by (le, pod) (rate(django_http_requests_latency_seconds_by_view_method_bucket{namespace=\"mainbus-authentik\", container=\"server\", view=\"$latency_view\"}[$__rate_interval])))",
+     "legendFormat": "p95 {{pod}}"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "histogram_quantile(0.99, sum by (le, pod) (rate(django_http_requests_latency_seconds_by_view_method_bucket{namespace=\"mainbus-authentik\", container=\"server\", view=\"$latency_view\"}[$__rate_interval])))",
+     "legendFormat": "p99 {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 14,
+   "type": "timeseries",
+   "title": "Responses by status",
+   "description": "Django responses per second per pod and HTTP status. 5xx from Traefik (502, 503 while no pod is ready) never reach Django and are not here: see the Traefik metrics.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 18,
+    "y": 4
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod, status) (rate(django_http_responses_total_by_status_view_method_total{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval]))",
+     "legendFormat": "{{status}} {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 21,
+   "type": "timeseries",
+   "title": "Requests in Django vs web workers",
+   "description": "Mean requests inside Django per pod (Little's law: the rate of the total request time, django_http_requests_latency_including_middlewares_seconds_sum), against the pod's web worker processes (authentik_admin_workers). Each process takes many requests on threads but runs Python on one core at a time: requests far above the workers queue for CPU.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 0,
+    "y": 11
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod) (rate(django_http_requests_latency_including_middlewares_seconds_sum{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval]))",
+     "legendFormat": "in Django {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (pod) (authentik_admin_workers{namespace=\"mainbus-authentik\", container=\"server\"})",
+     "legendFormat": "web workers {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "web workers.*"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 22,
+   "type": "timeseries",
+   "title": "Rust front: time to Django's answer",
+   "description": "authentik's Rust front (authentik_main_request_duration_seconds, a summary, dest core): from the front to the Django answer, the queue in front of the workers included. Far above the Django view's own time: requests wait for a worker.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 6,
+    "y": 11
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (pod) (authentik_main_request_duration_seconds{namespace=\"mainbus-authentik\", container=\"server\", dest=\"core\", quantile=\"0.5\"})",
+     "legendFormat": "p50 {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (pod) (authentik_main_request_duration_seconds{namespace=\"mainbus-authentik\", container=\"server\", dest=\"core\", quantile=\"0.99\"})",
+     "legendFormat": "p99 {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 23,
+   "type": "timeseries",
+   "title": "Flow stage time p95",
+   "description": "95th percentile time per flow stage and pod (authentik_flows_execution_stage_time, GET and POST). Password hashing is in the Password stage. Its buckets end at 10 s: a p95 of 10 means 10 s or more.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 12,
+    "y": 11
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "histogram_quantile(0.95, sum by (le, pod, stage) (label_replace(rate(authentik_flows_execution_stage_time_bucket{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval]), \"stage\", \"$1\", \"stage_type\", \".*[.]([A-Za-z]+)StageView\")))",
+     "legendFormat": "{{stage}} {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 24,
+   "type": "timeseries",
+   "title": "Flow planning and policy time p95",
+   "description": "95th percentile time to plan a flow (authentik_flows_plan_time) and of the policy engine per evaluation (authentik_policies_engine_time_total_seconds), per pod. Buckets end at 10 s.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 18,
+    "y": 11
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "histogram_quantile(0.95, sum by (le, pod) (rate(authentik_flows_plan_time_bucket{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval])))",
+     "legendFormat": "plan {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "histogram_quantile(0.95, sum by (le, pod) (rate(authentik_policies_engine_time_total_seconds_bucket{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval])))",
+     "legendFormat": "policies {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 31,
+   "type": "timeseries",
+   "title": "DB query p95 (Django)",
+   "description": "95th percentile query time as Django sees it, per pod and alias (django_db_query_duration_seconds): default is through the Pooler, so it includes the wait for a server connection; direct goes to platform-rw.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 0,
+    "y": 18
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "histogram_quantile(0.95, sum by (le, pod, alias) (rate(django_db_query_duration_seconds_bucket{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval])))",
+     "legendFormat": "{{alias}} {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 32,
+   "type": "timeseries",
+   "title": "DB executes",
+   "description": "Queries per second per pod and alias (django_db_execute_total; executemany, counted apart, is rare in authentik).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 6,
+    "y": 18
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod, alias) (rate(django_db_execute_total{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval]))",
+     "legendFormat": "{{alias}} {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 33,
+   "type": "timeseries",
+   "title": "New DB connections and DB errors",
+   "description": "Connections Django opens per second, per server pod and alias (conn_max_age 0: one per request on default), and database errors per second by type, server and worker (django_db_errors_total, a series only once an error happened).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 12,
+    "y": 18
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod, alias) (rate(django_db_new_connections_total{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval]))",
+     "legendFormat": "new {{alias}} {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod, type) (rate(django_db_errors_total{namespace=\"mainbus-authentik\"}[$__rate_interval]))",
+     "legendFormat": "error {{type}} {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 34,
+   "type": "timeseries",
+   "title": "Platform database CPU",
+   "description": "CPU of each platform database instance (cAdvisor), against its request. The primary is the one authentik writes to (the Database (CloudNativePG) dashboard, or cnpg_pg_replication_in_recovery 0).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 18,
+    "y": 18
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod) (rate(container_cpu_usage_seconds_total{namespace=\"mainbus-db\", container=\"postgres\", pod=~\"platform-[0-9]+\"}[$__rate_interval]))",
+     "legendFormat": "{{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(kube_pod_container_resource_requests{namespace=\"mainbus-db\", container=\"postgres\", pod=~\"platform-[0-9]+\", resource=\"cpu\"})",
+     "legendFormat": "request"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "cores",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "request"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 41,
+   "type": "timeseries",
+   "title": "Pooler clients waiting",
+   "description": "authentik pool per PgBouncer pod: clients with a query and no server connection (cl_waiting), clients linked to one (cl_active), and the mean waiting over the interval from the wait time counter (total_wait_time rate, survives a scrape that missed a peak).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 0,
+    "y": 25
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (pod) (cnpg_pgbouncer_pools_cl_waiting{namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\", user=\"authentik\"})",
+     "legendFormat": "waiting {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (pod) (cnpg_pgbouncer_pools_cl_active{namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\", user=\"authentik\"})",
+     "legendFormat": "active {{pod}}"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod) (rate(cnpg_pgbouncer_stats_total_wait_time{namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\"}[$__rate_interval])) / 1e6",
+     "legendFormat": "mean waiting {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0,
+     "noValue": "No data: Pooler not scraped"
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 42,
+   "type": "timeseries",
+   "title": "Pooler wait time",
+   "description": "maxwait: how long the oldest waiting client has waited, per pod (query_wait_timeout fails it at 30 s). Mean wait per transaction: total_wait_time over total_xact_count.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 6,
+    "y": 25
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (pod) (cnpg_pgbouncer_pools_maxwait{namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\", user=\"authentik\"} + cnpg_pgbouncer_pools_maxwait_us{namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\", user=\"authentik\"} / 1e6)",
+     "legendFormat": "max wait {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod) (rate(cnpg_pgbouncer_stats_total_wait_time{namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\"}[$__rate_interval])) / sum by (pod) (rate(cnpg_pgbouncer_stats_total_xact_count{namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\"}[$__rate_interval])) / 1e6",
+     "legendFormat": "mean per transaction {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0,
+     "noValue": "No data: Pooler not scraped"
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 43,
+   "type": "timeseries",
+   "title": "Pooler server connections",
+   "description": "Server connections of the authentik pool per PgBouncer pod: linked to a client (sv_active), free for the next transaction (sv_idle) and open in all (active, idle, used, tested, login), against max_db_connections 10 per pod (platform/db/pooler-authentik.yaml; no metric carries it). Active at the line, idle at 0 and clients waiting: the pool is full. In transaction mode a backend idle in transaction is active here: with the server's CPU at its ceiling, that is a symptom of the CPU, not of the pool.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 12,
+    "y": 25
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (pod) (cnpg_pgbouncer_pools_sv_active{namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\", user=\"authentik\"})",
+     "legendFormat": "active {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (pod) (cnpg_pgbouncer_pools_sv_idle{namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\", user=\"authentik\"})",
+     "legendFormat": "idle {{pod}}"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod) ({__name__=~\"cnpg_pgbouncer_pools_sv_(active|idle|used|tested|login)\", namespace=\"mainbus-db\", pod=~\"platform-pooler-authentik-.+\", database=\"authentik\", user=\"authentik\"})",
+     "legendFormat": "open {{pod}}"
+    },
+    {
+     "refId": "D",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "vector(10)",
+     "legendFormat": "max_db_connections"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0,
+     "noValue": "No data: Pooler not scraped"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "max_db_connections"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 44,
+   "type": "timeseries",
+   "title": "Database backends: authentik",
+   "description": "Backends of the role authentik per instance and state (cnpg_backends_total; the Pooler's and the direct ones), and every role's backends on the instance against max_connections.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 18,
+    "y": 25
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod, state) (cnpg_backends_total{namespace=\"mainbus-db\", usename=\"authentik\"})",
+     "legendFormat": "{{state}} {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod) (cnpg_backends_total{namespace=\"mainbus-db\"})",
+     "legendFormat": "all roles {{pod}}"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(cnpg_pg_settings_setting{namespace=\"mainbus-db\", name=\"max_connections\"})",
+     "legendFormat": "max_connections"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "max_connections"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 51,
+   "type": "timeseries",
+   "title": "Server CPU vs request",
+   "description": "CPU per authentik-server pod (cAdvisor), its request (kube-state-metrics), and one core per web worker process, the most the Python side can use (no CPU limit is set).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 0,
+    "y": 32
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod) (rate(container_cpu_usage_seconds_total{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval]))",
+     "legendFormat": "{{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(kube_pod_container_resource_requests{namespace=\"mainbus-authentik\", container=\"server\", resource=\"cpu\"})",
+     "legendFormat": "request"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(authentik_admin_workers{namespace=\"mainbus-authentik\", container=\"server\"})",
+     "legendFormat": "web workers (cores)"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "cores",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "request|web workers.*"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 52,
+   "type": "timeseries",
+   "title": "Throttling and node CPU busy",
+   "description": "CFS throttling of authentik-server (share of periods throttled): no series while no CPU limit is set, as now. Node CPU busy for the node each server pod runs on: a saturated node starves the pod without any throttling.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 6,
+    "y": 32
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod) (rate(container_cpu_cfs_throttled_periods_total{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval])) / sum by (pod) (rate(container_cpu_cfs_periods_total{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval]))",
+     "legendFormat": "throttled {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "(1 - avg by (instance) (rate(node_cpu_seconds_total{job=\"node-exporter\", mode=\"idle\"}[$__rate_interval]))) * on (instance) group_left (pod) label_replace(max by (node, pod) (kube_pod_info{namespace=\"mainbus-authentik\", pod=~\"authentik-server-.+\"}), \"instance\", \"$1\", \"node\", \"(.+)\")",
+     "legendFormat": "node busy {{instance}} ({{pod}})"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 53,
+   "type": "timeseries",
+   "title": "Server memory",
+   "description": "Working set per authentik-server pod (cAdvisor), against its request and limit. The limit is what an OOM kill would hit.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 12,
+    "y": 32
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (pod) (container_memory_working_set_bytes{namespace=\"mainbus-authentik\", container=\"server\"})",
+     "legendFormat": "{{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(kube_pod_container_resource_requests{namespace=\"mainbus-authentik\", container=\"server\", resource=\"memory\"})",
+     "legendFormat": "request"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(kube_pod_container_resource_limits{namespace=\"mainbus-authentik\", container=\"server\", resource=\"memory\"})",
+     "legendFormat": "limit"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "request|limit"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 54,
+   "type": "timeseries",
+   "title": "Restarts and probe failures",
+   "description": "Per authentik-server pod: container restarts and failed probes by type, per interval (kube-state-metrics, kubelet prober_probe_total). Liveness failures before a restart: the kubelet killed a pod that was busy, not crashed.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 18,
+    "y": 32
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod) (increase(kube_pod_container_status_restarts_total{namespace=\"mainbus-authentik\", container=\"server\"}[$__rate_interval]))",
+     "legendFormat": "restarts {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (pod, probe_type) (increase(prober_probe_total{namespace=\"mainbus-authentik\", container=\"server\", result=\"failed\"}[$__rate_interval]))",
+     "legendFormat": "{{probe_type}} failed {{pod}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  },
+  {
+   "id": 61,
+   "type": "timeseries",
+   "title": "Scrape duration: authentik",
+   "description": "How long each scrape of authentik's metrics took, per pod (scrape_duration_seconds, server and worker), against the ServiceMonitors' scrapeTimeout 20 s (platform/authentik/monitoring/servicemonitors.yaml; no metric carries it). At the line: the scrape timed out and every authentik and Django panel above has a gap there. The kubelet, kube-state-metrics, Pooler and database panels come from other targets.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 6,
+    "x": 0,
+    "y": 39
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container, pod) (scrape_duration_seconds{namespace=\"mainbus-authentik\"})",
+     "legendFormat": "{{container}} {{pod}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "vector(20)",
+     "legendFormat": "scrapeTimeout"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "scrapeTimeout"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   }
+  }
+ ]
+}

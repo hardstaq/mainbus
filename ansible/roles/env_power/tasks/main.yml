@@ -1,0 +1,114 @@
+---
+# The selection is env_teardown's (its tasks/targets.yml, the expression in
+# its vars/main.yml): only domains with both the name prefix and the MainBus
+# metadata for this environment are touched, so a VM someone named
+# "mainbus-..." by hand, or another environment's, is left alone. Only that
+# task file of env_teardown runs here; validate.py checks it. `start` also
+# boots this environment's backup store first, and `stop` shuts it down
+# last (env_power_store, ../vars/main.yml).
+- name: Select the domains MainBus created for this environment
+  ansible.builtin.import_role:
+    name: env_teardown
+    tasks_from: targets
+
+- name: Show what will change state
+  ansible.builtin.debug:
+    msg: >-
+      {% set domains = env_power_start_domains if env_power_state == 'running' else env_power_stop_domains -%}
+      Setting state '{{ env_power_state }}' on:
+      {{ domains | join(', ') if domains else 'none' }}
+
+# Before anything boots: a VM still running the shutdown an earlier `stop`
+# asked for is refused at once (tasks/unfinished.yml), rather than counted
+# as running and waited for. `stop` never marks the backup store
+# (tasks/store_shutdown.yml).
+- name: Refuse VMs that never finished the last stop
+  when: env_power_state == 'running' and env_teardown_targets | length > 0
+  ansible.builtin.include_tasks: unfinished.yml
+
+# Neither the network nor the pools are autostarted (libvirt_network,
+# libvirt_pool, backup_store_vm): after a workstation reboot all are
+# inactive and the domains cannot start ("network 'mainbus' is not
+# active"). Only activated here, never defined or changed: that stays
+# `up`'s job. But `stop` leaves the network running, so a definition `up`
+# replaced while the VMs ran (libvirt_network warns about it) would never
+# take effect: with the VMs off, the network is stopped first if it runs an
+# older definition, and the task after it starts it with the new one.
+# The backup store counts as attached too: a store still running here (a
+# `stop` that failed before its last step, or one started by hand) would
+# lose the bridge, and booting it again changes nothing for a running VM.
+# Then the network keeps the old definition and libvirt_network says so.
+- name: Restart the network if it runs an older definition
+  when: env_power_state == 'running' and env_power_start_domains | length > 0
+  ansible.builtin.include_role:
+    name: libvirt_network
+    tasks_from: pending
+  vars:
+    libvirt_network_pending_also: "{{ env_power_store }}"
+
+- name: Start the network {{ mainbus_network.name }}
+  when: env_power_state == 'running' and env_power_start_domains | length > 0
+  community.libvirt.virt_net:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ mainbus_network.name }}"
+    state: active
+
+- name: Start the pool {{ mainbus_pool.name }}
+  when: env_power_state == 'running' and env_teardown_targets | length > 0
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ mainbus_pool.name }}"
+    state: active
+
+# The store's disks are volumes of its own pool. A static name: an
+# environment without libvirt.backup_store would fail to render one.
+- name: Start the backup store's pool
+  when: env_power_state == 'running' and env_power_store | length > 0
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ mainbus_backup_store_vm.pool.name }}"
+    state: active
+
+# When the boot began, for tasks/wake.yml: after a boot, conditions from
+# before the shutdown are not health (env_power_fresh_after in
+# ../vars/main.yml). Kept only when this run started a node.
+- name: Note when the boot begins
+  when: env_power_state == 'running'
+  ansible.builtin.set_fact:
+    env_power_boot_epoch: "{{ now().timestamp() | int }}"
+
+# The backup store first, then the nodes, in this one loop.
+- name: Start the domains
+  when: env_power_state == 'running'
+  community.libvirt.virt:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ item }}"
+    state: running
+  loop: "{{ env_power_start_domains }}"
+  register: env_power_started
+
+# The backup store is no node (env_power_started_nodes): booting it alone
+# leaves nothing to judge by the boot.
+- name: Forget it when every node already ran
+  when: env_power_state == 'running' and env_power_started_nodes | length == 0
+  ansible.builtin.set_fact:
+    env_power_boot_epoch: ""
+
+# Which nodes this boot restarted, for the same judgement: only they and
+# the pods on them must show health since the boot (env_power_booted_nodes
+# in ../vars/main.yml).
+- name: Note which nodes the boot started
+  when: env_power_state == 'running'
+  ansible.builtin.set_fact:
+    env_power_booted_nodes: "{{ env_power_started_nodes }}"
+
+# The ACPI shutdown and the wait for every VM, which fails naming any VM
+# still running (tasks/shutdown.yml). The nodes only: the backup store
+# after them, once every node is off.
+- name: Stop the domains
+  when: env_power_state == 'shutdown' and env_teardown_targets | length > 0
+  ansible.builtin.include_tasks: shutdown.yml
+
+- name: Stop the backup store
+  when: env_power_state == 'shutdown' and env_power_store | length > 0
+  ansible.builtin.include_tasks: store_shutdown.yml

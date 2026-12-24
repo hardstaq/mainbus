@@ -1,0 +1,102 @@
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: cert-manager
+  namespace: cert-manager
+spec:
+  interval: 30m
+  chart:
+    spec:
+      chart: cert-manager
+      # Must match releases/<version>.yaml (certificates.cert_manager).
+      version: v1.21.3
+      sourceRef:
+        kind: HelmRepository
+        name: jetstack
+  # The chart ships its CRDs as templates (crds.enabled), not in crds/, so
+  # Helm upgrades them like any other resource; install.crds does not apply.
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  values:
+    crds:
+      enabled: true
+      # Uninstalling the release must not delete every Certificate with it.
+      keep: true
+    # Replicas as upstream's best practice (ADR-0032, https://docs.hardstaq.com/mainbus/replication.html;
+    # cert-manager.io/docs/installation/best-practice): controller and
+    # cainjector 2 (leader election, the second a standby), the webhook 3
+    # (no leader election; while it is down every write to a cert-manager
+    # resource fails, Flux's included). Each has a PDB that keeps one up,
+    # always below its replicas so it never blocks a drain, and spreads one
+    # per node: same revision only (pod-template-hash), cordoned and failed
+    # nodes left out (nodeTaintsPolicy Honor). The chart does not fill in
+    # the selector, so each names its component.
+    # Sized for the 36 GiB local lab; cert-manager is light.
+    replicaCount: 2
+    podDisruptionBudget:
+      enabled: true
+      minAvailable: 1
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        nodeTaintsPolicy: Honor
+        matchLabelKeys: [pod-template-hash]
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/instance: cert-manager
+            app.kubernetes.io/component: controller
+    resources:
+      requests:
+        cpu: ${sizing_cert_manager_controller_requests_cpu:=10m}
+        memory: ${sizing_cert_manager_controller_requests_memory:=64Mi}
+    webhook:
+      replicaCount: 3
+      podDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: cert-manager
+              app.kubernetes.io/component: webhook
+      resources:
+        requests:
+          cpu: ${sizing_cert_manager_webhook_requests_cpu:=10m}
+          memory: ${sizing_cert_manager_webhook_requests_memory:=32Mi}
+    cainjector:
+      replicaCount: 2
+      podDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: cert-manager
+              app.kubernetes.io/component: cainjector
+      resources:
+        requests:
+          cpu: ${sizing_cert_manager_cainjector_requests_cpu:=10m}
+          memory: ${sizing_cert_manager_cainjector_requests_memory:=64Mi}
+    # The post-install Job that waits for the API. It runs for seconds and
+    # is deleted, so nothing was measured: sized like the webhook.
+    startupapicheck:
+      resources:
+        requests:
+          cpu: ${sizing_cert_manager_startupapicheck_requests_cpu:=10m}
+          memory: ${sizing_cert_manager_startupapicheck_requests_memory:=32Mi}

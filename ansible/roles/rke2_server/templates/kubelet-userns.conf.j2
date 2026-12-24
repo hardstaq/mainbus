@@ -1,0 +1,24 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# How many user and group IDs the kubelet gives each pod with its own user
+# namespace (hostUsers: false): {{ rke2_server_userns_ids_per_pod }}, not the kubelet's 65536
+# (ADR-0042, "The job pod's ID range"). Rootless BuildKit in a CI job pod maps a whole 65536-ID range
+# for its builds beside its own user, so the pod needs more than 65536: in a
+# kind node with the default, newuidmap failed with "write to uid_map
+# failed: Operation not permitted". Pods that share the
+# node's user namespace, every pod MainBus runs today, get no IDs from this
+# and are not touched.
+#
+# The kubelet allocates the ranges from {{ rke2_server_userns_ids_per_pod }} up, in steps of
+# {{ rke2_server_userns_ids_per_pod }} (no `kubelet` user on the node, so no getsubids range). It
+# refuses to start while a pod it already gave another range to is still on
+# the node ("record pod mappings for existing pod ...: wrong user namespace
+# length 65536"): tasks/main.yml does not restart a
+# kubelet that runs another value while such a pod is there.
+#
+# A KubeletConfiguration drop-in in RKE2's kubelet.conf.d, as the graceful
+# shutdown one (kubelet-shutdown.conf.j2).
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+userNamespaces:
+  idsPerPod: {{ rke2_server_userns_ids_per_pod }}

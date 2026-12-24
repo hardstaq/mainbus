@@ -1,0 +1,192 @@
+---
+# mainbus aws-bootstrap (roles/aws_bootstrap, playbooks/aws-bootstrap.yml)
+# on a copy of examples/environments/aws-sample in a temporary data root,
+# with no credential and no AWS_* or MAINBUS_AWS_* variable in its
+# environment: the template is written into the environment's
+# aws/bootstrap.yaml, cfn-lint finds nothing in it (AWS's resource schemas,
+# offline), check.py finds the least privilege the ADR describes, a second
+# run changes nothing, and an environment on another provider or with an
+# account id of another shape is refused before anything is written. Run by
+# mainbus test (uv run --group aws-test, for cfn-lint).
+- name: The bootstrap stack's template
+  hosts: localhost
+  gather_facts: false
+  vars:
+    repo: "{{ playbook_dir | dirname | dirname }}"
+    venv_bin: "{{ ansible_playbook_python | dirname }}"
+    data: "{{ bootstrap_tmp.path }}"
+    env_dir: "{{ data }}/environments/aws-sample"
+    rendered: "{{ env_dir }}/aws/bootstrap.yaml"
+    sample: "{{ repo }}/examples/environments/aws-sample/inventory"
+    # A clean environment for the playbook: no key of any kind, no
+    # operator's AWS profile, no registry of environment repositories.
+    clean_env:
+      - env
+      - -i
+      - PATH={{ venv_bin }}:/usr/bin:/bin
+      - HOME={{ lookup('ansible.builtin.env', 'HOME') }}
+      - MAINBUS_CODE_DIR={{ repo }}
+      - MAINBUS_REPOS=
+      - ANSIBLE_NO_TARGET_SYSLOG=True
+      - ANSIBLE_LOCALHOST_WARNING=False
+      - ANSIBLE_CONFIG={{ repo }}/ansible.cfg
+  tasks:
+    - name: Create the test data root
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-aws-bootstrap-test-
+      register: bootstrap_tmp
+
+    - name: The cases
+      block:
+        - name: Copy the aws sample's inventory into the data root
+          ansible.builtin.copy:
+            src: "{{ sample }}/"
+            dest: "{{ env_dir }}/inventory/"
+            mode: preserve
+
+        - name: Render it
+          ansible.builtin.command:
+            argv: "{{ clean_env + [venv_bin ~ '/ansible-playbook', '-i', repo ~ '/ansible/inventory',
+                   '-i', env_dir ~ '/inventory', repo ~ '/ansible/playbooks/aws-bootstrap.yml'] }}"
+            chdir: "{{ repo }}"
+          register: first
+          changed_when: false
+
+        - name: It wrote the template into the environment, and nothing else changed
+          ansible.builtin.assert:
+            that:
+              - first.stdout is search('changed=2 ')
+              - first.stdout is search('Rendered ' ~ rendered)
+              - rendered is file
+            fail_msg: "{{ first.stdout }}"
+            quiet: true
+
+        - name: Run cfn-lint on it
+          ansible.builtin.command:
+            argv: ["{{ venv_bin }}/cfn-lint", "--regions", "eu-central-1", "--", "{{ rendered }}"]
+          register: lint
+          changed_when: false
+          failed_when: false
+
+        - name: The template passes cfn-lint
+          ansible.builtin.assert:
+            that: lint.rc == 0
+            fail_msg: "cfn-lint {{ lint.rc }}: {{ lint.stdout }} {{ lint.stderr }}"
+            quiet: true
+
+        - name: Check its structure and the policies
+          ansible.builtin.command:
+            argv: ["{{ ansible_playbook_python }}", "{{ repo }}/tests/aws_bootstrap/check.py", "{{ rendered }}",
+                   aws-sample, "123456789012", eu-central-1, eu-west-1]
+          register: structure
+          changed_when: false
+          failed_when: false
+
+        - name: The structure is the ADR's
+          ansible.builtin.assert:
+            that: structure.rc == 0
+            fail_msg: "{{ structure.stdout }}"
+            quiet: true
+
+        - name: Render it again
+          ansible.builtin.command:
+            argv: "{{ first.cmd }}"
+            chdir: "{{ repo }}"
+          register: second
+          changed_when: false
+
+        - name: A second run changes nothing
+          ansible.builtin.assert:
+            that:
+              - second.stdout is search('changed=0 ')
+              - second.stdout is search('Unchanged. ' ~ rendered)
+            fail_msg: "{{ second.stdout }}"
+            quiet: true
+
+        - name: An account id of another shape
+          ansible.builtin.replace:
+            path: "{{ env_dir }}/inventory/environment.yml"
+            regexp: 'account_id: "123456789012"'
+            replace: "account_id: 123456789012"
+
+        - name: Render it with that
+          ansible.builtin.command:
+            argv: "{{ first.cmd }}"
+            chdir: "{{ repo }}"
+          register: bad_account
+          changed_when: false
+          failed_when: false
+
+        - name: It is refused, and the template is left as it was
+          ansible.builtin.assert:
+            that:
+              - bad_account.rc != 0
+              - bad_account.stdout is search('aws.account_id in .* 12 digits written as a string')
+              - lookup('ansible.builtin.file', rendered) is search('123456789012')
+            fail_msg: "{{ bad_account.stdout }}"
+            quiet: true
+
+        - name: The placeholder account id of a new environment repository
+          ansible.builtin.replace:
+            path: "{{ env_dir }}/inventory/environment.yml"
+            regexp: "account_id: 123456789012"
+            replace: 'account_id: "000000000000"'
+
+        - name: Render it with the placeholder
+          ansible.builtin.command:
+            argv: "{{ first.cmd }}"
+            chdir: "{{ repo }}"
+          register: placeholder_account
+          changed_when: false
+          failed_when: false
+
+        - name: The placeholder is refused, and the template is left as it was
+          ansible.builtin.assert:
+            that:
+              - placeholder_account.rc != 0
+              - placeholder_account.stdout is search('still the placeholder 000000000000')
+              - lookup('ansible.builtin.file', rendered) is search('123456789012')
+            fail_msg: "{{ placeholder_account.stdout }}"
+            quiet: true
+
+        - name: Render the libvirt sample
+          ansible.builtin.command:
+            argv: "{{ clean_env + [venv_bin ~ '/ansible-playbook', '-i', repo ~ '/ansible/inventory',
+                   '-i', repo ~ '/examples/environments/libvirt-sample/inventory',
+                   repo ~ '/ansible/playbooks/aws-bootstrap.yml'] }}"
+            chdir: "{{ repo }}"
+          register: libvirt
+          changed_when: false
+          failed_when: false
+
+        - name: An environment on another provider is refused
+          ansible.builtin.assert:
+            that:
+              - libvirt.rc != 0
+              - libvirt.stdout is search('is for an environment on AWS; libvirt-sample is on libvirt')
+              - not (repo ~ '/examples/environments/libvirt-sample/aws') is exists
+            fail_msg: "{{ libvirt.stdout }}"
+            quiet: true
+
+        - name: The role never calls AWS
+          ansible.builtin.command:
+            argv:
+              - grep
+              - -rlE
+              - "mainbus_aws:|ansible.builtin.uri|ansible.builtin.get_url"
+              - "{{ repo }}/ansible/roles/aws_bootstrap"
+          register: calls
+          changed_when: false
+          failed_when: calls.rc not in [0, 1]
+
+        - name: No module of the role reaches a network
+          ansible.builtin.assert:
+            that: calls.stdout == ''
+            fail_msg: "{{ calls.stdout }}"
+            quiet: true
+      always:
+        - name: Remove the test data root
+          ansible.builtin.file:
+            path: "{{ data }}"
+            state: absent

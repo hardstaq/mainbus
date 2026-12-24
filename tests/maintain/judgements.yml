@@ -1,0 +1,627 @@
+---
+# Offline checks of the judgements `mainbus maintain` makes
+# (ansible/roles/node_maintenance/vars/main.yml): fixtures shaped like the
+# real outputs (kubectl get -o json, etcdctl -w json, the Longhorn Volume
+# CRD, rpm -q, files/snapshot-state.sh) in, the expected verdict out. On
+# Hetzner Cloud and aws also the VPN address leaving the node: the peers'
+# reports judged, the order of keepalived's stop and start in
+# tasks/main.yml, and files/vpn-address-state.sh run on stub files. With
+# storage.replicas 1 (any provider; aws's default, ADR-0046) the Longhorn
+# eviction before the drain: when, what is waited for, the order, and the
+# request cleared after the uncordon. Run by `mainbus test`; needs no
+# cluster.
+- name: Judgements of the rolling maintenance
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/node_maintenance/defaults/main.yml
+    - ../../ansible/roles/node_maintenance/vars/main.yml
+  vars:
+    ready: [{type: Ready, status: "True"}]
+    not_ready: [{type: Ready, status: "Unknown"}]
+    nodes_ok:
+      items:
+        - metadata: {name: mainbus-node-1}
+          spec: {}
+          status: {conditions: "{{ ready }}", nodeInfo: {kubeletVersion: v1.36.4+rke2r1}}
+        - metadata: {name: mainbus-node-2}
+          spec: {unschedulable: true}
+          status: {conditions: "{{ ready }}", nodeInfo: {kubeletVersion: v1.36.4+rke2r1}}
+        - metadata: {name: mainbus-node-3}
+          spec: {}
+          status: {conditions: "{{ ready }}", nodeInfo: {kubeletVersion: v1.36.4+rke2r1}}
+    nodes_bad:
+      items:
+        - metadata: {name: mainbus-node-1}
+          spec: {unschedulable: true}
+          status: {conditions: "{{ ready }}", nodeInfo: {kubeletVersion: v1.36.5+rke2r1}}
+        - metadata: {name: mainbus-node-3}
+          spec: {}
+          status: {conditions: "{{ not_ready }}", nodeInfo: {kubeletVersion: v1.36.4+rke2r1}}
+    members:
+      header: {cluster_id: 1}
+      members:
+        - {ID: 11111111111111111111, name: mainbus-node-1-a, clientURLs: ["https://10.77.0.11:2379"]}
+        - {ID: 2, name: mainbus-node-2-b, clientURLs: ["https://10.77.0.12:2379"]}
+        - {ID: 3, name: mainbus-node-3-c, clientURLs: ["https://10.77.0.13:2379"], isLearner: true}
+    healthy:
+      - {endpoint: "https://10.77.0.11:2379", health: true, took: 5ms}
+      - {endpoint: "https://10.77.0.12:2379", health: true, took: 5ms}
+      - {endpoint: "https://10.77.0.13:2379", health: true, took: 5ms}
+    volumes:
+      items:
+        - {metadata: {namespace: longhorn-system, name: pvc-a}, status: {state: attached, robustness: healthy}}
+        - {metadata: {namespace: longhorn-system, name: pvc-b}, status: {state: detached, robustness: unknown}}
+        - {metadata: {namespace: longhorn-system, name: pvc-c}, status: {state: creating}}
+  tasks:
+    # set_fact: vars_files (the role's vars) outrank play vars.
+    - name: The node under maintenance
+      ansible.builtin.set_fact:
+        node_maintenance_node: mainbus-node-2
+
+    - name: Nodes
+      ansible.builtin.assert:
+        that:
+          - node_maintenance_node_problems | length == 0
+        fail_msg: "{{ node_maintenance_node_problems }}"
+        quiet: true
+      vars:
+        node_maintenance_nodes_cmd: {stdout: "{{ nodes_ok | to_json }}"}
+
+    - name: Nodes not Ready, cordoned or missing
+      ansible.builtin.assert:
+        that:
+          - node_maintenance_node_problems == expected
+        fail_msg: "{{ node_maintenance_node_problems }}"
+        quiet: true
+      vars:
+        node_maintenance_nodes_cmd: {stdout: "{{ nodes_bad | to_json }}"}
+        expected:
+          - node mainbus-node-1 is cordoned (left by an earlier run?)
+          - node mainbus-node-3 is not Ready
+          - node mainbus-node-2 is not in the cluster
+
+    # nodes_ok runs v1.36.4 everywhere: the first server of the upgrade.
+    # nodes_bad has a node on v1.36.5 already: a later one.
+    - name: The first server of an upgrade, and a later one
+      ansible.builtin.assert:
+        that:
+          - (node_maintenance_first_upgrade | bool) == item.first
+        fail_msg: "expected node_maintenance_first_upgrade {{ item.first }}"
+        quiet: true
+      vars:
+        node_maintenance_nodes_cmd: {stdout: "{{ item.nodes | to_json }}"}
+        release: {kubernetes: {rke2: {version: v1.36.5+rke2r1}}}
+      loop:
+        - {nodes: "{{ nodes_ok }}", first: true}
+        - {nodes: "{{ nodes_bad }}", first: false}
+      loop_control:
+        label: "{{ 'first' if item.first else 'later' }}"
+
+    - name: Etcd healthy
+      ansible.builtin.assert:
+        that:
+          - node_maintenance_etcd_problems | length == 0
+        fail_msg: "{{ node_maintenance_etcd_problems }}"
+        quiet: true
+      vars:
+        voters: >-
+          {{ members | combine({'members': members.members[:2]
+             + [members.members[2] | combine({'isLearner': false})]}) }}
+        node_maintenance_etcd_cmd: {stdout: "{{ {'health': healthy, 'members': voters} | to_json }}"}
+
+    - name: Etcd with a learner, an unhealthy endpoint and a missing member
+      ansible.builtin.assert:
+        that:
+          - node_maintenance_etcd_problems == expected
+        fail_msg: "{{ node_maintenance_etcd_problems }}"
+        quiet: true
+      vars:
+        sick:
+          - "{{ healthy[0] }}"
+          - {endpoint: "https://10.77.0.13:2379", health: false, took: 5s, error: context deadline exceeded}
+        node_maintenance_etcd_cmd:
+          stdout: "{{ {'health': sick, 'members': members | combine({'members': members.members[1:]})} | to_json }}"
+        expected:
+          - etcd has 2 members, expected 3
+          - etcd member mainbus-node-3-c is still a learner
+          - "etcd endpoint https://10.77.0.13:2379 unhealthy: context deadline exceeded"
+          - 1 healthy etcd endpoints for 2 members
+
+    - name: Etcd unreachable (no health output)
+      ansible.builtin.assert:
+        that:
+          - "'0 healthy etcd endpoints for 3 members' in node_maintenance_etcd_problems"
+        fail_msg: "{{ node_maintenance_etcd_problems }}"
+        quiet: true
+      vars:
+        node_maintenance_etcd_cmd: {stdout: "{{ {'health': [], 'members': members} | to_json }}"}
+
+    - name: Longhorn volumes healthy, detached or new
+      ansible.builtin.assert:
+        that:
+          - node_maintenance_volume_problems | length == 0
+          - node_maintenance_longhorn | bool
+        fail_msg: "{{ node_maintenance_volume_problems }}"
+        quiet: true
+      vars:
+        node_maintenance_longhorn_crd: {stdout: customresourcedefinition.apiextensions.k8s.io/volumes.longhorn.io}
+        node_maintenance_volumes_cmd: {stdout: "{{ volumes | to_json }}"}
+
+    - name: Longhorn volumes degraded or faulted
+      ansible.builtin.assert:
+        that:
+          - node_maintenance_volume_problems == expected
+        fail_msg: "{{ node_maintenance_volume_problems }}"
+        quiet: true
+      vars:
+        bad:
+          items:
+            - {metadata: {namespace: a, name: v1}, status: {robustness: degraded}}
+            - {metadata: {namespace: b, name: v2}, status: {robustness: faulted}}
+        node_maintenance_volumes_cmd:
+          stdout: "{{ volumes | combine({'items': volumes['items'] + bad['items']}) | to_json }}"
+        expected:
+          - Longhorn volume a/v1 is degraded
+          - Longhorn volume b/v2 is faulted
+
+    - name: Longhorn not installed (CRD absent, volume read skipped)
+      ansible.builtin.assert:
+        that:
+          - not (node_maintenance_longhorn | bool)
+          - node_maintenance_volume_problems | length == 0
+        quiet: true
+      vars:
+        node_maintenance_longhorn_crd: {stdout: ""}
+        node_maintenance_volumes_cmd: {skipped: true, changed: false}
+
+    - name: RKE2 version changes
+      ansible.builtin.assert:
+        that:
+          - (node_maintenance_rke2_upgrade | bool) == item.upgrade
+          - node_maintenance_rke2_problems | length == item.problems
+        fail_msg: "{{ item }}: upgrade={{ node_maintenance_rke2_upgrade }} {{ node_maintenance_rke2_problems }}"
+        quiet: true
+      vars:
+        release: {kubernetes: {rke2: {version: "{{ item.target }}"}}}
+        node_maintenance_rke2_rpm: {stdout: "{{ item.installed }}"}
+      loop:
+        - {installed: 1.36.5~rke2r1, target: v1.36.5+rke2r1, upgrade: false, problems: 0}
+        - {installed: 1.36.4~rke2r1, target: v1.36.5+rke2r1, upgrade: true, problems: 0}
+        - {installed: 1.36.5~rke2r1, target: v1.36.5+rke2r2, upgrade: true, problems: 0}
+        - {installed: 1.36.5~rke2r1, target: v1.37.1+rke2r1, upgrade: true, problems: 0}
+        - {installed: 1.36.5~rke2r1, target: v1.38.0+rke2r1, upgrade: true, problems: 1}
+        - {installed: 1.36.5~rke2r1, target: v1.36.4+rke2r1, upgrade: true, problems: 1}
+        - {installed: 1.36.10~rke2r1, target: v1.36.9+rke2r1, upgrade: true, problems: 1}
+        - {installed: "package rke2-server is not installed", target: v1.36.5+rke2r1, upgrade: true, problems: 1}
+
+    - name: Snapshot pending or not
+      ansible.builtin.assert:
+        that:
+          - (node_maintenance_snapshot_pending | bool) == item.pending
+        fail_msg: "{{ item | to_json }}"
+        quiet: true
+      vars:
+        node_maintenance_snapshot_cmd: {stdout: "{{ item.state | to_json }}"}
+      loop:
+        - {state: {current: 7, default: 7, reboot_needed: ""}, pending: false}
+        - {state: {current: 7, default: 9, reboot_needed: reboot}, pending: true}
+        - {state: {current: 7, default: 9, reboot_needed: ""}, pending: true}
+        - {state: {current: 7, default: 7, reboot_needed: soft-reboot}, pending: true}
+
+    # cluster_access checked the same state with its own expression before
+    # it used node_maintenance's: both pass and fail on the same states.
+    - name: Snapshot pending, as cluster_access judged it
+      ansible.builtin.assert:
+        that:
+          - (not node_maintenance_snapshot_pending) == (snapshot.current == snapshot.default
+            and snapshot.reboot_needed | length == 0)
+        fail_msg: "{{ item | to_json }}"
+        quiet: true
+      vars:
+        node_maintenance_snapshot_cmd: {stdout: "{{ item | to_json }}"}
+        snapshot: "{{ node_maintenance_snapshot_cmd.stdout | from_json }}"
+      loop:
+        - {current: 7, default: 7, reboot_needed: ""}
+        - {current: 7, default: 9, reboot_needed: reboot}
+        - {current: 7, default: 9, reboot_needed: ""}
+        - {current: 7, default: 7, reboot_needed: soft-reboot}
+        - {current: 9, default: 7, reboot_needed: ""}
+
+    - name: The etcd snapshot name is a plain file name
+      ansible.builtin.assert:
+        that:
+          - node_maintenance_etcd_snapshot_name == 'mainbus-pre-v1.36.5-rke2r1'
+        fail_msg: "{{ node_maintenance_etcd_snapshot_name }}"
+        quiet: true
+      vars:
+        release: {kubernetes: {rke2: {version: v1.36.5+rke2r1}}}
+
+    # >>> hcloud: the VPN address leaves the node before its drain >>>
+    - name: Keepalived is not touched on libvirt (this inventory)
+      ansible.builtin.assert:
+        that: not (node_maintenance_keepalived | bool)
+        quiet: true
+
+    - name: Keepalived is handled when the provider is hcloud
+      ansible.builtin.assert:
+        that: node_maintenance_keepalived | bool
+        quiet: true
+      vars:
+        mainbus_provider: hcloud  # noqa: var-naming[no-role-prefix]
+
+    # aws (ADR-0046): the same keepalived step, from group_vars'
+    # provider-neutral flag, with AWS's words in its messages.
+    - name: Keepalived is handled when the provider is aws, and the messages name the Elastic IP
+      ansible.builtin.assert:
+        that:
+          - node_maintenance_keepalived | bool
+          - node_maintenance_vpn_provider == 'AWS'
+          - node_maintenance_vpn_name == 'the VPN Elastic IP'
+        quiet: true
+      vars:
+        mainbus_provider: aws  # noqa: var-naming[no-role-prefix]
+
+    - name: The messages still name Hetzner's Floating IP on hcloud
+      ansible.builtin.assert:
+        that:
+          - node_maintenance_vpn_provider == 'Hetzner'
+          - node_maintenance_vpn_name == 'the VPN Floating IP'
+        quiet: true
+      vars:
+        mainbus_provider: hcloud  # noqa: var-naming[no-role-prefix]
+
+    # A peer's reports, as files/vpn-address-state.sh prints them: written
+    # by its own clock, compared with its own report before the stop.
+    - name: A peer's report settles once it is fresh, and on MASTER once it holds the address
+      ansible.builtin.assert:
+        that: (node_maintenance_vpn_peer_settled | bool) == item.settled
+        fail_msg: "{{ item | to_json }}: {{ node_maintenance_vpn_peer_settled }}"
+        quiet: true
+      vars:
+        node_maintenance_vpn_server: mainbus-node-2
+        node_maintenance_vpn_before_cmd:
+          results:
+            - {node_maintenance_vpn_server: mainbus-node-2, rc: 0,
+               stdout: "{{ {'state': 'BACKUP', 'keepalived': true, 'held': 0, 'written': item.before} | to_json }}"}
+        node_maintenance_vpn_cmd: {rc: 0, stdout: "{{ item.now | to_json }}"}
+      loop:
+        - {before: 100, now: {state: BACKUP, keepalived: true, held: 0, written: 100}, settled: false}
+        - {before: 100, now: {state: BACKUP, keepalived: true, held: 0, written: 115}, settled: true}
+        - {before: 100, now: {state: FAULT, keepalived: true, held: 0, written: 115}, settled: true}
+        - {before: 100, now: {state: MASTER, keepalived: true, held: 0, written: 115}, settled: false}
+        - {before: 100, now: {state: MASTER, keepalived: true, held: 1, written: 103}, settled: true}
+        - {before: 100, now: {state: MASTER, keepalived: true, held: 1, written: 100}, settled: false}
+        - {before: 0, now: {state: "", keepalived: false, held: 0, written: 0}, settled: false}
+      loop_control:
+        label: "{{ item.now.state }} {{ item.now.held }} {{ item.before }}->{{ item.now.written }}"
+
+    - name: The holders are the peers whose fresh report holds the address
+      ansible.builtin.assert:
+        that:
+          - node_maintenance_vpn_holders == item.holders
+          - node_maintenance_vpn_reports | length == 2
+        fail_msg: "{{ item.name }}: {{ node_maintenance_vpn_holders }} {{ node_maintenance_vpn_reports }}"
+        quiet: true
+      vars:
+        report: "{{ {'state': 'BACKUP', 'keepalived': true, 'held': 0, 'written': 100} }}"
+        node_maintenance_vpn_before_cmd:
+          results:
+            - {node_maintenance_vpn_server: mainbus-node-2, rc: 0, stdout: "{{ report | to_json }}"}
+            - {node_maintenance_vpn_server: mainbus-node-3, rc: 0, stdout: "{{ report | to_json }}"}
+        node_maintenance_vpn_cmd:
+          results:
+            - {node_maintenance_vpn_server: mainbus-node-2, rc: "{{ item.rc }}", stdout: "{{ item.two | to_json }}"}
+            - {node_maintenance_vpn_server: mainbus-node-3, rc: 0, stdout: "{{ item.three | to_json }}"}
+      loop:
+        - name: node-3 took it
+          rc: 0
+          two: {state: BACKUP, keepalived: true, held: 0, written: 115}
+          three: {state: MASTER, keepalived: true, held: 1, written: 104}
+          holders: [mainbus-node-3]
+        - name: node-2 held it before the stop, and still does
+          rc: 0
+          two: {state: MASTER, keepalived: true, held: 1, written: 112}
+          three: {state: BACKUP, keepalived: true, held: 0, written: 113}
+          holders: [mainbus-node-2]
+        - name: a stale report that held it, before the stop
+          rc: 0
+          two: {state: BACKUP, keepalived: true, held: 1, written: 100}
+          three: {state: FAULT, keepalived: true, held: 0, written: 115}
+          holders: []
+        - name: a peer that did not answer
+          rc: 1
+          two: {state: MASTER, keepalived: true, held: 1, written: 115}
+          three: {state: BACKUP, keepalived: true, held: 0, written: 115}
+          holders: []
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: The files read on the peers are where node_base writes them
+      ansible.builtin.include_vars:
+        file: ../../ansible/roles/node_base/defaults/main.yml
+        name: node_base_defaults
+
+    - name: The reconcile's textfile and the notify's state file are node_base's
+      vars:
+        notify_script: >-
+          {{ lookup('ansible.builtin.file',
+                    playbook_dir ~ '/../../ansible/roles/node_base/files/mainbus-vrrp-notify.sh') }}
+      ansible.builtin.assert:
+        that:
+          - node_maintenance_vpn_address_textfile == node_base_defaults.node_base_vpn_address_textfile
+          - node_maintenance_vrrp_state_file == '/run/mainbus/vrrp-state'
+          - notify_script is search('run=\$\{MAINBUS_RUN_DIR:-/run/mainbus\}')
+          - notify_script is search('"\$run/vrrp-state"')
+        fail_msg: "{{ node_maintenance_vpn_address_textfile }} {{ node_maintenance_vrrp_state_file }}"
+        quiet: true
+
+    # The order of tasks/main.yml: keepalived stops after the health checks
+    # and before anything moves, starts again if no peer took the address,
+    # and is started again after etcd is healthy, before the uncordon,
+    # whether the node rebooted or not.
+    - name: Keepalived stops before the drain and runs again before the uncordon
+      vars:
+        role_tasks: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/node_maintenance/tasks/main.yml')
+             | from_yaml }}
+        names: "{{ role_tasks | map(attribute='name') | list }}"
+        at: "{{ names | map('regex_replace', ' \\{\\{.*$', '') | list }}"
+        leave: "{{ role_tasks | selectattr('name', 'match', 'The VPN address leaves') | first }}"
+        start: "{{ role_tasks | selectattr('name', 'match', 'Start keepalived again on') | first }}"
+        reboot: "{{ role_tasks | selectattr('name', 'equalto', 'Reboot into the new snapshot') | first }}"
+        block_names: "{{ leave.block | map(attribute='name') | map('regex_replace', ' \\{\\{.*$', '') | list }}"
+      ansible.builtin.assert:
+        that:
+          - at.index('The VPN address leaves') > at.index('Check that the RKE2 version change is allowed')
+          - at.index('The VPN address leaves') < at.index('Move the single replicas off')
+          - at.index('Move the single replicas off') < at.index('Drain')
+          - leave.when == 'node_maintenance_keepalived | bool'
+          - block_names | select('match', 'Read the other servers') | first == block_names[0]
+          - block_names[1] == 'Stop keepalived on'
+          - block_names[2] is match('Wait until each other server')
+          - block_names[3] == 'Check that another server holds the VPN address'
+          - leave.block[block_names.index('Stop keepalived on')]['ansible.builtin.systemd_service'].state == 'stopped'
+          - leave.rescue[0]['ansible.builtin.systemd_service'].state == 'started'
+          - leave.rescue[1]['ansible.builtin.fail'] is defined
+          - at.index('Start keepalived again on') > at.index('Wait for etcd to be healthy with every member')
+          - at.index('Start keepalived again on') < at.index('Uncordon')
+          - at.index('Start keepalived again on') > at.index('Reboot into the new snapshot')
+          - start.when == 'node_maintenance_keepalived | bool'
+          - start['ansible.builtin.systemd_service'].state == 'started'
+          - reboot.when == 'node_maintenance_reboot | bool'
+        fail_msg: "{{ at }}"
+        quiet: true
+
+    # >>> One Longhorn replica: the node's replicas move before its drain
+    # (ADR-0046, "Storage"; any provider) >>>
+    - name: Eviction only with one replica (this inventory has 2), on any provider
+      ansible.builtin.assert:
+        that:
+          - not (node_maintenance_longhorn_evict | bool)
+          - node_maintenance_storage_replicas | int == 2
+        quiet: true
+
+    - name: Eviction with storage.replicas 1, whatever the provider
+      ansible.builtin.assert:
+        that: (node_maintenance_longhorn_evict | bool) == (item.replicas == 1)
+        fail_msg: "{{ item | to_json }}: {{ node_maintenance_longhorn_evict }} {{ node_maintenance_storage_replicas }}"
+        quiet: true
+      vars:
+        node_maintenance_storage_replicas: "{{ item.replicas }}"
+        mainbus_provider: "{{ item.provider }}"  # noqa: var-naming[no-role-prefix]
+      loop:
+        - {provider: aws, replicas: 1}
+        - {provider: libvirt, replicas: 1}
+        - {provider: hcloud, replicas: 1}
+        - {provider: aws, replicas: 2}
+        - {provider: hcloud, replicas: 3}
+
+    # nodes.longhorn.io/<node> -o json, as Longhorn v1.12 writes it; empty
+    # for --ignore-not-found on a node Longhorn does not know.
+    - name: Longhorn's node as read, before and after an eviction request
+      ansible.builtin.assert:
+        that:
+          - (node_maintenance_lhnode_evicting | bool) == item.evicting
+          - (node_maintenance_lhnode_cleared | bool) == item.cleared
+          - (node_maintenance_lhnode_json | length > 0) == item.known
+        fail_msg: >-
+          {{ item.name }}: evicting {{ node_maintenance_lhnode_evicting }},
+          cleared {{ node_maintenance_lhnode_cleared }}
+        quiet: true
+      vars:
+        node_maintenance_lhnode_cmd:
+          stdout: >-
+            {{ '' if item.spec is none else
+               ({'apiVersion': 'longhorn.io/v1beta2', 'kind': 'Node',
+                 'metadata': {'name': 'mainbus-node-2', 'namespace': 'longhorn-system'},
+                 'spec': item.spec} | to_json) }}
+      loop:
+        - name: as Longhorn makes it
+          spec: {allowScheduling: true, evictionRequested: false, disks: {}}
+          evicting: false
+          cleared: true
+          known: true
+        - name: requested by an earlier run
+          spec: {allowScheduling: false, evictionRequested: true}
+          evicting: true
+          cleared: false
+          known: true
+        - name: scheduling off by hand, no request
+          spec: {allowScheduling: false, evictionRequested: false}
+          evicting: false
+          cleared: false
+          known: true
+        - name: fields absent (Longhorn's defaults)
+          spec: {}
+          evicting: false
+          cleared: true
+          known: true
+        - name: not a Longhorn node
+          spec: null
+          evicting: false
+          cleared: true
+          known: false
+      loop_control:
+        label: "{{ item.name }}"
+
+    # replicas.longhorn.io -o json: the node's replicas that hold data are
+    # waited for; a failed one (failedAt set) is not, nor another node's.
+    - name: The replicas still on the node
+      ansible.builtin.assert:
+        that: node_maintenance_longhorn_replicas_here == item.expect
+        fail_msg: "{{ item.name }}: {{ node_maintenance_longhorn_replicas_here }}"
+        quiet: true
+      vars:
+        node_maintenance_replicas_cmd: {rc: 0, stdout: "{{ {'items': item.replicas} | to_json }}"}
+      loop:
+        - name: two on the node, one failed, one elsewhere
+          replicas:
+            - {metadata: {name: pvc-a-r-1}, spec: {nodeID: mainbus-node-2, volumeName: pvc-a, failedAt: ""}}
+            - {metadata: {name: pvc-b-r-1}, spec: {nodeID: mainbus-node-2, volumeName: pvc-b,
+                                                   failedAt: "2026-12-09T10:00:00Z"}}
+            - {metadata: {name: pvc-c-r-1}, spec: {nodeID: mainbus-node-1, volumeName: pvc-c, failedAt: ""}}
+            - {metadata: {name: pvc-d-r-1}, spec: {nodeID: mainbus-node-2, volumeName: pvc-d}}
+          expect: [pvc-a (pvc-a-r-1), pvc-d (pvc-d-r-1)]
+        - name: all moved
+          replicas:
+            - {metadata: {name: pvc-a-r-2}, spec: {nodeID: mainbus-node-3, volumeName: pvc-a, failedAt: ""}}
+          expect: []
+        - name: none at all
+          replicas: []
+          expect: []
+      loop_control:
+        label: "{{ item.name }}"
+
+    # The order of tasks/main.yml: the eviction after the cordon and the
+    # single replicas' moves, before the drain; asked only when not asked
+    # yet; a bounded wait that stops the run with a message; scheduling
+    # given back after the uncordon, before the wait for degraded volumes,
+    # only when not given back yet.
+    - name: The replicas leave before the drain, and the node takes replicas again after the uncordon
+      vars:
+        role_tasks: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/node_maintenance/tasks/main.yml')
+             | from_yaml }}
+        at: "{{ role_tasks | map(attribute='name') | map('regex_replace', ' \\{\\{.*$', '') | list }}"
+        evict: "{{ role_tasks | selectattr('name', 'match', 'Move the Longhorn replicas off') | first }}"
+        back: "{{ role_tasks | selectattr('name', 'match', 'Let Longhorn place replicas again on') | first }}"
+        evict_names: "{{ evict.block | map(attribute='name') | map('regex_replace', ' \\{\\{.*$', '') | list }}"
+        ask: "{{ evict.block[1] }}"
+        wait: "{{ evict.block[2] }}"
+        clear: "{{ back.block[1] }}"
+        flag: node_maintenance_longhorn | bool and node_maintenance_longhorn_evict | bool
+      ansible.builtin.assert:
+        that:
+          - at.index('Move the Longhorn replicas off') > at.index('Move the single replicas off')
+          - at.index('Move the Longhorn replicas off') < at.index('Drain')
+          - at.index('Move the Longhorn replicas off') > at.index('The VPN address leaves')
+          - evict.when == flag and back.when == flag
+          - evict_names == ["Read Longhorn's node", 'Ask Longhorn to evict and place nothing new on',
+                          'Wait until no Longhorn replica is left on']
+          - ask['ansible.builtin.command'].cmd is search('patch nodes.longhorn.io')
+          - >-
+            ask['ansible.builtin.command'].cmd is search('"allowScheduling": false, "evictionRequested": true')
+          - ask.when is search('not node_maintenance_lhnode_evicting')
+          - wait.until is search('node_maintenance_longhorn_replicas_here \| length == 0')
+          - wait.until is search('^node_maintenance_replicas_cmd.rc == 0')
+          - wait.retries is search('node_maintenance_longhorn_evict_timeout')
+          - evict.rescue[0]['ansible.builtin.fail'] is defined
+          - at.index('Let Longhorn place replicas again on') > at.index('Uncordon')
+          - at.index('Let Longhorn place replicas again on') < at.index('Wait until no Longhorn volume is degraded')
+          - >-
+            clear['ansible.builtin.command'].cmd is search('"allowScheduling": true, "evictionRequested": false')
+          - clear.when is search('not node_maintenance_lhnode_cleared')
+          - (evict.block + back.block) | map(attribute='delegate_to') | reject('search', 'node_maintenance_peer }}$')
+            | list | length == 0
+        fail_msg: "{{ at }}"
+        quiet: true
+
+    - name: The eviction's bounded wait is 30 minutes, read every 10 s
+      ansible.builtin.assert:
+        that:
+          - defaults.node_maintenance_longhorn_evict_timeout | int == 1800
+          - defaults.node_maintenance_storage_replicas is search('mainbus_env.storage.replicas')
+        quiet: true
+      vars:
+        defaults: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/node_maintenance/defaults/main.yml')
+             | from_yaml }}
+    # <<< One Longhorn replica <<<
+
+    - name: A directory for the report script's stubs
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-maintain-test-
+      register: vpn_tmp
+
+    - name: The report script on a peer
+      block:
+        - name: The stubs' directory
+          ansible.builtin.file:
+            path: "{{ vpn_tmp.path }}/bin"
+            state: directory
+            mode: "0700"
+
+        - name: A stub systemctl, keepalived active while the file active exists
+          ansible.builtin.copy:
+            dest: "{{ vpn_tmp.path }}/bin/systemctl"
+            mode: "0755"
+            content: |
+              #!/bin/bash
+              [[ "$*" == "is-active --quiet keepalived.service" && -e "{{ vpn_tmp.path }}/active" ]]
+
+        - name: Run the script on each state
+          ansible.builtin.shell:
+            cmd: |
+              set -eu
+              d={{ vpn_tmp.path }}
+              rm -f "$d/state" "$d/prom" "$d/active"
+              {{ item.setup }}
+              bash {{ playbook_dir }}/../../ansible/roles/node_maintenance/files/vpn-address-state.sh \
+                "$d/state" "$d/prom"
+          environment:
+            PATH: "{{ vpn_tmp.path }}/bin:{{ lookup('ansible.builtin.env', 'PATH') }}"
+          register: vpn_script
+          changed_when: false
+          loop:
+            - name: nothing written yet
+              setup: ":"
+              expect: {state: "", keepalived: false, held: 0}
+              written: false
+            - name: MASTER holding it
+              setup: >-
+                touch "$d/active"; echo MASTER >"$d/state";
+                printf 'mainbus_vpn_address_held 1\nmainbus_vpn_address_reconcile_ok 1\n' >"$d/prom"
+              expect: {state: MASTER, keepalived: true, held: 1}
+              written: true
+            - name: stopped, not holding it
+              setup: >-
+                echo STOP >"$d/state";
+                printf 'mainbus_vpn_address_held 0\nmainbus_vpn_address_reconcile_ok 1\n' >"$d/prom"
+              expect: {state: STOP, keepalived: false, held: 0}
+              written: true
+            - name: a state that is none of keepalived's
+              setup: echo '"x' >"$d/state"
+              expect: {state: "", keepalived: false, held: 0}
+              written: false
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: The script's JSON says what the files and keepalived say
+          ansible.builtin.assert:
+            that:
+              - (item.stdout | from_json) | dict2items | rejectattr('key', 'eq', 'written') | items2dict
+                == item.item.expect
+              - ((item.stdout | from_json).written | int > 0) == item.item.written
+            fail_msg: "{{ item.item.name }}: {{ item.stdout }}"
+            quiet: true
+          loop: "{{ vpn_script.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+      always:
+        - name: Remove the stubs
+          ansible.builtin.file:
+            path: "{{ vpn_tmp.path }}"
+            state: absent
+    # <<< hcloud <<<

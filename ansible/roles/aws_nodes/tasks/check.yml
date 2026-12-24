@@ -1,0 +1,153 @@
+---
+# mainbus up's preflight on AWS (roles/preflight, its group aws; https://docs.hardstaq.com/mainbus/aws.html#mainbus-up):
+# Describe, Get and Lookup calls and RunInstances in DryRun
+# only, nothing changed, every problem into aws_nodes_check_problems, each
+# with its fix, for the preflight's one message (filter
+# mainbus_aws_up_problems):
+# - the keys bin/mainbus decrypts for mainbus up (cluster_write,
+#   backup_write) are in this run's environment, and each is its IAM user's
+#   in the environment's account (sts:GetCallerIdentity);
+# - mainbus reserve's stack is complete and tagged, and provider.yml is its
+#   Outputs; its network interfaces, Elastic IPs, subnet, security group and
+#   placement group are there as provider.yml says;
+# - what 10-aws-nodes.yml would refuse before any change: mainbus
+#   node-image's AMI, the instance type offered in aws.zone_id;
+# - the account's quotas of vCPUs and Elastic IPs, and RunInstances in
+#   DryRun for each node it must create (the policy, iam:PassRole of the
+#   node role, the tag conditions);
+# - mkfs.ext4 with -d on the workstation, which builds the seeds.
+# Nothing is looked up while a key is missing or not the right user's, or
+# the environment or provider.yml cannot say what to look for.
+- name: Nothing read from AWS yet
+  ansible.builtin.set_fact:
+    aws_nodes_found: {}
+    aws_nodes_check_errors: []
+    aws_nodes_check_identities: {}
+    aws_nodes_check_quotas: {}
+    aws_nodes_check_vcpus: null
+    aws_nodes_check_dry_runs: {}
+    aws_nodes_check_mkfs: null
+
+- name: Ask AWS whose each key is
+  mainbus_aws:
+    kind: "{{ item }}"
+    service: sts
+    action: GetCallerIdentity
+    region: "{{ aws_nodes_region }}"
+    endpoint_override: "{{ aws_nodes_endpoint_override }}"
+    retries: 1
+  loop: "{{ aws_nodes_check_kinds | reject('in', aws_nodes_check_missing_kinds) | list }}"
+  register: aws_nodes_check_identity
+  failed_when: false
+  when: aws_nodes_check_endpoint_ok | bool
+
+- name: The identities AWS answered
+  ansible.builtin.set_fact:
+    aws_nodes_check_identities: >-
+      {{ dict(aws_nodes_check_identity.results | default([]) | rejectattr('skipped', 'defined')
+              | map(attribute='item')
+              | zip(aws_nodes_check_identity.results | default([]) | rejectattr('skipped', 'defined'))) }}
+
+- name: Look up mainbus reserve's objects and what the nodes need, with cluster_write
+  when: aws_nodes_check_ready | bool
+  module_defaults:
+    mainbus_aws:
+      kind: cluster_write
+      region: "{{ aws_nodes_region }}"
+      endpoint_override: "{{ aws_nodes_endpoint_override }}"
+      retries: 1
+  block:
+    - name: Look up what the nodes need and have
+      ansible.builtin.include_tasks: lookup.yml
+
+    - name: Look up the instance type's vCPUs
+      mainbus_aws:
+        service: ec2
+        action: DescribeInstanceTypes
+        params: {InstanceType: ["{{ aws_nodes_spec.instance_type }}"]}
+      register: aws_nodes_check_type
+
+    - name: Look up the account's quotas
+      mainbus_aws:
+        service: servicequotas
+        action: GetServiceQuota
+        params: {ServiceCode: ec2, QuotaCode: "{{ item }}"}
+        allow_errors: [NoSuchResourceException]
+      loop: [L-1216C47A, L-0263D0A3]
+      register: aws_nodes_check_quota
+
+    - name: What only the preflight reads
+      ansible.builtin.set_fact:
+        aws_nodes_check_vcpus: >-
+          {{ (aws_nodes_check_type.result.instanceTypeSet | mainbus_aws_list | first | default({}))
+             .vCpuInfo.defaultVCpus | default(0) | int }}
+        aws_nodes_check_quotas: >-
+          {{ dict(aws_nodes_check_quota.results | map(attribute='item')
+                  | zip(aws_nodes_check_quota.results | map(attribute='result.Quota.Value', default=none))) }}
+  rescue:
+    - name: Keep what AWS answered instead
+      ansible.builtin.set_fact:
+        aws_nodes_check_errors: >-
+          {{ [ansible_failed_task.name ~ ': ' ~ ansible_failed_result.msg | default('no answer') | trim
+              | regex_replace('[.]$', '')] }}
+
+# The launch each missing node would get, in DryRun: AWS answers
+# DryRunOperation when it would have succeeded, UnauthorizedOperation when
+# the key may not. Without the seed, which only the run builds.
+- name: Ask AWS whether it would launch each node to create, in DryRun
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    region: "{{ aws_nodes_region }}"
+    endpoint_override: "{{ aws_nodes_endpoint_override }}"
+    action: RunInstances
+    params: "{{ aws_nodes_run_params | combine({'DryRun': true}) }}"
+    allow_errors: [DryRunOperation, UnauthorizedOperation]
+    retries: 1
+  vars:
+    aws_nodes_image: "{{ aws_nodes_plan.image }}"
+  loop: "{{ aws_nodes_plan.actions | dict2items | selectattr('value', 'eq', 'create') | map(attribute='key') | list }}"
+  loop_control:
+    loop_var: aws_nodes_node
+  register: aws_nodes_check_dry_run
+  failed_when: false
+  when: >-
+    aws_nodes_check_ready | bool and aws_nodes_check_errors | length == 0
+    and aws_nodes_plan.refusals | length == 0
+
+- name: The DryRun answers
+  ansible.builtin.set_fact:
+    aws_nodes_check_dry_runs: >-
+      {{ dict(aws_nodes_check_dry_run.results | default([]) | rejectattr('skipped', 'defined')
+              | map(attribute='aws_nodes_node')
+              | zip(aws_nodes_check_dry_run.results | default([]) | rejectattr('skipped', 'defined')
+                    | map(attribute='error.code', default='no answer'))) }}
+
+- name: Ask mkfs.ext4 its version
+  ansible.builtin.command:
+    argv: ["{{ aws_nodes_mkfs }}", -V]
+  register: aws_nodes_check_mkfs_read
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: aws_nodes_check_ready | bool
+
+- name: Judge what was read
+  ansible.builtin.set_fact:
+    aws_nodes_check_problems: >-
+      {{ (['mainbus_aws_endpoint_override must be empty, or http:// to a loopback address. Found: '
+           ~ aws_nodes_endpoint_override] if not aws_nodes_check_endpoint_ok | bool else [])
+         + ((aws_nodes_found | combine({'missing': aws_nodes_check_missing_kinds,
+                                        'looked_up': aws_nodes_check_ready | bool,
+                                        'identities': aws_nodes_check_identities,
+                                        'errors': aws_nodes_check_errors,
+                                        'quotas': aws_nodes_check_quotas,
+                                        'vcpus': aws_nodes_check_vcpus,
+                                        'dry_runs': aws_nodes_check_dry_runs,
+                                        'mkfs': (aws_nodes_check_mkfs_read.stderr | default('')
+                                                 ~ aws_nodes_check_mkfs_read.stdout | default(''))
+                                                if aws_nodes_check_mkfs_read.rc is defined else none}))
+            | mainbus_aws_up_problems(aws_nodes_spec))
+         + (aws_nodes_problems if aws_nodes_check_missing_kinds | length == 0
+                                  and aws_nodes_check_identity_ok | bool
+                                  and mainbus_env_problems | length == 0 else []) }}

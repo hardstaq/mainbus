@@ -1,0 +1,59 @@
+---
+# Idempotent server-side apply: `kubectl diff` exits 1 when the cluster
+# differs from the files, 0 when it matches, so the apply runs and reports
+# "changed" only when something changes.
+#
+# On a first install the diff cannot run: the files create the namespace
+# their own objects live in (the operator manifest creates flux-system), and
+# a server-side dry run of an object in a namespace that does not exist yet
+# fails with `namespaces "..." not found` (exit 2). That means "nothing is
+# there yet", so it is treated as a difference and applied. Any other error
+# still fails.
+#
+# With flux_apply_stdin (flux_apply_files: ["-"]) kubectl reads the objects
+# from stdin, so secrets need no file on the node; then nothing of the apply
+# is logged either.
+- name: Compare with the cluster
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} diff --server-side --field-manager=mainbus
+      {{ flux_apply_files | map('regex_replace', '^', '-f ') | join(' ') }}
+    stdin: "{{ flux_apply_stdin | default(omit) }}"
+  register: flux_apply_diff
+  changed_when: false
+  failed_when: false
+  no_log: true  # stdout is the diff, and the sync secret would show in it
+
+# stderr only carries kubectl's error, never the diff, so it can be shown;
+# not for stdin objects, as a validation error may quote a value.
+- name: Stop on a real diff error
+  ansible.builtin.assert:
+    that: >-
+      flux_apply_diff.rc <= 1
+      or flux_apply_diff.stderr is search('namespaces? "[^"]+" not found')
+    fail_msg: >-
+      kubectl diff failed (rc {{ flux_apply_diff.rc }}):
+      {{ flux_apply_diff.stderr if flux_apply_stdin is not defined else '(hidden)' }}
+    quiet: true
+
+- name: Apply
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} apply --server-side --field-manager=mainbus
+      {{ flux_apply_files | map('regex_replace', '^', '-f ') | join(' ') }}
+    stdin: "{{ flux_apply_stdin | default(omit) }}"
+  register: flux_apply_result
+  when: flux_apply_diff.rc != 0
+  changed_when: true
+  failed_when: false
+  no_log: "{{ flux_apply_stdin is defined }}"
+
+# Its error; for stdin objects only the exit code, as above.
+- name: Stop on an apply error
+  ansible.builtin.assert:
+    that: flux_apply_result.rc == 0
+    fail_msg: >-
+      kubectl apply failed (rc {{ flux_apply_result.rc }}):
+      {{ flux_apply_result.stderr if flux_apply_stdin is not defined else '(hidden)' }}
+    quiet: true
+  when: flux_apply_diff.rc != 0

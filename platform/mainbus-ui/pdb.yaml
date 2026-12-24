@@ -1,0 +1,16 @@
+---
+# The UI runs two replicas (deployment.yaml, ADR-0032): a drain keeps one
+# serving.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mainbus-ui
+  namespace: mainbus-ui
+  labels:
+    app.kubernetes.io/name: mainbus-ui
+    app.kubernetes.io/part-of: mainbus-ui
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mainbus-ui

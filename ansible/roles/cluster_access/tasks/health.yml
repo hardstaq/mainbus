@@ -1,0 +1,35 @@
+---
+# The cluster is healthy around a server's restart: the API answers through
+# the VIP, every node is Ready, and every etcd member is healthy. Uses the
+# same reading and judgements as `mainbus maintain` (node_maintenance role,
+# tasks/cluster_state.yml and vars/main.yml), from a peer server.
+
+- name: Wait for the API through the VIP
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl_vip }} get --raw /readyz"
+  register: cluster_access_vip_readyz
+  until: cluster_access_vip_readyz.rc == 0
+  retries: "{{ cluster_access_ready_retries }}"
+  delay: 5
+  changed_when: false
+
+- name: Wait for every node to be Ready
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl_vip }} wait --for=condition=Ready nodes --all --timeout=300s"
+  changed_when: false
+
+- name: Read the cluster state
+  ansible.builtin.include_role:
+    name: node_maintenance
+    tasks_from: cluster_state
+    public: true
+
+- name: Check nodes and etcd
+  ansible.builtin.assert:
+    that: problems | length == 0
+    fail_msg: "{{ inventory_hostname }}: {{ problems | join('; ') }}"
+    success_msg: >-
+      {{ node_maintenance_nodes | length }} nodes Ready, etcd healthy
+      ({{ node_maintenance_etcd.members.members | length }} members).
+  vars:
+    problems: "{{ node_maintenance_node_problems + node_maintenance_etcd_problems }}"

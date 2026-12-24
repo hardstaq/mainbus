@@ -1,0 +1,41 @@
+---
+# wg-portal's metrics (port 8787, container port metrics, /metrics), from the
+# one pod of the Deployment wg-portal. A PodMonitor, not a ServiceMonitor:
+# neither Service exposes 8787 (wg-portal serves the web UI, wg-portal-wireguard
+# the tunnel), and nothing but Alloy has a reason to reach it. Alloy scrapes
+# from the host network of each node; the NetworkPolicy opens 8787 to every
+# source for that (../networkpolicy.yaml), and the pod's firewall drops it from
+# the VPN's own interface (../deployment.yaml, init container firewall).
+# Applied by wg-portal-monitoring, after monitoring-metrics has installed the
+# Prometheus Operator CRDs.
+#
+# The series name people: every peer's gauge carries name (the device's
+# display name), user (the owner's e-mail address) and addresses (the peer's
+# VPN addresses). Nobody who reads Grafana needs them (platform/monitoring-
+# coverage.yaml kept these metrics out of Prometheus until now for that
+# reason), and the alerts read the peers only as a set, so the three labels
+# are dropped here, before Prometheus stores a sample. id, the peer's public
+# key, stays: it tells peers apart and is not secret.
+#
+# interval 60s: wg-portal refreshes its numbers once a minute
+# (statistics.data_collection_interval, its default), so a faster scrape
+# reads the same value twice.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: wg-portal
+  namespace: mainbus-vpn
+  labels:
+    app.kubernetes.io/name: wg-portal
+    app.kubernetes.io/part-of: vpn
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: wg-portal
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 60s
+      metricRelabelings:
+        - action: labeldrop
+          regex: name|user|addresses

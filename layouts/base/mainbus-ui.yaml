@@ -1,0 +1,41 @@
+---
+# The MainBus UI (platform/mainbus-ui). Needs its Secret, its Ingress
+# certificate, authentik (sign-in), Traefik's vpn entrypoint and the registry
+# account (forgejo-customer-objects). Not the monitoring stack: its
+# PodMonitor is mainbus-ui-monitoring's.
+#
+# Its image comes from the installation's own Forgejo registry, pushed by
+# `mainbus up` after Forgejo (platform/mainbus-ui/README.md, "Image"). Until
+# then the pod waits in ImagePullBackOff and this Kustomization retries;
+# nothing depends on it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: mainbus-ui
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: mainbus-ui-secrets
+    - name: mainbus-ui-certificate
+    - name: authentik
+    - name: traefik
+    # Its image is in Forgejo's registry, owned by the organisation
+    # mainbus-operator and pulled as the account mainbus-images, both made
+    # by that Job; `mainbus up` pushes the image once they exist.
+    - name: forgejo-customer-objects
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/mainbus-ui
+  prune: true
+  # Ready once the pod passes its readiness probe.
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

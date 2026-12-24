@@ -1,0 +1,841 @@
+---
+# Offline checks of what `mainbus rebuild` judges (ansible/roles/node_rebuild/
+# vars/main.yml): when it refuses before changing anything, which server it
+# works through, which etcd member it removes, what Longhorn must hold
+# elsewhere before the VM goes, and when the new node counts as back.
+# Fixtures shaped like the kubectl and etcdctl output the role registers
+# (the lab's, trimmed). Run by `mainbus test` with the libvirt sample's inventory; needs
+# no cluster.
+- name: Judgements of rebuild
+  hosts: localhost
+  gather_facts: false
+  # Not defaults/main.yml: its values would outrank the fixtures below.
+  vars_files:
+    - ../../ansible/roles/node_rebuild/vars/main.yml
+  vars:
+    s1: "{{ groups['rke2_servers'][0] }}"
+    s2: "{{ groups['rke2_servers'][1] }}"
+    s3: "{{ groups['rke2_servers'][2] }}"
+    node_rebuild_node: "{{ s2 }}"
+    # As the API returns it: more keys than type and status.
+    ready: [{type: Ready, status: "True", reason: KubeletReady, message: kubelet is posting ready status,
+             lastHeartbeatTime: "2026-11-03T09:14:08Z", lastTransitionTime: "2026-11-03T08:29:54Z"}]
+    not_ready: [{type: Ready, status: Unknown}]
+    nodes_ok:
+      items:
+        - {metadata: {name: "{{ s1 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        - {metadata: {name: "{{ s2 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        - {metadata: {name: "{{ s3 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+    # etcdctl member list -w json: IDs are decimal uint64.
+    members_ok:
+      members:
+        - {ID: 11111111111111111111, name: "{{ s1 }}-443f4696", clientURLs: ["https://10.77.0.11:2379"]}
+        - {ID: 12302652060662169600, name: "{{ s2 }}-e458e28b", clientURLs: ["https://10.77.0.12:2379"]}
+        - {ID: 333, name: "{{ s3 }}-0b0d6851", clientURLs: ["https://10.77.0.13:2379"]}
+    health_ok:
+      - {endpoint: "https://10.77.0.11:2379", health: true}
+      - {endpoint: "https://10.77.0.12:2379", health: true}
+      - {endpoint: "https://10.77.0.13:2379", health: true}
+    volumes_ok:
+      items:
+        - {metadata: {namespace: longhorn-system, name: pvc-a}, spec: {numberOfReplicas: 2, nodeID: "{{ s1 }}"},
+           status: {robustness: healthy, state: attached, currentNodeID: "{{ s1 }}", ownerID: "{{ s1 }}"}}
+    # s3 is the node rebuilt, down; the others Ready and healthy.
+    nodes_s3_down:
+      items:
+        - {metadata: {name: "{{ s1 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        - {metadata: {name: "{{ s2 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        - {metadata: {name: "{{ s3 }}"}, spec: {}, status: {conditions: "{{ not_ready }}"}}
+    health_s3_down:
+      - {endpoint: "https://10.77.0.11:2379", health: true}
+      - {endpoint: "https://10.77.0.12:2379", health: true}
+      - {endpoint: "https://10.77.0.13:2379", health: false, error: "context deadline exceeded"}
+    healthy_at: "2026-10-29T10:00:00Z"
+    # pvc-a: one replica on the node, one on s1.
+    replicas_ok:
+      items:
+        - metadata: {name: pvc-a-r-1}
+          spec: {volumeName: pvc-a, nodeID: "{{ s1 }}", healthyAt: "{{ healthy_at }}", failedAt: ""}
+        - metadata: {name: pvc-a-r-2}
+          spec: {volumeName: pvc-a, nodeID: "{{ s2 }}", healthyAt: "{{ healthy_at }}", failedAt: ""}
+    node_rebuild_longhorn: true
+    node_rebuild_nodes_cmd: {stdout: "{{ nodes | to_json }}"}
+    node_rebuild_members_cmd: {stdout: "{{ members | to_json }}"}
+    node_rebuild_health_cmd: {stdout: "{{ health | to_json }}"}
+    # One read of both kinds, as kubectl prints it: each item with its kind.
+    node_rebuild_longhorn_cmd:
+      stdout: >-
+        {{ {'items': volumes['items'] | map('combine', {'kind': 'Volume'}) | list
+                     + replicas['items'] | map('combine', {'kind': 'Replica'}) | list} | to_json }}
+    nodes: "{{ nodes_ok }}"
+    members: "{{ members_ok }}"
+    health: "{{ health_ok }}"
+    volumes: "{{ volumes_ok }}"
+    replicas: "{{ replicas_ok }}"
+  tasks:
+    - name: A healthy cluster is no refusal; the peer, the member and what Longhorn must hold
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_refusals == []
+          - node_rebuild_peer == s1
+          - node_rebuild_node_ready
+          - node_rebuild_member_id == 'aabbccddeeff0000'
+          # Two other nodes can take replicas, pvc-a wants 2: one more first.
+          - >-
+            node_rebuild_volume_waits
+            == ['Longhorn volume longhorn-system/pvc-a has 1 healthy replica outside ' ~ s2 ~ ', waiting for 2']
+          - node_rebuild_replicas_on_node == ['pvc-a-r-2']
+        fail_msg: >-
+          {{ node_rebuild_refusals }} / {{ node_rebuild_peer }} / {{ node_rebuild_member_id }} /
+          {{ node_rebuild_volume_waits }} / {{ node_rebuild_replicas_on_node }}
+        quiet: true
+
+    - name: Once Longhorn has rebuilt pvc-a on s3 nothing waits
+      ansible.builtin.assert:
+        that: node_rebuild_volume_waits == []
+        fail_msg: "{{ node_rebuild_volume_waits }}"
+        quiet: true
+      vars:
+        replicas:
+          items: >-
+            {{ replicas_ok['items'] + [{'metadata': {'name': 'pvc-a-r-3'}, 'spec': {'volumeName': 'pvc-a',
+            'nodeID': s3, 'healthyAt': healthy_at, 'failedAt': ''}}] }}
+
+    - name: With three replicas on three nodes, the two elsewhere are enough
+      ansible.builtin.assert:
+        that: node_rebuild_volume_waits == [] and node_rebuild_refusals == []
+        fail_msg: "{{ node_rebuild_volume_waits }} {{ node_rebuild_refusals }}"
+        quiet: true
+      vars:
+        volumes:
+          items:
+            - {metadata: {namespace: ns, name: pvc-a}, spec: {numberOfReplicas: 3}, status: {robustness: healthy}}
+        replicas:
+          items: >-
+            {{ replicas_ok['items'] + [{'metadata': {'name': 'pvc-a-r-3'}, 'spec': {'volumeName': 'pvc-a',
+            'nodeID': s3, 'healthyAt': healthy_at, 'failedAt': ''}}] }}
+
+    - name: A replica still rebuilding elsewhere is waited for, not counted
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_refusals == []
+          - node_rebuild_volume_waits | length == 1
+          - node_rebuild_volume_waits[0] is search('has 1 healthy replica')
+        fail_msg: "{{ node_rebuild_volume_waits }} {{ node_rebuild_refusals }}"
+        quiet: true
+      vars:
+        replicas:
+          items: >-
+            {{ replicas_ok['items'] + [{'metadata': {'name': 'pvc-a-r-3'}, 'spec': {'volumeName': 'pvc-a',
+            'nodeID': s3, 'healthyAt': '', 'failedAt': ''}}] }}
+
+    - name: The node itself may be down (the reason to rebuild it)
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_refusals == []
+          - not node_rebuild_node_ready
+        fail_msg: "{{ node_rebuild_refusals }}"
+        quiet: true
+      vars:
+        nodes:
+          items:
+            - {metadata: {name: "{{ s1 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+            - {metadata: {name: "{{ s2 }}"}, spec: {}, status: {conditions: "{{ not_ready }}"}}
+            - {metadata: {name: "{{ s3 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        health:
+          - {endpoint: "https://10.77.0.11:2379", health: true}
+          - {endpoint: "https://10.77.0.12:2379", health: false, error: "context deadline exceeded"}
+          - {endpoint: "https://10.77.0.13:2379", health: true}
+
+    - name: Refused when only one healthy server would remain (another node not Ready)
+      ansible.builtin.assert:
+        that: >-
+          node_rebuild_refusals
+          == ['only 1 healthy server would remain besides ' ~ s2 ~ ' (' ~ s1 ~ '), at least 2 are needed']
+        fail_msg: "{{ node_rebuild_refusals }}"
+        quiet: true
+      vars:
+        nodes:
+          items:
+            - {metadata: {name: "{{ s1 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+            - {metadata: {name: "{{ s2 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+            - {metadata: {name: "{{ s3 }}"}, spec: {}, status: {conditions: "{{ not_ready }}"}}
+
+    - name: Refused when only one healthy server would remain (another etcd member unhealthy)
+      ansible.builtin.assert:
+        that: >-
+          node_rebuild_refusals
+          == ['only 1 healthy server would remain besides ' ~ s2 ~ ' (' ~ s1 ~ '), at least 2 are needed']
+        fail_msg: "{{ node_rebuild_refusals }}"
+        quiet: true
+      vars:
+        health:
+          - {endpoint: "https://10.77.0.11:2379", health: true}
+          - {endpoint: "https://10.77.0.12:2379", health: true}
+          - {endpoint: "https://10.77.0.13:2379", health: false, error: "context deadline exceeded"}
+
+    - name: Refused when a volume would have no healthy replica left, or one is faulted
+      ansible.builtin.assert:
+        that:
+          - "'Longhorn volume ns/pvc-b has no healthy replica outside ' ~ s2 in node_rebuild_refusals"
+          - "'Longhorn volume ns/pvc-c is faulted' in node_rebuild_refusals"
+          - node_rebuild_refusals | length == 2
+        fail_msg: "{{ node_rebuild_refusals }}"
+        quiet: true
+      vars:
+        volumes:
+          items: >-
+            {{ volumes_ok['items']
+               + [{'metadata': {'namespace': 'ns', 'name': 'pvc-b'}, 'spec': {'numberOfReplicas': 1},
+                   'status': {'robustness': 'healthy'}},
+                  {'metadata': {'namespace': 'ns', 'name': 'pvc-c'}, 'spec': {'numberOfReplicas': 2},
+                   'status': {'robustness': 'faulted'}}] }}
+        replicas:
+          items: >-
+            {{ replicas_ok['items']
+               + [{'metadata': {'name': 'pvc-b-r-1'}, 'spec': {'volumeName': 'pvc-b', 'nodeID': s2,
+                   'healthyAt': healthy_at, 'failedAt': ''}},
+                  {'metadata': {'name': 'pvc-b-r-2'}, 'spec': {'volumeName': 'pvc-b', 'nodeID': s3,
+                   'healthyAt': healthy_at,
+                   'failedAt': '2026-10-29T11:00:00Z'}},
+                  {'metadata': {'name': 'pvc-c-r-1'}, 'spec': {'volumeName': 'pvc-c', 'nodeID': s1,
+                   'healthyAt': healthy_at, 'failedAt': ''}}] }}
+
+    # The lab: mainbus-node-3's VM deleted by hand. The CNPG pod
+    # platform-2 stays Terminating on it, so its volumes stay attaching
+    # there, with one healthy replica on another node. Longhorn rebuilds
+    # replicas only of an attached volume: waiting for a second could never
+    # end. Such a volume goes ahead with the one it has, and the run says so.
+    - name: On a node that is down, a volume not attached elsewhere is not waited for, and the run says why
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_refusals == []
+          - node_rebuild_volume_waits == []
+          - >-
+            node_rebuild_volume_alone
+            == ['Longhorn volume longhorn-system/pvc-71287a70-c68f-4a8f-90f8-0b580a38a5c8'
+                ~ ' (PVC mainbus-db/platform-2) goes ahead with 1 healthy replica outside ' ~ s3
+                ~ ', not 2: it is attaching on ' ~ s3 ~ ', not attached on another node,'
+                ~ ' and Longhorn rebuilds replicas only of an attached volume']
+        fail_msg: "{{ node_rebuild_refusals }} / {{ node_rebuild_volume_waits }} / {{ node_rebuild_volume_alone }}"
+        quiet: true
+      vars:
+        node_rebuild_node: "{{ s3 }}"
+        nodes: "{{ nodes_s3_down }}"
+        health: "{{ health_s3_down }}"
+        volumes:
+          items:
+            - metadata: {namespace: longhorn-system, name: pvc-71287a70-c68f-4a8f-90f8-0b580a38a5c8}
+              spec: {nodeID: "{{ s3 }}", numberOfReplicas: 2, offlineRebuilding: ignored}
+              status:
+                state: attaching
+                currentNodeID: ""
+                robustness: unknown
+                ownerID: "{{ s1 }}"
+                kubernetesStatus: {namespace: mainbus-db, pvcName: platform-2}
+        replicas:
+          items:
+            - metadata: {name: pvc-71287a70-c68f-4a8f-90f8-0b580a38a5c8-r-1d2c3b4a}
+              spec: {volumeName: pvc-71287a70-c68f-4a8f-90f8-0b580a38a5c8, nodeID: "{{ s1 }}",
+                     healthyAt: "2026-11-05T10:31:35Z", failedAt: ""}
+
+    - name: On a node that is down, a volume attached on another node still waits for its replicas
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_refusals == []
+          - node_rebuild_volume_alone == []
+          - >-
+            node_rebuild_volume_waits
+            == ['Longhorn volume longhorn-system/pvc-a has 1 healthy replica outside ' ~ s3 ~ ', waiting for 2']
+        fail_msg: "{{ node_rebuild_refusals }} / {{ node_rebuild_volume_waits }} / {{ node_rebuild_volume_alone }}"
+        quiet: true
+      vars:
+        node_rebuild_node: "{{ s3 }}"
+        nodes: "{{ nodes_s3_down }}"
+        health: "{{ health_s3_down }}"
+        replicas:
+          items: ["{{ replicas_ok['items'][0] }}"]
+
+    - name: Not attached elsewhere is no excuse for a volume with no healthy replica left
+      ansible.builtin.assert:
+        that:
+          - "node_rebuild_refusals == ['Longhorn volume longhorn-system/pvc-d has no healthy replica outside ' ~ s3]"
+          - node_rebuild_volume_alone == []
+        fail_msg: "{{ node_rebuild_refusals }} / {{ node_rebuild_volume_alone }}"
+        quiet: true
+      vars:
+        node_rebuild_node: "{{ s3 }}"
+        nodes: "{{ nodes_s3_down }}"
+        health: "{{ health_s3_down }}"
+        volumes:
+          items:
+            - {metadata: {namespace: longhorn-system, name: pvc-d}, spec: {numberOfReplicas: 2, nodeID: ""},
+               status: {robustness: unknown, state: detached, currentNodeID: ""}}
+        replicas:
+          items:
+            - metadata: {name: pvc-d-r-1}
+              spec: {volumeName: pvc-d, nodeID: "{{ s3 }}", healthyAt: "{{ healthy_at }}", failedAt: ""}
+
+    # A Ready node is drained after the volumes are read: a volume attached
+    # on it then is attached elsewhere, where Longhorn rebuilds it.
+    - name: On a Ready node, a volume attached on it still waits for its replicas
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_volume_alone == []
+          - node_rebuild_volume_waits | length == 1
+        fail_msg: "{{ node_rebuild_volume_waits }} / {{ node_rebuild_volume_alone }}"
+        quiet: true
+      vars:
+        volumes:
+          items:
+            - {metadata: {namespace: longhorn-system, name: pvc-a}, spec: {numberOfReplicas: 2, nodeID: "{{ s2 }}"},
+               status: {robustness: healthy, state: attached, currentNodeID: "{{ s2 }}"}}
+
+    # The lab: the rebuild of mainbus-node-1, Ready, drained and
+    # evicted. CNPG's platform-2 cannot run anywhere else (three instances,
+    # required anti-affinity, two schedulable nodes), so its two volumes are
+    # detached, each with its one healthy replica on s2 and none left on the
+    # node. Nothing attaches them, so Longhorn never rebuilds a second one:
+    # they go ahead. forgejo-data-restored is attached on s3 with its two
+    # replicas, and keeps a failed copy on the node, evicted, until Longhorn's
+    # stale replica timeout: neither waited for nor a refusal, and deleted
+    # with the node's other replicas.
+    - name: On a Ready node, a detached volume with no healthy replica left on it goes ahead
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_refusals == []
+          - node_rebuild_volume_waits == []
+          - >-
+            node_rebuild_volume_alone
+            == ['Longhorn volume longhorn-system/pvc-0348fcf7-0530-43f8-b28b-10ad45e44485'
+                ~ ' (PVC mainbus-db/platform-2) goes ahead with 1 healthy replica outside ' ~ s1
+                ~ ', not 2: it is detached, not attached on another node,'
+                ~ ' and Longhorn rebuilds replicas only of an attached volume',
+                'Longhorn volume longhorn-system/pvc-87f08f90-ffcd-4730-a492-cfbdb2f72590'
+                ~ ' (PVC mainbus-db/platform-2-wal) goes ahead with 1 healthy replica outside ' ~ s1
+                ~ ', not 2: it is detached, not attached on another node,'
+                ~ ' and Longhorn rebuilds replicas only of an attached volume']
+          - node_rebuild_replicas_on_node == ['forgejo-data-restored-r-486cb309']
+        fail_msg: >-
+          {{ node_rebuild_refusals }} / {{ node_rebuild_volume_waits }} / {{ node_rebuild_volume_alone }} /
+          {{ node_rebuild_replicas_on_node }}
+        quiet: true
+      vars:
+        node_rebuild_node: "{{ s1 }}"
+        nodes:
+          items:
+            - {metadata: {name: "{{ s1 }}"}, spec: {unschedulable: true}, status: {conditions: "{{ ready }}"}}
+            - {metadata: {name: "{{ s2 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+            - {metadata: {name: "{{ s3 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        volumes:
+          items:
+            - metadata: {namespace: longhorn-system, name: pvc-0348fcf7-0530-43f8-b28b-10ad45e44485}
+              spec: {nodeID: "", numberOfReplicas: 2, offlineRebuilding: ignored}
+              status:
+                state: detached
+                currentNodeID: ""
+                robustness: unknown
+                ownerID: "{{ s2 }}"
+                kubernetesStatus: {namespace: mainbus-db, pvcName: platform-2}
+            - metadata: {namespace: longhorn-system, name: pvc-87f08f90-ffcd-4730-a492-cfbdb2f72590}
+              spec: {nodeID: "", numberOfReplicas: 2, offlineRebuilding: ignored}
+              status:
+                state: detached
+                currentNodeID: ""
+                robustness: unknown
+                ownerID: "{{ s2 }}"
+                kubernetesStatus: {namespace: mainbus-db, pvcName: platform-2-wal}
+            - metadata: {namespace: longhorn-system, name: forgejo-data-restored}
+              spec: {nodeID: "{{ s3 }}", numberOfReplicas: 2}
+              status: {state: attached, currentNodeID: "{{ s3 }}", robustness: healthy, ownerID: "{{ s3 }}"}
+        replicas:
+          items:
+            - metadata: {name: pvc-0348fcf7-0530-43f8-b28b-10ad45e44485-r-eff466f7}
+              spec: {volumeName: pvc-0348fcf7-0530-43f8-b28b-10ad45e44485, nodeID: "{{ s2 }}",
+                     healthyAt: "2026-11-06T03:27:43Z", failedAt: "", evictionRequested: false}
+              status: {currentState: stopped}
+            - metadata: {name: pvc-87f08f90-ffcd-4730-a492-cfbdb2f72590-r-387dbfe6}
+              spec: {volumeName: pvc-87f08f90-ffcd-4730-a492-cfbdb2f72590, nodeID: "{{ s2 }}",
+                     healthyAt: "2026-11-06T03:27:42Z", failedAt: "", evictionRequested: false}
+              status: {currentState: stopped}
+            - metadata: {name: forgejo-data-restored-r-237d527a}
+              spec: {volumeName: forgejo-data-restored, nodeID: "{{ s3 }}",
+                     healthyAt: "2026-11-06T03:39:55Z", failedAt: "", evictionRequested: false}
+              status: {currentState: running}
+            - metadata: {name: forgejo-data-restored-r-486cb309}
+              spec: {volumeName: forgejo-data-restored, nodeID: "{{ s1 }}",
+                     healthyAt: "2026-11-06T03:30:31Z", failedAt: "2026-11-06T03:38:47Z", evictionRequested: true}
+              status: {currentState: stopped}
+            - metadata: {name: forgejo-data-restored-r-543e7993}
+              spec: {volumeName: forgejo-data-restored, nodeID: "{{ s2 }}",
+                     healthyAt: "2026-11-06T03:30:31Z", failedAt: "", evictionRequested: false}
+              status: {currentState: running}
+
+    # A failed copy on the node counts for nothing: not as a replica the
+    # node holds (a detached volume with only that and one healthy replica
+    # elsewhere goes ahead), not as one to wait for.
+    - name: A failed replica left on a Ready node neither holds a detached volume back nor is waited for
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_refusals == []
+          - node_rebuild_volume_waits == []
+          - node_rebuild_volume_alone | length == 1
+          - node_rebuild_volume_alone[0] is search('^Longhorn volume longhorn-system/pvc-e goes ahead with 1 ')
+          - node_rebuild_replicas_on_node == ['pvc-e-r-2']
+        fail_msg: "{{ node_rebuild_refusals }} / {{ node_rebuild_volume_waits }} / {{ node_rebuild_volume_alone }}"
+        quiet: true
+      vars:
+        volumes:
+          items:
+            - {metadata: {namespace: longhorn-system, name: pvc-e}, spec: {numberOfReplicas: 2, nodeID: ""},
+               status: {robustness: unknown, state: detached, currentNodeID: ""}}
+        replicas:
+          items:
+            - metadata: {name: pvc-e-r-1}
+              spec: {volumeName: pvc-e, nodeID: "{{ s1 }}", healthyAt: "{{ healthy_at }}", failedAt: ""}
+            - metadata: {name: pvc-e-r-2}
+              spec: {volumeName: pvc-e, nodeID: "{{ s2 }}", healthyAt: "{{ healthy_at }}",
+                     failedAt: "2026-10-29T11:00:00Z", evictionRequested: true}
+
+    # Longhorn's attach to evict the node's replica of a
+    # detached volume did not end (31 min, until about the stale
+    # replica timeout), so a detached volume with a healthy replica outside
+    # the node goes ahead though the node still holds a healthy one, as one
+    # with none left there does. Holding its only healthy replica is still
+    # refused, as for any volume (below).
+    - name: On a Ready node, a detached volume with a healthy replica outside goes ahead, its replica on the node too
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_refusals == []
+          - node_rebuild_volume_waits == []
+          - node_rebuild_volume_wait_line == ''
+          - >-
+            node_rebuild_volume_alone
+            == ['Longhorn volume longhorn-system/pvc-e goes ahead with 1 healthy replica outside ' ~ s2
+                ~ ', not 2: it is detached, not attached on another node,'
+                ~ ' and Longhorn rebuilds replicas only of an attached volume']
+          - node_rebuild_replicas_on_node == ['pvc-e-r-2']
+        fail_msg: "{{ node_rebuild_refusals }} / {{ node_rebuild_volume_waits }} / {{ node_rebuild_volume_alone }}"
+        quiet: true
+      vars:
+        volumes:
+          items:
+            - {metadata: {namespace: longhorn-system, name: pvc-e}, spec: {numberOfReplicas: 2, nodeID: ""},
+               status: {robustness: unknown, state: detached, currentNodeID: ""}}
+        replicas:
+          items:
+            - metadata: {name: pvc-e-r-1}
+              spec: {volumeName: pvc-e, nodeID: "{{ s1 }}", healthyAt: "{{ healthy_at }}", failedAt: ""}
+            - metadata: {name: pvc-e-r-2}
+              spec: {volumeName: pvc-e, nodeID: "{{ s2 }}", healthyAt: "{{ healthy_at }}", failedAt: "",
+                     evictionRequested: true}
+
+    # Refused in step 1; met in step 3's wait (after the drain), it keeps
+    # the wait going, and the poll says so.
+    - name: On a Ready node holding the only healthy replica of a detached volume, refused, and step 3 still waits
+      ansible.builtin.assert:
+        that:
+          - "node_rebuild_refusals == ['Longhorn volume longhorn-system/pvc-e has no healthy replica outside ' ~ s2]"
+          - node_rebuild_volume_alone == []
+          - >-
+            node_rebuild_volume_wait_line
+            == 'Waiting on 1 Longhorn volume: longhorn-system/pvc-e has no healthy replica outside ' ~ s2
+        fail_msg: "{{ node_rebuild_refusals }} / {{ node_rebuild_volume_alone }} / {{ node_rebuild_volume_wait_line }}"
+        quiet: true
+      vars:
+        volumes:
+          items:
+            - {metadata: {namespace: longhorn-system, name: pvc-e}, spec: {numberOfReplicas: 2, nodeID: ""},
+               status: {robustness: unknown, state: detached, currentNodeID: ""}}
+        replicas:
+          items:
+            - metadata: {name: pvc-e-r-2}
+              spec: {volumeName: pvc-e, nodeID: "{{ s2 }}", healthyAt: "{{ healthy_at }}", failedAt: "",
+                     evictionRequested: true}
+
+    # The lab: the rebuild of mainbus-node-2, Ready, drained and
+    # evicted. CNPG's platform-3 cannot schedule (three instances, required
+    # anti-affinity, the node cordoned); its two volumes (longhorn-nobackup,
+    # 2 replicas) are attaching, robustness unknown, each with its replica
+    # on the node stopped and evictionRequested, and one running on
+    # mainbus-node-3. Longhorn's attach for the eviction waits for every
+    # replica not failed to run (longhorn-manager v1.12.1,
+    # volume_controller.go, openVolumeDependentResources), so waiting for it
+    # did not end: not attached, they go ahead. Names
+    # trimmed to what was recorded; spec.nodeID was not, any node will do.
+    # forgejo-data, attached on s1 with one replica on the node, keeps the
+    # rule of before: waited for, and the poll's one line names it.
+    - name: On a Ready node, a volume attaching with a healthy replica outside goes ahead; an attached one still waits
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_refusals == []
+          - >-
+            node_rebuild_volume_alone
+            == ['Longhorn volume longhorn-system/pvc-cc9cb1ce (PVC mainbus-db/platform-3) goes ahead with'
+                ~ ' 1 healthy replica outside ' ~ s2 ~ ', not 2: it is attaching on ' ~ s3
+                ~ ', not attached on another node, and Longhorn rebuilds replicas only of an attached volume',
+                'Longhorn volume longhorn-system/pvc-b8ea8da8 (PVC mainbus-db/platform-3-wal) goes ahead with'
+                ~ ' 1 healthy replica outside ' ~ s2 ~ ', not 2: it is attaching on ' ~ s3
+                ~ ', not attached on another node, and Longhorn rebuilds replicas only of an attached volume']
+          - >-
+            node_rebuild_volume_waits
+            == ['Longhorn volume longhorn-system/forgejo-data has 1 healthy replica outside ' ~ s2 ~ ', waiting for 2']
+          - >-
+            node_rebuild_volume_wait_line
+            == 'Waiting on 1 Longhorn volume: longhorn-system/forgejo-data has 1 healthy replica outside '
+               ~ s2 ~ ', waiting for 2'
+          - >-
+            node_rebuild_replicas_on_node
+            == ['pvc-cc9cb1ce-r-2', 'pvc-b8ea8da8-r-2', 'forgejo-data-r-2']
+        fail_msg: >-
+          {{ node_rebuild_refusals }} / {{ node_rebuild_volume_waits }} / {{ node_rebuild_volume_alone }} /
+          {{ node_rebuild_volume_wait_line }}
+        quiet: true
+      vars:
+        nodes:
+          items:
+            - {metadata: {name: "{{ s1 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+            - {metadata: {name: "{{ s2 }}"}, spec: {unschedulable: true}, status: {conditions: "{{ ready }}"}}
+            - {metadata: {name: "{{ s3 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        volumes:
+          items:
+            - metadata: {namespace: longhorn-system, name: pvc-cc9cb1ce}
+              spec: {nodeID: "{{ s3 }}", numberOfReplicas: 2, offlineRebuilding: ignored}
+              status: {state: attaching, currentNodeID: "", robustness: unknown, ownerID: "{{ s3 }}",
+                       kubernetesStatus: {namespace: mainbus-db, pvcName: platform-3}}
+            - metadata: {namespace: longhorn-system, name: pvc-b8ea8da8}
+              spec: {nodeID: "{{ s3 }}", numberOfReplicas: 2, offlineRebuilding: ignored}
+              status: {state: attaching, currentNodeID: "", robustness: unknown, ownerID: "{{ s3 }}",
+                       kubernetesStatus: {namespace: mainbus-db, pvcName: platform-3-wal}}
+            - metadata: {namespace: longhorn-system, name: forgejo-data}
+              spec: {nodeID: "{{ s1 }}", numberOfReplicas: 2}
+              status: {state: attached, currentNodeID: "{{ s1 }}", robustness: healthy, ownerID: "{{ s1 }}"}
+        replicas:
+          items:
+            - metadata: {name: pvc-cc9cb1ce-r-2}
+              spec: {volumeName: pvc-cc9cb1ce, nodeID: "{{ s2 }}", healthyAt: "{{ healthy_at }}", failedAt: "",
+                     active: true, evictionRequested: true}
+              status: {currentState: stopped}
+            - metadata: {name: pvc-cc9cb1ce-r-3}
+              spec: {volumeName: pvc-cc9cb1ce, nodeID: "{{ s3 }}", healthyAt: "{{ healthy_at }}", failedAt: "",
+                     active: true, evictionRequested: false}
+              status: {currentState: running}
+            - metadata: {name: pvc-b8ea8da8-r-2}
+              spec: {volumeName: pvc-b8ea8da8, nodeID: "{{ s2 }}", healthyAt: "{{ healthy_at }}", failedAt: "",
+                     active: true, evictionRequested: true}
+              status: {currentState: stopped}
+            - metadata: {name: pvc-b8ea8da8-r-3}
+              spec: {volumeName: pvc-b8ea8da8, nodeID: "{{ s3 }}", healthyAt: "{{ healthy_at }}", failedAt: "",
+                     active: true, evictionRequested: false}
+              status: {currentState: running}
+            - metadata: {name: forgejo-data-r-1}
+              spec: {volumeName: forgejo-data, nodeID: "{{ s1 }}", healthyAt: "{{ healthy_at }}", failedAt: "",
+                     active: true}
+              status: {currentState: running}
+            - metadata: {name: forgejo-data-r-2}
+              spec: {volumeName: forgejo-data, nodeID: "{{ s2 }}", healthyAt: "{{ healthy_at }}", failedAt: "",
+                     active: true, evictionRequested: true}
+              status: {currentState: running}
+
+    # A replica outside the node counts only when Longhorn would keep it as
+    # the volume's last copy (vars/main.yml, node_rebuild_healthy_replicas):
+    # otherwise a detached volume has none outside and the wait goes on,
+    # its line naming each. pvc-f's copy outside failed (its stale copy
+    # kept until the timeout); pvc-g's has its failedAt cleared for a
+    # salvage, not read/write since; pvc-h's is in error; pvc-i's is a
+    # migration's inactive copy; pvc-j's is being deleted; pvc-k's is
+    # being rebuilt. pvc-l's, stopped with no failure, is healthy.
+    - name: A replica outside that failed, or is not one Longhorn would keep as the last, does not let a volume go ahead
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_volume_waits == []
+          - node_rebuild_volume_alone | length == 1
+          - node_rebuild_volume_alone[0] is search('^Longhorn volume ns/pvc-l goes ahead with 1 ')
+          - >-
+            node_rebuild_volume_refusals
+            == names[:6] | map('regex_replace', '^', 'Longhorn volume ns/')
+               | map('regex_replace', '$', ' has no healthy replica outside ' ~ s2) | list
+          - >-
+            node_rebuild_volume_wait_line is match('^Waiting on 6 Longhorn volumes: ns/pvc-f has no healthy replica')
+          - >-
+            node_rebuild_volume_wait_line is search('; ns/pvc-k has no healthy replica outside ' ~ s2 ~ '$')
+          - node_rebuild_volume_wait_line.splitlines() | length == 1
+        fail_msg: >-
+          {{ node_rebuild_refusals }} / {{ node_rebuild_volume_alone }} / {{ node_rebuild_volume_wait_line }}
+        quiet: true
+      vars:
+        names: [pvc-f, pvc-g, pvc-h, pvc-i, pvc-j, pvc-k, pvc-l]
+        # Each detached, with a healthy replica on the node, evicted.
+        volumes:
+          items: >-
+            {%- set out = [] -%}
+            {%- for n in names -%}
+            {%- set _ = out.append({'metadata': {'namespace': 'ns', 'name': n},
+                                    'spec': {'numberOfReplicas': 2, 'nodeID': ''},
+                                    'status': {'robustness': 'unknown', 'state': 'detached', 'currentNodeID': ''}}) -%}
+            {%- endfor -%}
+            {{ out }}
+        outside_spec: {nodeID: "{{ s3 }}", healthyAt: "{{ healthy_at }}", failedAt: "", active: true}
+        replicas:
+          items: >-
+            {%- set out = [] -%}
+            {%- for n in names -%}
+            {%- set _ = out.append({'metadata': {'name': n ~ '-r-2'},
+                                    'spec': {'volumeName': n, 'nodeID': s2, 'healthyAt': healthy_at, 'failedAt': '',
+                                             'active': true, 'evictionRequested': true},
+                                    'status': {'currentState': 'stopped'}}) -%}
+            {%- endfor -%}
+            {{ out + [
+               {'metadata': {'name': 'pvc-f-r-3'}, 'spec': outside_spec | combine({'volumeName': 'pvc-f',
+                 'failedAt': '2026-11-18T01:00:00Z', 'lastFailedAt': '2026-11-18T01:00:00Z'}),
+                'status': {'currentState': 'stopped'}},
+               {'metadata': {'name': 'pvc-g-r-3'}, 'spec': outside_spec | combine({'volumeName': 'pvc-g',
+                 'lastHealthyAt': '2026-11-18T00:00:00Z', 'lastFailedAt': '2026-11-18T01:00:00Z'}),
+                'status': {'currentState': 'stopped'}},
+               {'metadata': {'name': 'pvc-h-r-3'}, 'spec': outside_spec | combine({'volumeName': 'pvc-h'}),
+                'status': {'currentState': 'error'}},
+               {'metadata': {'name': 'pvc-i-r-3'}, 'spec': outside_spec | combine({'volumeName': 'pvc-i',
+                 'active': false}), 'status': {'currentState': 'stopped'}},
+               {'metadata': {'name': 'pvc-j-r-3', 'deletionTimestamp': '2026-11-18T01:00:00Z'},
+                'spec': outside_spec | combine({'volumeName': 'pvc-j'}), 'status': {'currentState': 'stopped'}},
+               {'metadata': {'name': 'pvc-k-r-3'}, 'spec': outside_spec | combine({'volumeName': 'pvc-k',
+                 'healthyAt': ''}), 'status': {'currentState': 'running'}},
+               {'metadata': {'name': 'pvc-l-r-3'}, 'spec': outside_spec | combine({'volumeName': 'pvc-l',
+                 'lastHealthyAt': '2026-11-18T02:00:00Z', 'lastFailedAt': '2026-11-18T01:00:00Z'}),
+                'status': {'currentState': 'stopped'}}] }}
+
+    - name: The filter mainbus_say returns what it says, and says nothing for an empty line
+      ansible.builtin.assert:
+        that:
+          - "'' | mainbus_say == ''"
+          - "('A test of mainbus_say, one line' | mainbus_say) == 'A test of mainbus_say, one line'"
+          - "[] | mainbus_say == []"
+        quiet: true
+
+    - name: The filter mainbus_docs gives a page's address on the docs site, at a heading's anchor
+      ansible.builtin.assert:
+        that:
+          - "('alerts' | mainbus_docs) == 'https://docs.hardstaq.com/mainbus/alerts.html'"
+          - "('alerts' | mainbus_docs(\"authentik's invariant alerts\"))
+             == 'https://docs.hardstaq.com/mainbus/alerts.html#authentiks-invariant-alerts'"
+        quiet: true
+
+    - name: Refused for a name that is not a server of the environment
+      ansible.builtin.assert:
+        that: "node_rebuild_refusals == ['mainbus-node-9 is not a server of environment ' ~ mainbus_environment
+               ~ ' (' ~ groups['rke2_servers'] | join(', ') ~ ')']"
+        fail_msg: "{{ node_rebuild_refusals }}"
+        quiet: true
+      vars:
+        node_rebuild_node: mainbus-node-9
+
+    - name: Refused for a node left cordoned elsewhere
+      ansible.builtin.assert:
+        that: "('node ' ~ s3 ~ ' is cordoned (left by an earlier run?)') in node_rebuild_refusals"
+        fail_msg: "{{ node_rebuild_refusals }}"
+        quiet: true
+      vars:
+        nodes:
+          items:
+            - {metadata: {name: "{{ s1 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+            - {metadata: {name: "{{ s2 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+            - {metadata: {name: "{{ s3 }}"}, spec: {unschedulable: true}, status: {conditions: "{{ ready }}"}}
+
+    - name: A member already removed (an earlier run that stopped) is not removed again
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_refusals == []
+          - node_rebuild_member_id == ''
+        fail_msg: "{{ node_rebuild_refusals }} {{ node_rebuild_member_id }}"
+        quiet: true
+      vars:
+        members:
+          members: "{{ members_ok.members | reject('search', s2) | list }}"
+        health:
+          - {endpoint: "https://10.77.0.11:2379", health: true}
+          - {endpoint: "https://10.77.0.13:2379", health: true}
+
+    - name: No Longhorn yet (before Flux has deployed it) waits for nothing
+      ansible.builtin.assert:
+        that: node_rebuild_volume_waits == [] and node_rebuild_refusals == [] and node_rebuild_replicas_on_node == []
+        fail_msg: "{{ node_rebuild_volume_waits }} {{ node_rebuild_refusals }}"
+        quiet: true
+      vars:
+        node_rebuild_longhorn: false
+        node_rebuild_longhorn_cmd: {stdout: ""}
+
+    # After the new VM joined.
+    - name: The new node is back when it is Ready, etcd has every member healthy and Longhorn uses it
+      ansible.builtin.assert:
+        that: node_rebuild_back_problems == []
+        fail_msg: "{{ node_rebuild_back_problems }}"
+        quiet: true
+      vars:
+        node_rebuild_lhnode_cmd: {stdout: "{{ lhnode_ok | to_json }}"}
+        lhnode_ok:
+          metadata: {name: "{{ s2 }}"}
+          spec: {allowScheduling: true}
+          status: {conditions: [{type: Ready, status: "True"}, {type: Schedulable, status: "True"}]}
+
+    - name: What is still missing on the way back
+      ansible.builtin.assert:
+        that:
+          - "'etcd has 2 members, expected 3' in node_rebuild_back_problems"
+          - "'Longhorn has no node ' ~ s2 ~ ' yet' in node_rebuild_back_problems"
+          - "'Longhorn volume longhorn-system/pvc-a is degraded' in node_rebuild_back_problems"
+          - "'node ' ~ s2 ~ ' is not Ready' in node_rebuild_back_problems"
+        fail_msg: "{{ node_rebuild_back_problems }}"
+        quiet: true
+      vars:
+        node_rebuild_lhnode_cmd: {stdout: ""}
+        nodes:
+          items:
+            - {metadata: {name: "{{ s1 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+            - {metadata: {name: "{{ s2 }}"}, spec: {}, status: {conditions: "{{ not_ready }}"}}
+            - {metadata: {name: "{{ s3 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        members:
+          members: "{{ members_ok.members | reject('search', s2) | list }}"
+        volumes:
+          items:
+            - {metadata: {namespace: longhorn-system, name: pvc-a}, spec: {numberOfReplicas: 2},
+               status: {robustness: degraded}}
+
+    # Longhorn's webhook (longhorn-manager v1.12.1, webhook/resources/node/
+    # validator.go) refuses to delete a node that is Ready, or not Ready for
+    # another reason than KubernetesNodeGone or ManagerPodMissing, that
+    # allows scheduling, or that still has replicas or engines.
+    - name: Longhorn's node may go once Kubernetes' is gone and scheduling is off
+      ansible.builtin.assert:
+        that: node_rebuild_lhnode_blockers == []
+        fail_msg: "{{ node_rebuild_lhnode_blockers }}"
+        quiet: true
+      vars:
+        node_rebuild_lhnode_cmd:
+          stdout: >-
+            {{ {'spec': {'allowScheduling': false}, 'status': {'conditions':
+                [{'type': 'Ready', 'status': 'False', 'reason': 'KubernetesNodeGone'}]}} | to_json }}
+
+    - name: Longhorn's node stays while it is Ready or schedulable
+      ansible.builtin.assert:
+        that:
+          - "'Longhorn node ' ~ s2 ~ ' is still Ready' in node_rebuild_lhnode_blockers"
+          - "'Longhorn node ' ~ s2 ~ ' still allows scheduling' in node_rebuild_lhnode_blockers"
+          - node_rebuild_lhnode_blockers | length == 2
+        fail_msg: "{{ node_rebuild_lhnode_blockers }}"
+        quiet: true
+      vars:
+        node_rebuild_lhnode_cmd:
+          stdout: >-
+            {{ {'spec': {'allowScheduling': true}, 'status': {'conditions':
+                [{'type': 'Ready', 'status': 'True', 'reason': ''}]}} | to_json }}
+
+    # On Hetzner Cloud (tasks/hcloud.yml): the server and the VPN Floating
+    # IP as server_info and floating_ip_info show them.
+    - name: On Hetzner Cloud, the VPN address goes to the peer first, then to another running server
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_peer == s1
+          - node_rebuild_vpn_running == [s1, s3]
+          - node_rebuild_vpn_targets == [s1, s3]
+          - node_rebuild_hcloud_refusals == []
+        fail_msg: "{{ node_rebuild_vpn_targets }} {{ node_rebuild_hcloud_refusals }}"
+        quiet: true
+      vars:
+        node_rebuild_server:
+          name: "{{ s2 }}"
+          labels: {mainbus/env: "{{ mainbus_environment }}", mainbus/node: "{{ s2 }}"}
+          rebuild_protection: false
+        node_rebuild_vpn_holder: "{{ s2 }}"
+        node_rebuild_servers_info:
+          hcloud_server_info:
+            - {name: "{{ s3 }}", status: running, labels: {mainbus/env: "{{ mainbus_environment }}"}}
+            - {name: "{{ s2 }}", status: running, labels: {mainbus/env: "{{ mainbus_environment }}"}}
+            - {name: "{{ s1 }}", status: running, labels: {mainbus/env: "{{ mainbus_environment }}"}}
+
+    - name: On Hetzner Cloud, another environment's server, a protected one, or nowhere for the VPN address is refused
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_vpn_targets == []
+          - node_rebuild_hcloud_refusals | length == 3
+          - node_rebuild_hcloud_refusals[0] is search('exists without the labels mainbus/env=')
+          - node_rebuild_hcloud_refusals[1] is search('is protected against a rebuild')
+          - node_rebuild_hcloud_refusals[2] is search('holds the VPN Floating IP .* no other server')
+        fail_msg: "{{ node_rebuild_hcloud_refusals }}"
+        quiet: true
+      vars:
+        node_rebuild_server:
+          name: "{{ s2 }}"
+          labels: {mainbus/env: other, mainbus/node: "{{ s2 }}"}
+          rebuild_protection: true
+        node_rebuild_vpn_holder: "{{ s2 }}"
+        node_rebuild_servers_info:
+          hcloud_server_info:
+            - {name: "{{ s1 }}", status: "off", labels: {mainbus/env: "{{ mainbus_environment }}"}}
+            - {name: "{{ s3 }}", status: running, labels: {mainbus/env: other}}
+
+    - name: On Hetzner Cloud, the project's SSH key with another comment is the environment's
+      ansible.builtin.assert:
+        that: node_rebuild_hcloud_refusals == []
+        fail_msg: "{{ node_rebuild_hcloud_refusals }}"
+        quiet: true
+      vars:
+        node_rebuild_server: null
+        node_rebuild_vpn_holder: ""
+        node_rebuild_servers_info: {hcloud_server_info: []}
+        node_rebuild_local_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOne mainbus-local
+        node_rebuild_project_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOne
+
+    - name: On Hetzner Cloud, a project SSH key that is not the environment's is refused, naming mainbus reserve
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_hcloud_refusals | length == 1
+          - >-
+            node_rebuild_hcloud_refusals[0] is search("SSH key mainbus-" ~ mainbus_environment
+                                                       ~ " is not the environment's .*run mainbus reserve -e ")
+        fail_msg: "{{ node_rebuild_hcloud_refusals }}"
+        quiet: true
+      vars:
+        node_rebuild_server: null
+        node_rebuild_vpn_holder: ""
+        node_rebuild_servers_info: {hcloud_server_info: []}
+        node_rebuild_local_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINew mainbus-local
+        node_rebuild_project_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOld
+
+    - name: On Hetzner Cloud, a server that is gone is no refusal, nor is the VPN address on another server
+      ansible.builtin.assert:
+        that: node_rebuild_hcloud_refusals == []
+        fail_msg: "{{ node_rebuild_hcloud_refusals }}"
+        quiet: true
+      vars:
+        node_rebuild_server: null
+        node_rebuild_vpn_holder: "{{ s1 }}"
+        node_rebuild_servers_info: {hcloud_server_info: []}
+
+    # Step 1 stops on the cluster's refusals and the provider's together, in
+    # one message (tasks/main.yml); libvirt has no such list.
+    - name: On Hetzner Cloud, the cluster's refusals and Hetzner's in one list
+      ansible.builtin.assert:
+        that:
+          - node_rebuild_all_refusals | length == 2
+          - node_rebuild_all_refusals[0] == 'a cluster refusal'
+          - node_rebuild_all_refusals[1] is search('is protected against a rebuild')
+        fail_msg: "{{ node_rebuild_all_refusals }}"
+        quiet: true
+      vars:
+        mainbus_provider: hcloud
+        node_rebuild_refusals: [a cluster refusal]
+        node_rebuild_server:
+          name: "{{ s2 }}"
+          labels: {mainbus/env: "{{ mainbus_environment }}", mainbus/node: "{{ s2 }}"}
+          rebuild_protection: true
+        node_rebuild_vpn_holder: ""
+        node_rebuild_servers_info: {hcloud_server_info: []}
+
+    - name: On libvirt, only the cluster's refusals, nothing of Hetzner read
+      ansible.builtin.assert:
+        that: node_rebuild_all_refusals == ['a cluster refusal']
+        fail_msg: "{{ node_rebuild_all_refusals }}"
+        quiet: true
+      vars:
+        mainbus_provider: libvirt
+        node_rebuild_refusals: [a cluster refusal]

@@ -1,0 +1,26 @@
+---
+# /data: attachments, Sends, the RSA key that signs login tokens, the icon
+# cache. The vault entries themselves are in the platform database. Both need backing up
+# (README.md, "Backups"). Longhorn, storage_replicas copies (3 by ADR-0015, 2
+# in the lab); grows online.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vaultwarden-data
+  namespace: mainbus-vaultwarden
+  annotations:
+    # The longhorn class reclaims with Delete: removing this file from Git
+    # must not delete the attachments. Flux never prunes it; removing it is a
+    # deliberate kubectl delete.
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  # The default class: backed up daily and weekly to the backup store,
+  # encrypted (ADR-0031, platform/longhorn/README.md).
+  storageClassName: longhorn
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      # The environment's vaultwarden.volume_gib (environment.yml; 1 in the
+      # lab, so 2 GiB of Longhorn replicas, README.md). Grows online, never
+      # shrinks.
+      storage: ${vaultwarden_volume}

@@ -1,0 +1,608 @@
+---
+# Judgements of `stop`, `start` and up's stopped check
+# (https://docs.hardstaq.com/mainbus/local-environment.html#stop-and-start).
+# tests/env_power/judgements.yml feeds them fixtures.
+
+# The platform database's Cluster as read with --ignore-not-found -o json: empty when it
+# does not exist (an environment before Flux deployed it).
+env_power_cnpg: >-
+  {{ env_power_cnpg_cmd.stdout | from_json if env_power_cnpg_cmd.stdout | default('', true) else {} }}
+# A boolean for `when:` (ansible-core refuses a dict as a condition).
+env_power_cnpg_present: "{{ env_power_cnpg_cmd.rc == 0 and env_power_cnpg | length > 0 }}"
+env_power_cnpg_hibernated: >-
+  {{ ((env_power_cnpg.metadata | default({})).annotations | default({})).get('cnpg.io/hibernation') == 'on' }}
+
+# `up` refuses a stopped environment (tasks/not_stopped.yml): every domain
+# env_teardown selects must be running, read with `virsh domstate --reason`
+# ("running (booted)", "shut off (shutdown)"). Only the state before the
+# reason is judged. Each domain that is not running, as "name state (reason)"
+# the way virsh printed it, or "name error: ..." when virsh could not read it.
+# No domain at all (a fresh install) is not stopped.
+# A rebuild leaves out the node it rebuilds: run again after it stopped past
+# the power off (https://docs.hardstaq.com/mainbus/maintenance.html#rebuild-a-node), that node is shut
+# off by the rebuild itself, which destroys and recreates it anyway.
+env_power_up_not_running_results: >-
+  {{ env_power_up_domstate.results | rejectattr('stdout', 'match', 'running( |$)')
+     | rejectattr('item', 'equalto',
+                  mainbus_rebuild_node | default('') if (preflight_command | default('up')) == 'rebuild' else '')
+     | list }}
+env_power_up_not_running: >-
+  {{ env_power_up_not_running_results | map(attribute='item')
+     | zip(env_power_up_not_running_results | map(attribute='stdout')
+           | zip(env_power_up_not_running_results | map(attribute='stderr')) | map('join', ''))
+     | map('join', ' ') | list }}
+# Every domain shut off is "stopped": `mainbus stop` leaves that, and so does a
+# workstation reboot or crash, which did not hibernate the platform database and may not
+# have shut PostgreSQL down cleanly. Anything else not running (a stop
+# interrupted, one VM that went down, a paused one) is "partly stopped" and
+# refused as well: `up` would boot the shut-off ones without waking the platform database
+# or waiting for health; `start` does both.
+env_power_up_how: >-
+  `mainbus stop` may have hibernated its database, or it may not have shut down
+  cleanly (a workstation reboot or crash rather than `mainbus stop`). Run `mainbus
+  start` first, which waits until the cluster is healthy, then run this again.
+env_power_up_refusal: >-
+  {{ '' if not env_power_up_not_running else
+     ('Environment ' ~ mainbus_environment
+      ~ (' is stopped: ' if env_power_up_domstate.results | rejectattr('stdout', 'match', 'shut off( |$)')
+                            | list | length == 0 else ' is partly stopped, not running: ')
+      ~ env_power_up_not_running | join(', ') ~ '. ' ~ env_power_up_how) }}
+
+# `up`, `maintain` and `rebuild` also refuse a hibernated the platform database
+# (tasks/not_hibernated.yml): a `mainbus stop` interrupted after the
+# hibernation and before the ACPI shutdown leaves every VM running, so the
+# domstate check above passes, and the database stays down. Only when the
+# API answered and the Cluster exists; `start` does not run this check.
+env_power_up_hibernated_refusal: >-
+  {{ ('The platform database is hibernated: run mainbus start. ' ~ env_power_cnpg_ref
+      ~ ' has cnpg.io/hibernation=on, left by a mainbus stop that did not shut the VMs down; mainbus start'
+      ~ ' wakes it and waits until the cluster is healthy, then run this again.')
+     if env_power_cnpg_present | bool and env_power_cnpg_hibernated | bool else '' }}
+# And the nodes stop cordoned that start has not uncordoned (read as
+# tasks/wake.yml reads them; env_power_uncordon is below).
+env_power_up_cordoned: >-
+  {{ env_power_wake_nodes['items'] | selectattr('spec.unschedulable', 'defined') | selectattr('spec.unschedulable')
+     | map(attribute='metadata.name') | select('in', env_power_uncordon) | list }}
+env_power_up_cordoned_refusal: >-
+  {{ ('Nodes cordoned by a mainbus stop that did not finish: ' ~ env_power_up_cordoned | join(', ') ~ ' ('
+      ~ env_power_cordon_annotation ~ '=stop; the pods that use Longhorn volumes are Pending). Run mainbus'
+      ~ ' start, which uncordons them and waits until the cluster is healthy, then run this again.')
+     if env_power_up_cordoned else '' }}
+
+# `up` also refuses when the first server has no domain while other nodes of
+# the environment have one: rke2_server starts the first server without
+# `server:`, so `up` would create it as the first server of a new cluster
+# beside the running one, its kube-vip claiming the same VIP. A rebuild of
+# it that stopped after the undefine leaves exactly this; the rebuild (whose
+# preflight runs this as well) is the way back, so only `up` refuses. A
+# domain of that name without MainBus's metadata counts as there: libvirt_vm
+# never defines over it.
+env_power_up_first_server: "{{ groups['rke2_servers'] | default([]) | first | default('') }}"
+env_power_up_first_server_others: "{{ env_teardown_targets | reject('equalto', env_power_up_first_server) | list }}"
+env_power_up_first_server_refusal: >-
+  {{ '' if (preflight_command | default('up')) != 'up' or not env_power_up_first_server
+            or env_power_up_first_server in env_teardown_vms.list_vms
+            or not env_power_up_first_server_others else
+     (env_power_up_first_server ~ ', the first server of environment ' ~ mainbus_environment
+      ~ ', has no VM while ' ~ env_power_up_first_server_others | join(', ')
+      ~ (' has' if env_power_up_first_server_others | length == 1 else ' have')
+      ~ ' one: mainbus up would create it as the first server of a new cluster beside the running one.'
+      ~ ' Bring it back with mainbus rebuild --node ' ~ env_power_up_first_server
+      ~ ' (or run again the rebuild that stopped;'
+      ~ ' https://docs.hardstaq.com/mainbus/maintenance.html#rebuild-a-node), or remove'
+      ~ ' the rest with mainbus down first.') }}
+
+# This environment's backup store (https://docs.hardstaq.com/mainbus/backups.html#the-store): `start`
+# boots it first, before the nodes, so the WAL archiver, Longhorn and the
+# etcd snapshots find it when the cluster wakes; after a workstation reboot
+# it is off like the nodes, and nothing else would start it before the next
+# `up`. `stop` shuts it down last (tasks/store_shutdown.yml), once every
+# node is off, so nothing in the cluster still writes to it, the last WAL
+# the hibernation archived included. Only the host of the inventory group
+# backup_store (none on Hetzner Cloud or for an outside provider) and only
+# with this environment's store metadata (env_teardown_store), as
+# backup_store_vm starts it. Never among env_teardown_targets: `down` and
+# `purge` never touch it, and tasks/shutdown.yml (the nodes') never waits
+# for it.
+env_power_store: "{{ env_teardown_store | select('in', groups['backup_store'] | default([])) | list }}"
+env_power_start_domains: "{{ env_power_store + env_teardown_targets }}"
+env_power_stop_domains: "{{ env_teardown_targets + env_power_store }}"
+
+# What `start` waits for, from files/start-state.sh: each reading as
+# kubectl get -o json printed it, or null when it could not be read.
+env_power_cluster: "{{ env_power_cluster_cmd.stdout | default('{}', true) | from_json }}"
+env_power_cnpg_ref: CloudNativePG cluster {{ env_power_cnpg_namespace }}/{{ env_power_cnpg_name }}
+env_power_readings:
+  nodes: the nodes
+  volumes: the Longhorn volumes
+  cnpg: "{{ env_power_cnpg_ref }}"
+  kustomizations: the Flux Kustomizations
+  pods: the pods
+env_power_unread: "{{ env_power_readings | dict2items | rejectattr('key', 'in', env_power_cluster | dict2items
+                      | selectattr('value', 'mapping') | map(attribute='key') | list) | list }}"
+env_power_read_problems: >-
+  {{ env_power_unread | map(attribute='value') | map('regex_replace', '^', 'could not read ') | list }}
+
+# Nodes and Longhorn volumes: node_maintenance's judgements
+# (node_maintenance_node_problems, node_maintenance_volume_problems; start.yml
+# loads its vars), fed the same readings. Its node check also wants the node
+# it works on to be in the cluster: the first server here.
+env_power_node: "{{ groups['rke2_servers'] | first }}"
+env_power_nodes_json: "{{ env_power_cluster.nodes | to_json if env_power_cluster.nodes is mapping else '' }}"
+env_power_volumes_json: >-
+  {{ env_power_cluster.volumes | to_json if env_power_cluster.volumes is mapping else '{"items": []}' }}
+# tasks/wake.yml hands these to node_maintenance under the names its
+# judgements read (node_maintenance_node, node_maintenance_nodes_cmd and
+# node_maintenance_volumes_cmd, which its tasks/cluster_state.yml registers).
+
+# Awake (the annotation gone and the operator's cnpg.io/hibernation
+# condition no longer True), Ready in phase "Cluster in healthy state", and
+# every instance ready. Right after a boot this status is still the one from
+# before the shutdown; its instance pods are judged with the other pods below.
+env_power_cnpg_problems_text: >-
+  {%- set c = env_power_cluster.cnpg -%}
+  {%- if c is mapping -%}
+  {%- set st = c.status | default({}) -%}
+  {%- set ready = st.conditions | default([]) | selectattr('type', 'equalto', 'Ready')
+        | selectattr('status', 'equalto', 'True') | list -%}
+  {%- set hibernating = st.conditions | default([]) | selectattr('type', 'equalto', 'cnpg.io/hibernation')
+        | selectattr('status', 'equalto', 'True') | list -%}
+  {%- set instances = (c.spec | default({})).instances | default(1) | int -%}
+  {%- if ((c.metadata | default({})).annotations | default({})).get('cnpg.io/hibernation') == 'on' -%}
+  {{ env_power_cnpg_ref }} is still hibernated (cnpg.io/hibernation=on);
+  {%- elif hibernating -%}
+  {{ env_power_cnpg_ref }} is still hibernating (the operator has not woken it yet);
+  {%- elif not ready or st.phase | default('') != 'Cluster in healthy state' -%}
+  {{ env_power_cnpg_ref }} is not Ready ({{ st.phase | default('no phase yet') }});
+  {%- elif st.readyInstances | default(0) | int < instances -%}
+  {{ env_power_cnpg_ref }} has {{ st.readyInstances | default(0) }} of {{ instances }} instances ready;
+  {%- endif -%}
+  {%- endif -%}
+
+# Flux: every Kustomization Ready, its message on one line (a ";" in it
+# would split the list below).
+env_power_flux_problems_text: >-
+  {%- set ks = env_power_cluster.kustomizations -%}
+  {%- for k in (ks['items'] if ks is mapping else []) -%}
+  {%- set ready = (k.status | default({})).conditions | default([]) | selectattr('type', 'equalto', 'Ready') | list -%}
+  {%- if not ready or ready[0].status != 'True' -%}
+  Flux Kustomization {{ k.metadata.namespace }}/{{ k.metadata.name }} is not Ready:
+  {{ (ready[0].message | default('no message') if ready else 'no Ready condition yet')
+     | replace(';', ',') | regex_replace('\s+', ' ') | truncate(200) }};
+  {%- endif -%}
+  {%- endfor -%}
+
+# Conditions are not fresh: right after a boot the Cluster, the
+# Kustomizations, the nodes and the pods still carry the Ready they had
+# before the shutdown, until their controllers and kubelets re-evaluate
+# them (`mainbus start` called that healthy 4 minutes
+# before the web hosts stopped answering 503). The pods are what a boot
+# always re-evaluates (every container starts again, so Ready goes False
+# and True again), so after a boot every pod that is not finished must be
+# Ready since then and not terminating. env_power_fresh_after is when
+# `start` began booting VMs, 60 s early for clock skew between the
+# workstation and the nodes (tasks/main.yml), or '' when every VM already
+# ran, and then a Ready from before counts.
+env_power_fresh_after: >-
+  {{ '%Y-%m-%dT%H:%M:%SZ' | strftime(env_power_boot_epoch | int - 60, utc=true)
+     if env_power_boot_epoch | default('', true) else '' }}
+# From the start task's results (tasks/main.yml): the domains it started,
+# named as their nodes (libvirt_vm); the backup store's is no node.
+env_power_started_nodes: >-
+  {{ env_power_started.results | default([]) | selectattr('changed') | map(attribute='item')
+     | select('in', groups['mainbus_nodes'] | default([])) | list }}
+# A start that boots only some VMs (node-2
+# destroyed after a hung shutdown, node-1 and node-3 running on) judges by
+# the boot only what the boot restarted: env_power_booted_nodes, the nodes
+# whose domain this run started (tasks/main.yml). A node in it must have
+# reported since the boot: its Ready condition's lastHeartbeatTime, which
+# the kubelet sets on every status it posts and posts as soon as it runs,
+# not after the start means the Node still shows what it said before the
+# shutdown (when the whole cluster was off, nothing marked it Unknown). And
+# only the pods on those nodes must be Ready since the boot. A pod on a
+# node that ran on never stopped: its Ready is the kubelet's live answer,
+# from before the start or not. Without env_power_booted_nodes (a caller
+# that sets env_power_boot_epoch only), no node is judged so and every
+# node's pods are.
+env_power_node_fresh_problems_text: >-
+  {%- set ns = env_power_cluster.nodes -%}
+  {%- set booted = env_power_booted_nodes | default([]) -%}
+  {%- set by_name = {} -%}
+  {%- for n in (ns['items'] if ns is mapping else []) -%}
+  {%- set _ = by_name.update({n.metadata.name: n}) -%}
+  {%- endfor -%}
+  {%- for name in (booted if env_power_fresh_after and ns is mapping else []) -%}
+  {%- if name not in by_name -%}
+  node {{ name }} was booted by this start and is not in the cluster;
+  {%- else -%}
+  {%- set ready = (by_name[name].status | default({})).conditions | default([])
+        | selectattr('type', 'equalto', 'Ready') | selectattr('status', 'equalto', 'True') | list -%}
+  {%- if ready and ready[0].lastHeartbeatTime | default('') < env_power_fresh_after -%}
+  node {{ name }} has not reported since the start (its Ready is from before the start);
+  {%- endif -%}
+  {%- endif -%}
+  {%- endfor -%}
+env_power_pod_problems_text: >-
+  {%- set ps = env_power_cluster.pods -%}
+  {%- set booted = env_power_booted_nodes | default(none) -%}
+  {%- set out = [] -%}
+  {%- for p in (ps['items'] if ps is mapping else [])
+        if (p.status | default({})).phase | default('') not in ['Succeeded', 'Failed'] -%}
+  {%- set judged_by_boot = env_power_fresh_after
+        and (booted is none or (p.spec | default({})).nodeName | default('') in booted) -%}
+  {%- set ready = (p.status | default({})).conditions | default([]) | selectattr('type', 'equalto', 'Ready')
+        | selectattr('status', 'equalto', 'True') | list -%}
+  {%- set ref = p.metadata.namespace ~ '/' ~ p.metadata.name -%}
+  {%- if p.metadata.deletionTimestamp | default('') -%}
+  {%- set _ = out.append(ref ~ ' (terminating)') -%}
+  {%- elif not ready -%}
+  {%- set _ = out.append(ref ~ ' (not Ready)') -%}
+  {%- elif judged_by_boot and ready[0].lastTransitionTime | default('') < env_power_fresh_after -%}
+  {%- set _ = out.append(ref ~ ' (Ready from before the start)') -%}
+  {%- endif -%}
+  {%- endfor -%}
+  {%- if out -%}
+  {{ out | length }} pods not Ready since the start: {{ out[:10] | join(', ') }}
+  {{- ' and ' ~ (out | length - 10) ~ ' more' if out | length > 10 else '' }};
+  {%- endif -%}
+
+env_power_start_problems: >-
+  {{ env_power_read_problems
+     + (node_maintenance_node_problems if env_power_nodes_json else [])
+     + (env_power_node_fresh_problems_text | default('', true) | split(';') | map('trim') | select | list)
+     + node_maintenance_volume_problems
+     + (env_power_cnpg_problems_text | default('', true) | split(';') | map('trim') | select | list)
+     + (env_power_flux_problems_text | default('', true) | split(';') | map('trim') | select | list)
+     + (env_power_pod_problems_text | default('', true) | split(';') | map('trim') | select | list) }}
+
+env_power_start_summary: >-
+  {{ env_power_cluster.nodes['items'] | length }} nodes Ready, no Longhorn
+  volume degraded or faulted, {{ env_power_cnpg_ref }} Ready with
+  {{ env_power_cluster.cnpg.status.readyInstances }} of {{ env_power_cluster.cnpg.spec.instances }} instances,
+  {{ env_power_cluster.kustomizations['items'] | length }} Flux Kustomizations Ready,
+  {{ env_power_cluster.pods['items'] | length }} pods Ready
+
+# The Kustomizations Flux cannot substitute for (its strict mode: a ${var}
+# the ConfigMap mainbus-environment lacks). Waiting does not help, and the
+# timeout message says what does. `start` added every key this checkout's
+# code names (the flux role's tasks/missing.yml), unless environment.yml
+# had problems (flux_missing_env_problems): then it added none, and the
+# fix is environment.yml, then `mainbus up`. Without problems, what is left
+# is a variable of code newer than the checkout.
+# Their names, comma separated, or ''.
+env_power_flux_unset: >-
+  {%- set ks = env_power_cluster.kustomizations -%}
+  {%- set out = [] -%}
+  {%- for k in (ks['items'] if ks is mapping else []) -%}
+  {%- if (k.status | default({})).conditions | default([]) | map(attribute='message', default='') | join(' ')
+        is search('variable not set [(]strict mode[)]') -%}
+  {%- set _ = out.append(k.metadata.namespace ~ '/' ~ k.metadata.name) -%}
+  {%- endif -%}
+  {%- endfor -%}
+  {{ out | join(', ') }}
+
+# What to do about them, for the timeout message: '' when there are none,
+# else a sentence that starts with a space.
+env_power_flux_unset_hint: >-
+  {%- if env_power_flux_unset -%}
+  {{ ' Flux cannot substitute a variable in ' ~ env_power_flux_unset ~ ' (variable not set): '
+     ~ ('environment.yml has problems, so start added no key flux-system/mainbus-environment lacks: '
+        ~ (flux_missing_env_problems | join(' ')) ~ ' Fix environment.yml, then'
+        if flux_missing_env_problems | default([]) | length > 0 else
+        'flux-system/mainbus-environment lacks a key that this checkout does not know either.'
+        ~ ' Bring the checkout to the code Flux runs, then')
+     ~ ' `mainbus up -e ' ~ mainbus_environment ~ '`'
+     ~ ' (https://docs.hardstaq.com/mainbus/environments.html#how-the-shared-code-reads-it).' }}
+  {%- endif -%}
+
+env_power_start_timeout_message: >-
+  The cluster is not healthy {{ env_power_healthy_timeout }} s after
+  the VMs started. Still missing: {{ env_power_start_problems | join('; ') }}.{{ env_power_flux_unset_hint }} `mainbus
+  start` again waits again
+  (https://docs.hardstaq.com/mainbus/local-environment.html#stop-and-start).
+
+# >>> stop: what uses Longhorn volumes, then the power off >>>
+# tasks/quiesce.yml reads the nodes, the pods and the Longhorn volumes as
+# `kubectl get -o json` prints them; a reading that failed is empty here
+# (its task warns). tests/env_power/stop_run.yml runs it on a stub kubectl.
+env_power_quiesce_nodes: >-
+  {{ env_power_quiesce_nodes_cmd.stdout | from_json
+     if env_power_quiesce_nodes_cmd.rc | default(1) == 0 and env_power_quiesce_nodes_cmd.stdout | default('')
+     else {'items': []} }}
+env_power_quiesce_pods: >-
+  {{ env_power_quiesce_pods_cmd.stdout | from_json
+     if env_power_quiesce_pods_cmd.rc | default(1) == 0 and env_power_quiesce_pods_cmd.stdout | default('')
+     else {'items': []} }}
+env_power_quiesce_volumes: >-
+  {{ env_power_quiesce_volumes_cmd.stdout | from_json
+     if env_power_quiesce_volumes_cmd.rc | default(1) == 0 and env_power_quiesce_volumes_cmd.stdout | default('')
+     else {'items': []} }}
+
+# Nodes to cordon: those not cordoned yet. One cordoned already (by an
+# interrupted maintain, by hand) is left as it is and not marked, so
+# `start` leaves it cordoned and its judgement still names it.
+env_power_cordon_text: >-
+  {%- for n in env_power_quiesce_nodes['items'] if not (n.spec | default({})).unschedulable | default(false) -%}
+  {{ n.metadata.name }};
+  {%- endfor -%}
+env_power_cordon: "{{ env_power_cordon_text | default('', true) | split(';') | map('trim') | select | list }}"
+
+# Pods that mount a claim (a persistentVolumeClaim or a generic ephemeral
+# volume, whose claim is "<pod>-<volume>"), are on a node, have not
+# finished and are not terminating yet, as
+# "namespace/name|kind|namespace/claim,..." where kind is:
+# - database: a CloudNativePG instance (cnpg.io/podRole=instance). The
+#   hibernation is the one to stop it (tasks/hibernate.yml); deleting it
+#   while the operator runs would make it fail over, with asynchronous
+#   replication, to a replica that may lack the last WAL. Left running, as
+#   when the hibernation fails;
+# - owned: a controller owns it and recreates it, Pending on the cordoned
+#   nodes. Deleted;
+# - unowned: nothing would recreate it. Left running.
+env_power_claim_pods_text: >-
+  {%- for p in env_power_quiesce_pods['items']
+        if (p.status | default({})).phase | default('') not in ['Succeeded', 'Failed']
+        and (p.spec | default({})).nodeName | default('')
+        and not p.metadata.deletionTimestamp | default('') -%}
+  {%- set vols = p.spec.volumes | default([]) -%}
+  {%- set claims = (vols | selectattr('persistentVolumeClaim', 'defined')
+                         | map(attribute='persistentVolumeClaim.claimName') | list)
+        + (vols | selectattr('ephemeral', 'defined') | map(attribute='name')
+                | map('regex_replace', '^', p.metadata.name ~ '-') | list) -%}
+  {%- set owned = p.metadata.ownerReferences | default([]) | selectattr('controller', 'defined')
+        | selectattr('controller') | list -%}
+  {%- set kind = 'database' if (p.metadata.labels | default({})).get('cnpg.io/podRole') == 'instance'
+        else ('owned' if owned else 'unowned') -%}
+  {%- if claims -%}
+  {{ p.metadata.namespace }}/{{ p.metadata.name }}|{{ kind }}|{{
+       claims | map('regex_replace', '^', p.metadata.namespace ~ '/') | join(',') }};
+  {%- endif -%}
+  {%- endfor -%}
+env_power_claim_pods: "{{ env_power_claim_pods_text | default('', true) | split(';') | map('trim') | select | list }}"
+env_power_quiesce_delete: >-
+  {{ env_power_claim_pods | select('search', '^[^|]+[|]owned[|]') | map('regex_replace', '[|].*$', '') | list }}
+env_power_quiesce_unowned: >-
+  {{ env_power_claim_pods | select('search', '^[^|]+[|]unowned[|]') | map('regex_replace', '[|].*$', '') | list }}
+env_power_quiesce_database: >-
+  {{ env_power_claim_pods | select('search', '^[^|]+[|]database[|]') | map('regex_replace', '[|].*$', '') | list }}
+# The claims of the pods left running, "namespace/claim": their volumes stay
+# attached, so the wait does not wait for them.
+env_power_kept_claims: >-
+  {{ env_power_claim_pods | reject('search', '^[^|]+[|]owned[|]') | map('regex_replace', '^.*[|]', '')
+     | map('split', ',') | flatten | list }}
+
+# Longhorn volumes not detached, as "name (state, claim namespace/name)";
+# env_power_awaited only those not of a pod left running.
+env_power_attached_text: >-
+  {%- for v in env_power_quiesce_volumes['items'] if (v.status | default({})).state | default('') != 'detached' -%}
+  {%- set k = (v.status | default({})).kubernetesStatus | default({}) -%}
+  {{ v.metadata.name }} ({{ (v.status | default({})).state | default('no state') }}
+  {{- (', claim ' ~ k.namespace | default('?') ~ '/' ~ k.pvcName) if k.pvcName | default('') else '' }});
+  {%- endfor -%}
+env_power_attached: "{{ env_power_attached_text | default('', true) | split(';') | map('trim') | select | list }}"
+env_power_awaited: >-
+  {{ env_power_attached
+     | reject('search', ', claim (' ~ (env_power_kept_claims | map('regex_escape') | join('|') or '$^') ~ ')[)]$')
+     | list }}
+env_power_no_longhorn: >-
+  {{ env_power_quiesce_volumes_cmd.stderr | default('') is search('the server doesn.t have a resource type') }}
+env_power_detached: >-
+  {{ (env_power_quiesce_volumes_cmd.rc | default(1) == 0 and env_power_attached | length == 0)
+     or env_power_no_longhorn | bool }}
+# The wait in tasks/quiesce.yml: every volume detached but those of the pods
+# left running, which would only make it time out.
+env_power_detach_done: >-
+  {{ (env_power_quiesce_volumes_cmd.rc | default(1) == 0 and env_power_awaited | length == 0)
+     or env_power_no_longhorn | bool }}
+
+env_power_quiesce_see: >-
+  a node may hang in its shutdown
+  (https://docs.hardstaq.com/mainbus/local-environment.html#a-vm-that-does-not-power-off).
+env_power_quiesce_summary: >-
+  {%- if env_power_quiesce_nodes_cmd.rc != 0 -%}
+  WARNING: the nodes could not be read ({{ env_power_quiesce_nodes_cmd.stderr | default('') | trim | truncate(200) }}),
+  so nothing stopped the pods that use Longhorn volumes. Shutting the VMs down anyway, with volumes attached:
+  {{ env_power_quiesce_see }}
+  {%- else -%}
+  {%- set cordon = env_power_cordon_cmd.results | default([]) -%}
+  {%- set deleted = env_power_delete_cmd.results | default([]) -%}
+  {%- set not_cordoned = cordon | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list -%}
+  {%- set not_deleted = deleted | rejectattr('rc', 'equalto', 0) | map(attribute='item') | list -%}
+  Cordoned {{ cordon | selectattr('rc', 'equalto', 0) | list | length }} nodes for the stop
+  ({{ env_power_cordon_annotation }}=stop; mainbus start uncordons them)
+  {{- ', could not cordon ' ~ not_cordoned | join(', ') if not_cordoned else '' }}.
+  {% if env_power_quiesce_pods_cmd.rc | default(1) != 0 -%}
+  WARNING: the pods could not be read ({{ env_power_quiesce_pods_cmd.stderr | default('') | trim | truncate(200) }}):
+  none deleted.
+  {%- else -%}
+  Deleted {{ deleted | selectattr('rc', 'equalto', 0) | list | length }} pods that mount a claim
+  (their controllers recreate them, Pending until mainbus start)
+  {{- ', could not delete ' ~ not_deleted | join(', ') if not_deleted else '' }}.
+  {%- if env_power_quiesce_database %} WARNING: CloudNativePG instances still running, left to the
+  hibernation (deleting them could fail over to a replica without the last WAL):
+  {{ env_power_quiesce_database | join(', ') }}.{% endif -%}
+  {%- if env_power_quiesce_unowned %} WARNING: left running, no controller would recreate them:
+  {{ env_power_quiesce_unowned | join(', ') }}.{% endif -%}
+  {%- endif %}
+  {% set kept = env_power_attached | reject('in', env_power_awaited) | list -%}
+  {% if env_power_no_longhorn | bool -%}
+  No Longhorn volumes in this cluster.
+  {%- elif env_power_detached | bool -%}
+  Every Longhorn volume is detached.
+  {%- elif env_power_quiesce_volumes_cmd.rc | default(1) != 0 -%}
+  WARNING: the Longhorn volumes could not be read
+  ({{ env_power_quiesce_volumes_cmd.stderr | default('') | trim | truncate(200) }}).
+  Shutting the VMs down anyway: {{ env_power_quiesce_see }}
+  {%- else -%}
+  {%- if env_power_awaited -%}
+  WARNING: {{ env_power_awaited | length }} Longhorn volumes not detached after {{ env_power_detach_timeout }} s:
+  {{ env_power_awaited[:10] | join(', ') }}
+  {{- ' and ' ~ (env_power_awaited | length - 10) ~ ' more' if env_power_awaited | length > 10 else '' }}.
+  {% endif -%}
+  {%- if kept -%}
+  WARNING: {{ kept | length }} Longhorn volumes still attached to the pods left running: {{ kept[:10] | join(', ') }}
+  {{- ' and ' ~ (kept | length - 10) ~ ' more' if kept | length > 10 else '' }}.
+  {% endif -%}
+  Shutting the VMs down anyway: {{ env_power_quiesce_see }}
+  {%- endif -%}
+  {%- endif -%}
+
+# tasks/shutdown.yml: files/domain-states.sh's lines, "<name> <state>".
+# Off means "shut off" and nothing else; a VM whose state could not be
+# read is not off.
+env_power_states: "{{ env_power_states_cmd.stdout_lines | default([]) }}"
+env_power_running: >-
+  {{ env_power_states | select('match', '^[^ ]+ running$') | map('regex_replace', ' .*$', '') | list }}
+env_power_off: >-
+  {{ env_power_states | select('match', '^[^ ]+ shut off$') | map('regex_replace', ' .*$', '') | list }}
+env_power_not_off: "{{ env_teardown_targets | reject('in', env_power_off) | list }}"
+
+# tasks/store_shutdown.yml, read with the same script into its own
+# register: the store's states, the running ones it asks to shut down (only
+# names in env_power_store, never a node), the ones not shut off yet.
+env_power_store_states: "{{ env_power_store_states_cmd.stdout_lines | default([]) }}"
+env_power_store_running: >-
+  {{ env_power_store_states | select('match', '^[^ ]+ running$') | map('regex_replace', ' .*$', '')
+     | select('in', env_power_store) | list }}
+env_power_store_not_off: >-
+  {{ env_power_store | reject('in', env_power_store_states | select('match', '^[^ ]+ shut off$')
+                                    | map('regex_replace', ' .*$', '') | list) | list }}
+env_power_store_left: "{{ env_power_store_not_off | join(' ') }}"
+env_power_store_stuck_message: >-
+  {{ env_power_store_not_off | join(', ') }} did not power off within {{ env_power_shutdown_timeout }} s
+  of the ACPI shutdown ({{ env_power_store_states | join('; ') }}). The nodes are off; only the
+  backup store still runs, so mainbus stop has not finished. Nothing in the cluster writes to it any
+  more. Look at its console (virt-viewer --connect {{ mainbus_libvirt_uri }} {{ env_power_store_left }}): a
+  login prompt means it never acted on the request, so run mainbus stop again; if it hangs in systemd's
+  last stage ("Syncing filesystems and block devices", "Unmounting"), Garage has stopped already and
+  virsh --connect {{ mainbus_libvirt_uri }} destroy {{ env_power_store_left }} is the next step. A paused
+  store: virsh --connect {{ mainbus_libvirt_uri }} resume {{ env_power_store_left }}, then mainbus stop again.
+  mainbus start boots it again.
+
+# What this stop knows of the state the VMs were in when it asked them to
+# shut down: whether tasks/hibernate.yml saw every PostgreSQL instance gone
+# and tasks/quiesce.yml every Longhorn volume detached.
+env_power_stop_hibernated: >-
+  {{ env_power_hibernate.rc | default(1) == 0 and env_power_instances.rc | default(1) == 0
+     and env_power_instances.stdout | default('x') | trim == '' }}
+env_power_stop_evidence: >-
+  {%- set db = 'was hibernated' if env_power_stop_hibernated | bool else
+  ('had no Cluster to hibernate' if env_power_cnpg_cmd.rc | default(1) == 0
+   and env_power_cnpg_cmd.stdout | default('') | trim == '' else
+  'was NOT confirmed hibernated (PostgreSQL may have been running)') -%}
+  {%- set vols = 'every Longhorn volume was detached' if env_power_detached | bool else
+  'Longhorn volumes were NOT confirmed detached' -%}
+  Before the shutdown the platform database {{ db }} and {{ vols }}.
+
+# The console decides whether a destroy is safe; the same advice for stop
+# and start.
+env_power_console_advice: >-
+  Look at its console first (virt-manager, or virt-viewer --connect {{ mainbus_libvirt_uri }} <name>;
+  virsh console shows only new output). If it shows systemd's last stage ("Syncing filesystems and
+  block devices", "Unmounting", "issuing SIGKILL"), every service, etcd, the kubelet and the pods
+  included, has already been stopped or killed, so a destroy interrupts nothing that still runs:
+  virsh --connect {{ mainbus_libvirt_uri }} destroy <name> is the next step. If it still shows
+  services stopping ("A stop job is running for ...", iSCSI or I/O errors), it is still shutting
+  down: do not destroy it yet; look again in a few minutes, or run mainbus stop again, which waits
+  another {{ env_power_shutdown_timeout }} s (node-2 spent 12 minutes there before it reached the
+  last stage). If it shows a login prompt, it never acted on the request.
+
+# Built from what this run did: the VMs it found running and asked to shut
+# down (env_power_asked, tasks/shutdown.yml), and which of them carry the
+# mark start refuses (env_power_mark). A VM that was not running when stop
+# read it (paused, already in shutdown) got neither.
+env_power_stuck_message: >-
+  {%- set asked = env_power_asked | default([]) -%}
+  {%- set marked = env_power_mark.results | default([]) | selectattr('rc', 'equalto', 0)
+        | map(attribute='item') | list -%}
+  {%- set hung = env_power_not_off | select('in', asked) | list -%}
+  {%- set unmarked = hung | reject('in', marked) | list -%}
+  {%- set other = env_power_not_off | reject('in', asked) | list -%}
+  {%- set ns = namespace(out=[]) -%}
+  {%- macro states(names) -%}
+  {%- set lines = [] -%}
+  {%- for d in names -%}
+  {%- set _ = lines.append(env_power_states | select('match', d ~ ' ') | first | default(d ~ ' (state not read)')) -%}
+  {%- endfor -%}
+  {{ lines | join('; ') }}
+  {%- endmacro -%}
+  {%- if hung -%}
+  {%- set _ = ns.out.append(hung | join(', ') ~ ' did not power off within ' ~ env_power_shutdown_timeout
+        ~ ' s of the ACPI shutdown (' ~ states(hung) ~ '), so mainbus stop has not finished.'
+        ~ ((' mainbus start refuses ' ~ (hung | reject('in', unmarked) | join(', ')) ~ ' until off.')
+           if hung | reject('in', unmarked) | list else '')
+        ~ ((' ' ~ unmarked | join(', ') ~ ' could not be marked, so mainbus start would not refuse it:'
+            ~ ' do not start before it is off.') if unmarked else '')
+        ~ ' A known cause is a node hung on a Longhorn iSCSI device in its last shutdown step'
+        ~ ' (https://docs.hardstaq.com/mainbus/local-environment.html#a-vm-that-does-not-power-off). '
+        ~ env_power_stop_evidence
+        ~ ' ' ~ env_power_console_advice ~ ' After a destroy the environment is stopped as mainbus stop'
+        ~ ' leaves it; if it never acted on the request, run mainbus stop again.') -%}
+  {%- endif -%}
+  {%- if other -%}
+  {%- set _ = ns.out.append(other | join(', ') ~ (' was' if other | length == 1 else ' were')
+        ~ ' not running when mainbus stop read the VMs (' ~ states(other) ~ '), so no ACPI shutdown was'
+        ~ ' sent and mainbus start would not refuse it: resume a paused VM (virsh --connect '
+        ~ mainbus_libvirt_uri ~ ' resume <name>) or wait for one already shutting down, then run'
+        ~ ' mainbus stop again.') -%}
+  {%- endif -%}
+  {{ ns.out | join(' ') }}
+
+# tasks/unfinished.yml: the mark of each domain, "<name>=<epoch>", for
+# those still running with it.
+env_power_unfinished_text: >-
+  {%- for r in env_power_stop_marks.results | default([])
+        if r.rc | default(1) == 0 and r.stdout | default('') is search('since=.[0-9]+') -%}
+  {{ r.item }}={{ r.stdout | regex_findall('since=.([0-9]+)') | first }};
+  {%- endfor -%}
+env_power_unfinished: "{{ env_power_unfinished_text | default('', true) | split(';') | map('trim') | select | list }}"
+env_power_unfinished_message: >-
+  {%- set out = [] -%}
+  {%- for u in env_power_unfinished -%}
+  {%- set name, since = u.split('=') -%}
+  {%- set _ = out.append(name ~ ' (asked at ' ~ ('%Y-%m-%dT%H:%M:%SZ' | strftime(since | int, utc=true))
+        ~ ', ' ~ (((now().timestamp() - since | int) / 60) | int) ~ ' min ago)') -%}
+  {%- endfor -%}
+  {{ out | join(', ') }} never finished the shutdown mainbus stop asked for: libvirt still runs
+  {{ 'it' if out | length == 1 else 'them' }}, so starting would bring the cluster back without
+  {{ 'it' if out | length == 1 else 'them' }} and wait {{ env_power_healthy_timeout }} s for
+  nothing. Nothing was started. {{ env_power_console_advice }} After a destroy, mainbus start boots
+  every VM together. If it runs normally (a stop interrupted before its shutdown went through),
+  run mainbus stop again, or keep it and drop the mark:
+  {{ env_power_virsh }} metadata --domain <name> --uri {{ env_power_stop_uri }} --live --remove.
+
+# tasks/wake.yml: the nodes `stop` cordoned (tasks/quiesce.yml), by their
+# annotation. A node cordoned for another reason has none and stays so.
+env_power_wake_nodes: >-
+  {{ env_power_wake_nodes_cmd.stdout | from_json
+     if env_power_wake_nodes_cmd.rc | default(1) == 0 and env_power_wake_nodes_cmd.stdout | default('')
+     else {'items': []} }}
+env_power_uncordon_text: >-
+  {%- for n in env_power_wake_nodes['items']
+        if ((n.metadata | default({})).annotations | default({})).get(env_power_cordon_annotation) == 'stop' -%}
+  {{ n.metadata.name }};
+  {%- endfor -%}
+env_power_uncordon: "{{ env_power_uncordon_text | default('', true) | split(';') | map('trim') | select | list }}"
+# tasks/wake.yml: the pods a node's graceful shutdown stopped, as
+# "namespace/name". The kubelet marks each Failed, reason Terminated, with
+# this message (k8s pkg/kubelet/nodeshutdown). Nothing deletes them: a
+# ReplicaSet or an operator creates a new pod beside the old object, and
+# Kubernetes deletes finished pods only past 12500 of them
+# (terminated-pod-gc-threshold). A Job's pods are left: their Job counts
+# them and `mainbus smoke` judges the Job.
+env_power_shutdown_message: Pod was terminated in response to imminent node shutdown.
+env_power_failed_pods: >-
+  {{ env_power_failed_pods_cmd.stdout | from_json
+     if env_power_failed_pods_cmd.rc | default(1) == 0 and env_power_failed_pods_cmd.stdout | default('')
+     else {'items': []} }}
+env_power_shutdown_pods_text: >-
+  {%- for p in env_power_failed_pods['items']
+        if (p.status | default({})).phase | default('') == 'Failed'
+        and (p.status | default({})).reason | default('') == 'Terminated'
+        and (p.status | default({})).message | default('') == env_power_shutdown_message
+        and not (p.metadata.ownerReferences | default([]) | selectattr('kind', 'equalto', 'Job') | list) -%}
+  {{ p.metadata.namespace }}/{{ p.metadata.name }};
+  {%- endfor -%}
+env_power_shutdown_pods: >-
+  {{ env_power_shutdown_pods_text | default('', true) | split(';') | map('trim') | select | list }}
+# <<< stop <<<

@@ -1,0 +1,26 @@
+---
+# Monitoring collector (ADR-0012): Grafana Alloy on every node, writing to the
+# Prometheus of monitoring-metrics and the Loki of monitoring-logs.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: monitoring-collector
+  namespace: flux-system
+spec:
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/monitoring-collector
+  prune: true
+  wait: true
+  timeout: 10m
+  dependsOn:
+    - name: monitoring-metrics
+    - name: monitoring-logs
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

@@ -1,0 +1,33 @@
+---
+# What the ServiceMonitors in this namespace reference: alloy-token (rendered
+# by the chart, helmrelease.yaml extraObjects), the
+# cluster CA, and the CA of the Prometheus Operator's webhook. A
+# ServiceMonitor elsewhere that references a Secret needs a Role of its own.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: alloy-scrape-credentials
+  namespace: mainbus-monitoring
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["alloy-token", "monitoring-admission"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["kube-root-ca.crt"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: alloy-scrape-credentials
+  namespace: mainbus-monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: alloy-scrape-credentials
+subjects:
+  - kind: ServiceAccount
+    name: alloy
+    namespace: mainbus-monitoring

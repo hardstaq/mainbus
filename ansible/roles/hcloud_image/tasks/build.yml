@@ -1,0 +1,184 @@
+---
+# The build (ADR-0038, "Servers, image and first boot"): a temporary server
+# booted into the rescue system, never its image; the release's raw image
+# written to its disk; powered off; a snapshot of its disk with the labels
+# mainbus up finds it by; the server deleted, always, whatever failed.
+- name: A known_hosts file for this run only
+  ansible.builtin.tempfile:
+    state: file
+    suffix: .known_hosts
+  register: hcloud_image_known_hosts
+
+- name: Build on a temporary server, always deleted
+  block:
+    # The two calls that enable rescue run with no_log: Hetzner answers every
+    # enable_rescue with the rescue system's root password, and the server
+    # module returns it in its result, which -v and any result callback
+    # would print. The rescue says the module's own message, which holds no
+    # password (ansible_failed_result is not censored); the server is still
+    # deleted below (always).
+    - name: Create the temporary server and start it into rescue, its root password never shown
+      block:
+        # state created: no start after create, then rescue enabled with the
+        # project's key; the nodes' Firewall in the create call, so it
+        # filters from the first packet. The module enables rescue only
+        # after its create, and with state present that would include the
+        # start.
+        - name: Create the temporary server, off, rescue enabled
+          hetzner.hcloud.server:
+            name: "{{ hcloud_image_server }}"
+            server_type: "{{ hcloud_image_server_type }}"
+            image: "{{ hcloud_image_base }}"
+            location: "{{ hcloud_image_location }}"
+            ssh_keys: ["{{ hcloud_image_ssh_key }}"]
+            firewalls: ["{{ hcloud_image_firewall }}"]
+            enable_ipv4: true
+            enable_ipv6: false
+            labels: "{{ hcloud_image_server_labels }}"
+            rescue_mode: linux64
+            state: created
+          no_log: true
+
+        # rescue_mode and ssh_keys repeated: without them the module
+        # disables rescue before the start and the server boots its image;
+        # with them it enables rescue again only if it is off (the 60
+        # minutes ran out).
+        - name: Start it into the rescue system
+          hetzner.hcloud.server:
+            name: "{{ hcloud_image_server }}"
+            server_type: "{{ hcloud_image_server_type }}"
+            image: "{{ hcloud_image_base }}"
+            location: "{{ hcloud_image_location }}"
+            ssh_keys: ["{{ hcloud_image_ssh_key }}"]
+            firewalls: ["{{ hcloud_image_firewall }}"]
+            enable_ipv4: true
+            enable_ipv6: false
+            labels: "{{ hcloud_image_server_labels }}"
+            rescue_mode: linux64
+            state: started
+          register: hcloud_image_started
+          no_log: true
+      rescue:
+        - name: Stop, saying why the temporary server did not start into rescue
+          ansible.builtin.fail:
+            msg: >-
+              {{ hcloud_image_server }}:
+              {{ ansible_failed_result.msg | default('the create or the start into rescue failed') | trim
+                 | regex_replace('[.]$', '') }}. The temporary server is deleted now.
+
+    - name: Its address
+      ansible.builtin.set_fact:
+        hcloud_image_ip: "{{ hcloud_image_started.hcloud_server.ipv4_address }}"
+        hcloud_image_server_id: "{{ hcloud_image_started.hcloud_server.id }}"
+
+    - name: Wait for the rescue system's SSH
+      ansible.builtin.command:
+        argv: "{{ hcloud_image_ssh_argv + ['true'] }}"
+      register: hcloud_image_ssh_first
+      until: hcloud_image_ssh_first.rc == 0
+      retries: "{{ hcloud_image_ssh_retries }}"
+      delay: "{{ hcloud_image_ssh_delay }}"
+      changed_when: false
+      # Judged below, with a message that says what to check.
+      ignore_errors: true
+
+    # The rescue system may restart its sshd just after the first answer
+    # (defaults/main.yml, hcloud_image_ssh_settle): wait, then ask again.
+    - name: Let the rescue system's SSH settle
+      ansible.builtin.wait_for:
+        timeout: "{{ hcloud_image_ssh_settle | int }}"
+      when: hcloud_image_ssh_first.rc == 0 and hcloud_image_ssh_settle | int > 0
+
+    - name: Check the rescue system's SSH still answers
+      ansible.builtin.command:
+        argv: "{{ hcloud_image_ssh_argv + ['true'] }}"
+      register: hcloud_image_ssh_up
+      until: hcloud_image_ssh_up.rc == 0
+      retries: "{{ hcloud_image_ssh_retries }}"
+      delay: "{{ hcloud_image_ssh_delay }}"
+      changed_when: false
+      when: hcloud_image_ssh_first.rc == 0
+      ignore_errors: true
+
+    # The nodes' Firewall opens 22 only to firewall.operator_sources: an
+    # operator whose address changed since mainbus reserve times out here.
+    - name: Stop unless the rescue system's SSH answered
+      ansible.builtin.assert:
+        that: hcloud_image_ssh_up.rc | default(hcloud_image_ssh_first.rc) == 0
+        fail_msg: >-
+          The rescue system of {{ hcloud_image_server }} ({{ hcloud_image_ip }}) did not answer SSH with
+          {{ mainbus_ssh_key }} in {{ hcloud_image_ssh_retries }} tries:
+          {{ hcloud_image_ssh_up.stderr | default(hcloud_image_ssh_first.stderr) | default('') | trim }}.
+          The Firewall {{ hcloud_image_firewall }} opens 22
+          only to firewall.operator_sources in {{ mainbus_env_file }}: is this machine's public address in it?
+          Change it there, run mainbus reserve -e {{ hcloud_image_env }}, then this again. The temporary server is
+          deleted now.
+        quiet: true
+
+    - name: Write the release's raw image to the disk, from the rescue system
+      ansible.builtin.command:
+        argv: "{{ hcloud_image_ssh_argv + ['bash', '-s'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', 'rescue-image.sh.j2') }}"
+      register: hcloud_image_written
+      timeout: "{{ hcloud_image_script_timeout | int }}"
+      changed_when: true
+      # Sent again only when ssh could not connect (255 and nothing printed):
+      # the script never ran. Any other failure stops here.
+      until: hcloud_image_written.rc != 255 or hcloud_image_written.stdout | length > 0
+      retries: "{{ (hcloud_image_ssh_script_tries | int) - 1 }}"
+      delay: "{{ hcloud_image_ssh_delay }}"
+
+    - name: What the rescue system said
+      ansible.builtin.debug:
+        msg: "{{ hcloud_image_written.stdout_lines + hcloud_image_written.stderr_lines }}"
+
+    # The disk is synced and unmounted: a power off loses nothing.
+    - name: Power it off
+      hetzner.hcloud.server:
+        name: "{{ hcloud_image_server }}"
+        state: stopped
+
+    - name: Snapshot its disk
+      mainbus_hcloud_api:
+        method: POST
+        path: /servers/{{ hcloud_image_server_id }}/actions/create_image
+        body:
+          type: snapshot
+          description: "{{ hcloud_image_description }}"
+          labels: "{{ hcloud_image_snapshot_labels }}"
+        expect: [201]
+      register: hcloud_image_created
+
+    - name: Wait for the snapshot's Action
+      mainbus_hcloud_api:
+        path: /actions/{{ hcloud_image_created.json.action.id }}
+      register: hcloud_image_action_state
+      until: hcloud_image_action_state.json.action.status != 'running'
+      retries: "{{ hcloud_image_poll_retries }}"
+      delay: "{{ hcloud_image_poll_delay }}"
+
+    - name: Stop unless the snapshot's Action succeeded
+      ansible.builtin.assert:
+        that: hcloud_image_action_state.json.action.status == 'success'
+        fail_msg: >-
+          Hetzner's create_image of {{ hcloud_image_server }} ended {{ hcloud_image_action_state.json.action.status }}:
+          {{ hcloud_image_action_state.json.action.error | default('no error') }}
+        quiet: true
+
+    - name: Wait until the snapshot is available
+      mainbus_hcloud_api:
+        path: /images/{{ hcloud_image_created.json.image.id }}
+      register: hcloud_image_new
+      until: hcloud_image_new.json.image.status == 'available'
+      retries: "{{ hcloud_image_poll_retries }}"
+      delay: "{{ hcloud_image_poll_delay }}"
+  always:
+    - name: Delete the temporary server
+      hetzner.hcloud.server:
+        name: "{{ hcloud_image_server }}"
+        state: absent
+
+    - name: Remove the run's known_hosts file
+      ansible.builtin.file:
+        path: "{{ hcloud_image_known_hosts.path }}"
+        state: absent

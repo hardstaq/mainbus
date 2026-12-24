@@ -1,0 +1,331 @@
+---
+# What `mainbus rebuild` judges, from what tasks/ registers through the API
+# (the workstation's kubectl through the VIP, and etcdctl in another
+# server's etcd pod): nothing here needs the node being rebuilt.
+# tests/node_rebuild/judgements.yml checks them on fixtures. Each list of
+# problems is empty when all is well.
+
+node_rebuild_servers: "{{ groups['rke2_servers'] | default([]) }}"
+node_rebuild_others: "{{ node_rebuild_servers | reject('equalto', node_rebuild_node) | list }}"
+
+# kubectl get nodes -o json
+node_rebuild_nodes: "{{ (node_rebuild_nodes_cmd.stdout | default('{\"items\": []}', true) | from_json)['items'] }}"
+# By the condition's type and status only: the API's conditions carry more
+# keys (reason, message, timestamps), so comparing whole dicts matches no
+# node.
+node_rebuild_ready_names: >-
+  {%- set names = [] -%}
+  {%- for n in node_rebuild_nodes -%}
+  {%- if (n.status | default({})).conditions | default([]) | selectattr('type', 'equalto', 'Ready')
+         | selectattr('status', 'equalto', 'True') | list -%}
+  {%- set _ = names.append(n.metadata.name) -%}
+  {%- endif -%}
+  {%- endfor -%}
+  {{ names }}
+node_rebuild_cordoned_names: >-
+  {{ node_rebuild_nodes | selectattr('spec.unschedulable', 'defined') | selectattr('spec.unschedulable')
+     | map(attribute='metadata.name') | list }}
+node_rebuild_node_ready: "{{ node_rebuild_node in node_rebuild_ready_names }}"
+
+# The server every etcd command runs on, and that the new node joins: the
+# first other server that is Ready and not cordoned. Known before etcd is
+# read, so etcd is read on it.
+node_rebuild_peer: >-
+  {{ node_rebuild_others | select('in', node_rebuild_ready_names)
+     | reject('in', node_rebuild_cordoned_names) | first | default('') }}
+
+# etcdctl member list -w json, and endpoint health --cluster -w json. RKE2
+# names a member <node name>-<8 hex digits>.
+node_rebuild_members: >-
+  {{ (node_rebuild_members_cmd.stdout | default('{}', true) | from_json).members | default([]) }}
+node_rebuild_health: "{{ node_rebuild_health_cmd.stdout | default('[]', true) | from_json }}"
+node_rebuild_healthy_endpoints: "{{ node_rebuild_health | selectattr('health') | map(attribute='endpoint') | list }}"
+node_rebuild_member_re: '^{{ node_rebuild_node | regex_escape }}-[0-9a-f]{8}$'
+node_rebuild_node_members: "{{ node_rebuild_members | selectattr('name', 'match', node_rebuild_member_re) | list }}"
+# etcdctl member remove takes the ID in hex; member list prints it decimal.
+node_rebuild_member_id: >-
+  {{ ('%x' | format(node_rebuild_node_members[0].ID | int)) if node_rebuild_node_members else '' }}
+# Other servers that are Ready, not cordoned, and whose etcd member answers.
+node_rebuild_healthy_others: >-
+  {%- set out = [] -%}
+  {%- for s in node_rebuild_others if s in node_rebuild_ready_names and s not in node_rebuild_cordoned_names -%}
+  {%- for m in node_rebuild_members if m.name is match('^' ~ (s | regex_escape) ~ '-[0-9a-f]{8}$')
+        and (m.clientURLs | default([]) | select('in', node_rebuild_healthy_endpoints) | list) -%}
+  {%- set _ = out.append(s) -%}
+  {%- endfor -%}
+  {%- endfor -%}
+  {{ out | unique | list }}
+
+# Longhorn (longhorn.io/v1beta2): Volumes, and Replicas by spec.volumeName
+# and spec.nodeID, read together in one call (kubectl get
+# volumes.longhorn.io,replicas.longhorn.io, each item with its kind), so a
+# volume's state and its replicas are of the same moment, and every wait
+# reads both again: a drain and an eviction change the volumes too (the volumes
+# read before the drain still showed CNPG's attached on
+# the node). node_rebuild_longhorn: is Longhorn installed (tasks/read.yml).
+#
+# A healthy replica is one Longhorn itself would keep as a volume's last
+# copy (longhorn-manager v1.12.1: controller/volume_controller.go,
+# isHealthyAndActiveReplica and isSafeAsLastReplica; datastore/longhorn.go,
+# IsAvailableHealthyReplica; the field comments of
+# k8s/pkg/apis/longhorn/v1beta2/replica.go):
+# - spec.healthyAt set: read/write in an engine since it was created or
+#   last rebuilt. Longhorn clears it before a rebuild, so a replica being
+#   rebuilt (running, write-only, its data incomplete) does not count;
+# - spec.failedAt empty: no engine has dropped it since. Longhorn sets it
+#   when a running replica fails or an engine cannot use it, and keeps the
+#   failed copy until the volume's staleReplicaTimeout;
+# - spec.lastFailedAt, when set, before spec.lastHealthyAt: not a copy
+#   whose failedAt Longhorn cleared to salvage it and that has not been
+#   read/write since (UTC RFC 3339 timestamps, util.Now, so they compare as
+#   strings);
+# - spec.active (an inactive replica is a live migration's second copy),
+#   no metadata.deletionTimestamp, and status.currentState neither error
+#   nor unknown. Stopped is fine: every replica of a detached volume is.
+node_rebuild_longhorn_items: >-
+  {{ (node_rebuild_longhorn_cmd.stdout | default('{"items": []}', true) | from_json)['items']
+     if node_rebuild_longhorn | bool else [] }}
+node_rebuild_volumes: "{{ node_rebuild_longhorn_items | selectattr('kind', 'equalto', 'Volume') | list }}"
+node_rebuild_replicas: "{{ node_rebuild_longhorn_items | selectattr('kind', 'equalto', 'Replica') | list }}"
+node_rebuild_healthy_replicas: >-
+  {%- set out = [] -%}
+  {%- for r in node_rebuild_replicas
+        if r.spec.healthyAt | default('') and not r.spec.failedAt | default('')
+        and (not r.spec.lastFailedAt | default('') or r.spec.lastHealthyAt | default('') > r.spec.lastFailedAt)
+        and r.spec.active | default(true)
+        and not r.metadata.deletionTimestamp | default('')
+        and (r.status | default({})).currentState | default('') not in ['error', 'unknown'] -%}
+  {%- set _ = out.append(r) -%}
+  {%- endfor -%}
+  {{ out }}
+node_rebuild_replicas_on_node: >-
+  {{ node_rebuild_replicas | selectattr('spec.nodeID', 'equalto', node_rebuild_node)
+     | map(attribute='metadata.name') | list }}
+# How many healthy replicas each volume needs outside the node before its VM
+# goes: as many as it wants, or as there are other nodes to hold them.
+# Longhorn rebuilds replicas only of an attached volume (its engine
+# running); offline-replica-rebuilding, which would rebuild detached ones,
+# is off (Longhorn's default, helmrelease.yaml leaves it). A volume that is
+# not attached goes ahead with the healthy replicas it has outside the
+# node, at least one, and the run says so:
+# - on a node that is down, any volume not attached on another node
+#   (status.state and status.currentNodeID: detached, or still attaching on
+#   the node, as a stateful pod left Terminating there keeps it);
+# - on a Ready node, drained, any volume not attached (detached, attaching,
+#   detaching), whether or not the node still holds a healthy replica of it. CNPG's
+#   instance of the node is one: with three instances, required
+#   anti-affinity and the node cordoned it stays Pending until the node is
+#   back, so nothing attaches its volumes for it.
+# Waiting instead for Longhorn to evict the node's replica of such a volume
+# did not end. longhorn-manager v1.12.1 does ask for the attachment
+# (controller/volume_eviction_controller.go: a ticket on the volume's owner
+# while a replica has evictionRequested and every replica has a disk
+# candidate), but the attach completes only once every replica that has
+# not failed runs (volume_controller.go, openVolumeDependentResources,
+# "wait for all potentially healthy replicas become running"). Such
+# volumes can stay attaching with the node's replica stopped, or until
+# about the 30 min staleReplicaTimeout. The copy outside the node is healthy as defined above;
+# the node's copy goes with the node (step 6), and Longhorn rebuilds a
+# second one once the volume is attached again, after the new node joins.
+# The cost: until then that volume has one copy (for CNPG's, the other two
+# instances hold the data as well).
+# A volume attached, on the Ready node or another, keeps the rule of
+# before: it is waited for until it has its replicas outside the node.
+node_rebuild_other_ready: "{{ node_rebuild_ready_names | reject('equalto', node_rebuild_node) | list }}"
+node_rebuild_volume_text: >-
+  {%- for v in node_rebuild_volumes -%}
+  {%- set elsewhere = node_rebuild_healthy_replicas | selectattr('spec.volumeName', 'equalto', v.metadata.name)
+        | rejectattr('spec.nodeID', 'equalto', node_rebuild_node) | list | length -%}
+  {%- set wanted = [v.spec.numberOfReplicas | default(1) | int, node_rebuild_other_ready | length] | min -%}
+  {%- set state = v.status.state | default('') -%}
+  {%- set attached_elsewhere = state == 'attached'
+        and v.status.currentNodeID | default('') not in ['', node_rebuild_node] -%}
+  {%- set unattended = (not attached_elsewhere) if node_rebuild_node not in node_rebuild_ready_names
+        else state != 'attached' -%}
+  {%- set pvc = v.status.kubernetesStatus | default({}) -%}
+  {%- if v.status.robustness | default('') == 'faulted' -%}
+  refuse:Longhorn volume {{ v.metadata.namespace }}/{{ v.metadata.name }} is faulted;
+  {%- elif elsewhere == 0 -%}
+  refuse:Longhorn volume {{ v.metadata.namespace }}/{{ v.metadata.name }}
+  has no healthy replica outside {{ node_rebuild_node }};
+  {%- elif elsewhere < wanted and unattended -%}
+  alone:Longhorn volume {{ v.metadata.namespace }}/{{ v.metadata.name }}
+  {%- if pvc.pvcName | default('') %} (PVC {{ pvc.namespace }}/{{ pvc.pvcName }}){% endif %}
+  goes ahead with {{ elsewhere }} healthy replica{{ '' if elsewhere == 1 else 's' }}
+  outside {{ node_rebuild_node }}, not {{ wanted }}: it is {{ state or 'in no state' }}
+  {%- if v.spec.nodeID | default('') %} on {{ v.spec.nodeID }}{% endif %}, not attached on another node,
+  and Longhorn rebuilds replicas only of an attached volume;
+  {%- elif elsewhere < wanted -%}
+  wait:Longhorn volume {{ v.metadata.namespace }}/{{ v.metadata.name }} has {{ elsewhere }}
+  healthy replica{{ '' if elsewhere == 1 else 's' }} outside {{ node_rebuild_node }}, waiting for {{ wanted }};
+  {%- endif -%}
+  {%- endfor -%}
+node_rebuild_volume_lines: >-
+  {{ node_rebuild_volume_text | default('', true) | split(';') | map('trim') | select | list }}
+node_rebuild_volume_refusals: >-
+  {{ node_rebuild_volume_lines | select('match', '^refuse:') | map('regex_replace', '^refuse:', '') | list }}
+node_rebuild_volume_waits: >-
+  {{ node_rebuild_volume_lines | select('match', '^wait:') | map('regex_replace', '^wait:', '') | list }}
+node_rebuild_volume_alone: >-
+  {{ node_rebuild_volume_lines | select('match', '^alone:') | map('regex_replace', '^alone:', '') | list }}
+# What step 3's wait still waits on, one line said at each poll (tasks/
+# main.yml, through the filter mainbus_say), or nothing once it can go on.
+node_rebuild_volume_wait_line: >-
+  {%- set w = node_rebuild_volume_refusals + node_rebuild_volume_waits -%}
+  {{ ('Waiting on ' ~ w | length ~ ' Longhorn volume' ~ ('' if w | length == 1 else 's') ~ ': '
+      ~ w | map('regex_replace', '^Longhorn volume ', '') | join('; ')) if w else '' }}
+
+node_rebuild_remaining_members: "{{ node_rebuild_members | length - node_rebuild_node_members | length }}"
+# Everything that stops the run before it changes anything. The node itself
+# may be down: that is what a rebuild is for.
+node_rebuild_refusals_text: >-
+  {%- if node_rebuild_node not in node_rebuild_servers -%}
+  {{ node_rebuild_node }} is not a server of environment {{ mainbus_environment }}
+  ({{ node_rebuild_servers | join(', ') }});
+  {%- elif node_rebuild_servers | length < 3 -%}
+  a rebuild needs at least three servers, environment {{ mainbus_environment }} has {{ node_rebuild_servers | length }};
+  {%- else -%}
+  {%- for n in node_rebuild_cordoned_names if n != node_rebuild_node -%}
+  node {{ n }} is cordoned (left by an earlier run?);
+  {%- endfor -%}
+  {%- if node_rebuild_healthy_others | length < 2 -%}
+  only {{ node_rebuild_healthy_others | length }}
+  healthy server{{ '' if node_rebuild_healthy_others | length == 1 else 's' }}
+  would remain besides {{ node_rebuild_node }} ({{ node_rebuild_healthy_others | join(', ') }}), at least 2 are needed;
+  {%- elif node_rebuild_healthy_others | length * 2 <= node_rebuild_remaining_members -%}
+  {{ node_rebuild_healthy_others | length }} healthy of {{ node_rebuild_remaining_members }}
+  remaining etcd members is no quorum;
+  {%- endif -%}
+  {%- for r in node_rebuild_volume_refusals -%}
+  {{ r }};
+  {%- endfor -%}
+  {%- endif -%}
+node_rebuild_refusals: "{{ node_rebuild_refusals_text | default('', true) | split(';') | map('trim') | select | list }}"
+# With the provider's (on Hetzner Cloud, node_rebuild_hcloud_refusals below),
+# what step 1 stops on, in one message.
+node_rebuild_all_refusals: >-
+  {{ node_rebuild_refusals + (node_rebuild_hcloud_refusals if mainbus_provider == 'hcloud' else []) }}
+
+# Engines (a volume's attachment) still on the node.
+node_rebuild_engines_on_node: >-
+  {{ (node_rebuild_engines_cmd.stdout | default('{"items": []}', true) | from_json)['items']
+     | selectattr('spec.nodeID', 'equalto', node_rebuild_node) | map(attribute='metadata.name') | list }}
+
+# nodes.longhorn.io/<node>, or nothing (empty stdout) when there is none.
+node_rebuild_lhnode_json: "{{ node_rebuild_lhnode_cmd.stdout | default('', true) }}"
+node_rebuild_lhnode: "{{ node_rebuild_lhnode_json | from_json if node_rebuild_lhnode_json else {} }}"
+node_rebuild_lhnode_ready: >-
+  {{ node_rebuild_lhnode.status.conditions | default([]) | selectattr('type', 'equalto', 'Ready')
+     | first | default({}) }}
+# Why Longhorn's webhook would still refuse to delete its node (longhorn-
+# manager v1.12.1, webhook/resources/node/validator.go). Replicas and
+# engines on it are handled by tasks/evacuate.yml.
+node_rebuild_lhnode_blockers_text: >-
+  {%- if node_rebuild_lhnode_ready.status | default('') == 'True' -%}
+  Longhorn node {{ node_rebuild_node }} is still Ready;
+  {%- elif node_rebuild_lhnode_ready.reason | default('') not in ['KubernetesNodeGone', 'ManagerPodMissing'] -%}
+  Longhorn node {{ node_rebuild_node }} is not Ready but not gone either
+  ({{ node_rebuild_lhnode_ready.reason | default('no reason') }});
+  {%- endif -%}
+  {%- if node_rebuild_lhnode.spec.allowScheduling | default(false) -%}
+  Longhorn node {{ node_rebuild_node }} still allows scheduling;
+  {%- endif -%}
+node_rebuild_lhnode_blockers: >-
+  {{ node_rebuild_lhnode_blockers_text | default('', true) | split(';') | map('trim') | select | list }}
+
+# Back in service: the node Ready, etcd with one healthy member per server,
+# Longhorn's node for it Ready and schedulable, no volume degraded or
+# faulted. Longhorn moves replicas to the new node when a volume needs
+# them; with fewer replicas than nodes it may not need it at once. Each
+# line says what tasks/back.yml waits on for it: node, etcd or longhorn.
+node_rebuild_back_text: >-
+  {%- if not node_rebuild_node_ready -%}
+  node:node {{ node_rebuild_node }} is not Ready;
+  {%- endif -%}
+  {%- if node_rebuild_members | length != node_rebuild_servers | length -%}
+  etcd:etcd has {{ node_rebuild_members | length }} members, expected {{ node_rebuild_servers | length }};
+  {%- endif -%}
+  {%- for m in node_rebuild_members
+        if not (m.clientURLs | default([]) | select('in', node_rebuild_healthy_endpoints) | list) -%}
+  etcd:etcd member {{ m.name | default(m.ID) }} is not healthy;
+  {%- endfor -%}
+  {%- for m in node_rebuild_members if m.isLearner | default(false) -%}
+  etcd:etcd member {{ m.name | default(m.ID) }} is still a learner;
+  {%- endfor -%}
+  {%- if node_rebuild_longhorn | bool -%}
+  {%- if not node_rebuild_lhnode -%}
+  longhorn:Longhorn has no node {{ node_rebuild_node }} yet;
+  {%- else -%}
+  {%- for t in ['Ready', 'Schedulable'] if not (node_rebuild_lhnode.status.conditions | default([])
+        | selectattr('type', 'equalto', t) | selectattr('status', 'equalto', 'True') | list) -%}
+  longhorn:Longhorn node {{ node_rebuild_node }} is not {{ t }};
+  {%- endfor -%}
+  {%- endif -%}
+  {%- for v in node_rebuild_volumes if v.status.robustness | default('') in ['degraded', 'faulted'] -%}
+  longhorn:Longhorn volume {{ v.metadata.namespace }}/{{ v.metadata.name }} is {{ v.status.robustness }};
+  {%- endfor -%}
+  {%- endif -%}
+node_rebuild_back_lines: "{{ node_rebuild_back_text | default('', true) | split(';') | map('trim') | select | list }}"
+node_rebuild_back_problems: "{{ node_rebuild_back_lines | map('regex_replace', '^[a-z]+:', '') | list }}"
+node_rebuild_back_node_problems: "{{ node_rebuild_back_lines | select('match', '^node:') | list }}"
+node_rebuild_back_etcd_problems: "{{ node_rebuild_back_lines | select('match', '^etcd:') | list }}"
+node_rebuild_back_longhorn_problems: "{{ node_rebuild_back_lines | select('match', '^longhorn:') | list }}"
+
+# On Hetzner Cloud (tasks/hcloud.yml, its check phase keeps them as facts):
+# node_rebuild_server, the node's server (server_info), or none when it is
+# gone (playbooks/rebuild.yml creates it again on its Primary IP);
+# node_rebuild_vpn_holder, the name of the server the VPN Floating IP is
+# assigned to (floating_ip_info), or ''; node_rebuild_servers_info, the
+# environment's servers (server_info by mainbus/env and mainbus/role), read
+# again in the off phase before the run assigns the address itself.
+#
+# The other servers of the environment that run, by name: where the VPN
+# Floating IP can go. The peer the rebuild works through first, since it is
+# Ready in the cluster too.
+node_rebuild_vpn_running: >-
+  {%- set out = [] -%}
+  {%- for s in node_rebuild_servers_info.hcloud_server_info | default([])
+        if s.status | default('') == 'running' and s.name != node_rebuild_node
+           and (s.labels | default({}))['mainbus/env'] | default('') == mainbus_environment -%}
+  {%- set _ = out.append(s.name) -%}
+  {%- endfor -%}
+  {{ out | sort }}
+node_rebuild_vpn_targets: >-
+  {{ ([node_rebuild_peer] if node_rebuild_peer in node_rebuild_vpn_running else [])
+     + node_rebuild_vpn_running | reject('equalto', node_rebuild_peer) | list }}
+# mainbus rebuild's mark on the server, from the node's removal from the
+# cluster until its disk is written again (hcloud_nodes_rebuilding, which
+# its first boot replaces with pending).
+node_rebuild_hcloud_mark: {mainbus/first-boot: rebuild}
+node_rebuild_server_labels: "{{ (node_rebuild_server | default(none, true) or {}).labels | default({}) }}"
+# The project's SSH key as mainbus reserve names it (group_vars,
+# mainbus_hcloud_ssh_key), and the environment's public key it must hold,
+# both compared by type and key (node_rebuild_project_key: ssh_key_info's
+# public_key, kept as a fact).
+node_rebuild_hcloud_ssh_key: "{{ mainbus_hcloud_ssh_key }}"
+node_rebuild_local_key: >-
+  {{ lookup('ansible.builtin.file', mainbus_ssh_key ~ '.pub', errors='ignore') | default('', true) }}
+node_rebuild_key_differs: >-
+  {{ node_rebuild_project_key | default('') | length > 0
+     and (node_rebuild_project_key | default('')).split()[:2] != node_rebuild_local_key.split()[:2] }}
+# What stops the run on Hetzner Cloud before any change.
+node_rebuild_hcloud_refusals: >-
+  {{ (['a server named ' ~ node_rebuild_node ~ ' exists without the labels mainbus/env=' ~ mainbus_environment
+       ~ ' and mainbus/node=' ~ node_rebuild_node ~ ' (another environment' ~ "'" ~ 's, or made by hand):'
+       ~ ' it is neither powered off nor rebuilt']
+      if node_rebuild_server is not none
+         and (node_rebuild_server_labels['mainbus/env'] | default('') != mainbus_environment
+              or node_rebuild_server_labels['mainbus/node'] | default('') != node_rebuild_node)
+      else [])
+     + (['the server ' ~ node_rebuild_node ~ ' is protected against a rebuild in Hetzner: lift its rebuild'
+         ~ ' protection in the console first']
+        if node_rebuild_server is not none and node_rebuild_server.rebuild_protection | default(false) else [])
+     + (['the server ' ~ node_rebuild_node ~ ' holds the VPN Floating IP ' ~ mainbus_hcloud_vpn_floating_ip
+         ~ ' and no other server of environment ' ~ mainbus_environment ~ ' runs to take it']
+        if node_rebuild_vpn_holder == node_rebuild_node and node_rebuild_vpn_targets | length == 0 else [])
+     + (['the project' ~ "'" ~ 's SSH key ' ~ node_rebuild_hcloud_ssh_key ~ ' is not the environment' ~ "'" ~ 's '
+         ~ mainbus_ssh_key ~ '.pub (a new key after a lost one?), and the rescue system would take only that'
+         ~ ' one: delete the SSH key ' ~ node_rebuild_hcloud_ssh_key
+         ~ ' in the Hetzner console, run mainbus reserve -e '
+         ~ mainbus_environment ~ ', which uploads the new one, then mainbus rebuild again']
+        if node_rebuild_key_differs | bool else []) }}

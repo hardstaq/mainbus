@@ -1,0 +1,34 @@
+---
+# Read-only, for the preflight (roles/preflight): the module in check mode
+# says which declared files it would create, or why it could not (a group of
+# which only some files exist), and writes nothing. Sets
+# generated_secrets_problem: empty, or what is missing and how to fix it.
+- name: Plan the missing generated secrets, writing nothing
+  mainbus_generated_secrets:
+    root: "{{ mainbus_data_dir }}"
+    environment: "{{ mainbus_environment }}"
+    secrets: "{{ mainbus_generated_secrets | default([]) }}"
+    sops: "{{ mainbus_bin_dir }}/sops"
+    sops_config: "{{ mainbus_sops_config }}"
+    typed: "{{ mainbus_typed_secrets | default([]) | map(attribute='file') | list }}"
+    required_typed: "{{ generated_secrets_required_typed }}"
+    age_key: "{{ mainbus_age_key }}"
+  check_mode: true
+  register: generated_secrets_plan
+  # The refusal is the judgement below; the module's created list is absent then.
+  failed_when: false
+
+- name: Judge the generated secrets
+  ansible.builtin.set_fact:
+    generated_secrets_problem: >-
+      {{ generated_secrets_plan.msg | default('mainbus_generated_secrets failed')
+         if generated_secrets_plan.created is not defined
+         else ('Generated secrets missing: ' ~ generated_secrets_plan.created | join(', ')
+               ~ '. Run mainbus secrets-init -e ' ~ mainbus_environment
+               ~ ', then commit and push the new files: Flux reads what is pushed.')
+         if generated_secrets_plan.created | default([]) | length > 0
+         else ('Copies of a typed Secret missing: ' ~ generated_secrets_plan.waiting | join(', ')
+               ~ '. Type their source in with mainbus secret-set -e ' ~ mainbus_environment
+               ~ ' (it writes them too), then commit and push.')
+         if generated_secrets_plan.waiting | default([]) | length > 0
+         else '' }}

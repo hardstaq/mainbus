@@ -1,0 +1,218 @@
+---
+# The judgements of the preflight (tasks/main.yml). tests/preflight feeds
+# them stubs.
+
+# Prints "system <name>" for each command not on PATH and "pinned <name>"
+# for each pinned tool not executable in the bin directory ($1).
+preflight_tools_script: >-
+  bin=$1;
+  for t in $2; do command -v -- "$t" >/dev/null 2>&1 || echo "system $t"; done;
+  for t in $3; do [ -x "$bin/$t" ] || echo "pinned $t"; done
+
+# In the environment's data root ($1, mainbus_data_dir): exit 3 if the
+# commit $2 is not in this checkout; otherwise "<file> <blob in $2 or -> <blob on disk or ->" per file.
+preflight_pushed_script: >-
+  cd "$1" || exit 2; sha=$2; shift 2;
+  git cat-file -e "$sha^{commit}" 2>/dev/null || exit 3;
+  for f; do
+  r=$(git rev-parse --verify --quiet "$sha:$f") || r=-;
+  l=-; if [ -f "$f" ]; then l=$(git hash-object -- "$f"); fi;
+  printf '%s %s %s\n' "$f" "$r" "$l";
+  done
+
+# The environment's secrets, relative to its data root: the generated ones
+# and the typed ones (environments/<env>/inventory/group_vars/hypervisor).
+preflight_secrets_dir: clusters/{{ mainbus_environment }}/secrets/
+preflight_generated_files: >-
+  {{ mainbus_generated_secrets | default([]) | map(attribute='file')
+     | map('regex_replace', '^', preflight_secrets_dir) | list }}
+preflight_typed_files: >-
+  {{ mainbus_typed_secrets | default([]) | map(attribute='file')
+     | map('regex_replace', '^', preflight_secrets_dir) | list }}
+preflight_secret_files: "{{ preflight_generated_files + preflight_typed_files }}"
+
+preflight_missing_system: >-
+  {{ preflight_tools.stdout_lines | default([]) | select('match', '^system ')
+     | map('regex_replace', '^system ', '') | list }}
+preflight_missing_pinned: >-
+  {{ preflight_tools.stdout_lines | default([]) | select('match', '^pinned ')
+     | map('regex_replace', '^pinned ', '') | list }}
+preflight_docker_ok: "{{ preflight_docker.rc | default(0) == 0 }}"
+preflight_missing_typed: >-
+  {{ preflight_typed.results | default([]) | rejectattr('stat', 'undefined')
+     | rejectattr('stat.exists') | map(attribute='item') | list }}
+preflight_registry_ok: "{{ preflight_registry.rc | default(0) == 0 }}"
+preflight_no_deploy_key: >-
+  {{ 'flux' in preflight_checks and not preflight_deploy_key.stat.exists | default(true) }}
+preflight_no_code_key: >-
+  {{ 'flux' in preflight_checks and not preflight_code_key.stat.exists | default(true) }}
+# Rows of the check of what is pushed: absent from the commit Flux reads, or
+# there with other content than on disk.
+preflight_pushed_unknown: "{{ preflight_pushed.rc | default(0) == 3 }}"
+preflight_not_pushed: >-
+  {{ preflight_pushed.stdout_lines | default([]) | select('match', '^\S+ - [0-9a-f]+$')
+     | map('regex_replace', ' .*$', '') | list }}
+preflight_pushed_differs: >-
+  {{ preflight_pushed.stdout_lines | default([]) | select('match', '^\S+ ([0-9a-f]+) (?!\1$)[0-9a-f]+$')
+     | map('regex_replace', ' .*$', '') | list }}
+preflight_flux_at: >-
+  {{ mainbus_flux_sync.ref }} at {{ (flux_access_remote_sha | default(''))[:12] }} on {{ mainbus_flux_sync.url }}
+preflight_kubeconfig_exists: "{{ preflight_kubeconfig.stat.exists | default(false) }}"
+preflight_cluster_answers: "{{ preflight_api.rc | default(1) == 0 }}"
+
+# flannel's backend in the running cluster (net-conf.json's Backend.Type, in
+# lower case), empty when it could not be read (defaults/main.yml,
+# preflight_pod_network_change, lets a run change it anyway).
+preflight_pod_network_running: >-
+  {{ (((preflight_pod_network.stdout | from_json).data['net-conf.json'] | from_json).Backend.Type
+      | default('') | lower)
+     if preflight_pod_network.rc | default(1) == 0
+        and (preflight_pod_network.stdout | default('') | trim) is match('^[{]')
+     else '' }}
+
+# Which checks of other roles ran in this preflight: only their
+# judgements count, never a fact an earlier run left.
+preflight_ran_hypervisor: "{{ 'workstation' in preflight_checks and mainbus_env.libvirt is defined }}"
+preflight_ran_running: "{{ 'running' in preflight_checks and mainbus_env.libvirt is defined }}"
+preflight_ran_db: "{{ 'running' in preflight_checks }}"
+preflight_ran_secrets: "{{ 'secrets' in preflight_checks }}"
+# flux_access reads each source whose deploy key exists: a missing code key
+# is reported (preflight_no_code_key) and the environment's source is still
+# read, and the other way round.
+preflight_flux_sources_keyed: >-
+  {{ mainbus_flux_sources | selectattr('name', 'in',
+       (['flux-system'] if preflight_deploy_key.stat.exists | default(false) else [])
+       + (['mainbus-code'] if preflight_code_key.stat.exists | default(false) else []))
+     | list }}
+preflight_ran_flux_access: >-
+  {{ 'flux' in preflight_checks and preflight_flux_sources_keyed | length > 0 }}
+preflight_ran_hcloud: "{{ 'hcloud' in preflight_checks and mainbus_provider == 'hcloud' }}"
+preflight_ran_aws: "{{ 'aws' in preflight_checks and mainbus_provider == 'aws' }}"
+# The buckets are read with the two keys, so only once they exist: a
+# missing one is the secrets group's problem (typed secrets missing).
+preflight_ran_objectstore: >-
+  {{ 'objectstore' in preflight_checks and mainbus_provider == 'hcloud'
+     and (mainbus_data_dir ~ '/' ~ preflight_secrets_dir ~ 'backup/backup-store.sops.yaml') is file
+     and (mainbus_data_dir ~ '/' ~ preflight_secrets_dir ~ 'monitoring/logs-store.sops.yaml') is file
+     and (mainbus_bin_dir ~ '/sops') is file }}
+# On aws the buckets are read with the operator's cluster_write and
+# backup_write keys, which bin/mainbus hands the run, and the typed keys'
+# identities asked when their files exist (roles/aws_buckets, tasks/check.yml).
+preflight_ran_objectstore_aws: "{{ 'objectstore' in preflight_checks and mainbus_provider == 'aws' }}"
+
+# Every problem, each with its fix, in the order a run would meet them;
+# a role's judgement is empty when it found nothing.
+preflight_problems: >-
+  {{ (([hypervisor_check_problem] if preflight_ran_hypervisor | bool else [])
+     + (['Commands missing on the workstation: ' ~ preflight_missing_system | join(', ')
+         ~ ". Install them with the distribution's packages (scripts/prepare-workstation.sh brings"
+         ~ ' the libvirt side).'] if preflight_missing_system | length > 0 else [])
+     + (['Pinned tools missing in ' ~ mainbus_bin_dir ~ ': ' ~ preflight_missing_pinned | join(', ')
+         ~ '. Run mainbus tools (mainbus secrets-init installs them too).']
+        if preflight_missing_pinned | length > 0 else [])
+     + (['docker with buildx does not answer (docker buildx version, docker version). mainbus up builds'
+         ~ " MainBus's image with it (mainbus image-oci): install docker and its buildx plugin, start the"
+         ~ ' daemon, and make sure this user may use it.'] if not preflight_docker_ok | bool else [])
+     + (mainbus_env_problems if 'environment' in preflight_checks else [])
+     + (mainbus_env_cross_problems if 'environment' in preflight_checks else [])
+     + (mainbus_maintenance_window.problems if 'window' in preflight_checks else [])
+     + ([env_power_up_problem] if preflight_ran_running | bool else [])
+     + ([env_power_up_hibernated_problem] if preflight_ran_db | bool else [])
+     + ([env_secrets_records_problem, env_secrets_age_problem] if preflight_ran_secrets | bool else [])
+     + (['No age key for ' ~ mainbus_environment ~ ' yet: .sops.yaml still has '
+         ~ 'PLACEHOLDER_AGE_RECIPIENT_' ~ mainbus_environment ~ '. Run mainbus secrets-init -e ' ~ mainbus_environment
+         ~ ', back up ' ~ mainbus_age_key ~ ' outside this machine, then commit .sops.yaml and the'
+         ~ ' new *.sops.yaml files and push.']
+        if preflight_ran_secrets | bool and env_secrets_age_new | bool else [])
+     + ([generated_secrets_problem] if preflight_ran_secrets | bool else [])
+     + (['Typed secrets missing: ' ~ preflight_missing_typed | join(', ') ~ '. Write each with'
+         ~ ' mainbus secret-set -e ' ~ mainbus_environment ~ ' --file <file>'
+         ~ ' (https://docs.hardstaq.com/mainbus/secrets.html), then commit'
+         ~ ' and push.'] if preflight_missing_typed | length > 0 else [])
+     + (['Cannot decrypt ' ~ mainbus_registry_secret_file ~ ' with ' ~ mainbus_age_key ~ ' (sops said: '
+         ~ preflight_registry.stderr | default('') | trim ~ '). The nodes pull and mainbus up pushes'
+         ~ " MainBus's image with this account: restore the file from Git"
+         ~ ' (https://docs.hardstaq.com/mainbus/secrets.html).']
+        if not preflight_registry_ok | bool else [])
+     + (hcloud_nodes_check_problems | default([]) if preflight_ran_hcloud | bool else [])
+     + (aws_nodes_check_problems | default([]) if preflight_ran_aws | bool else [])
+     + (object_store_check_problems | default([]) if preflight_ran_objectstore | bool else [])
+     + (aws_buckets_check_problems | default([]) if preflight_ran_objectstore_aws | bool else [])
+     + (['No Flux deploy key at ' ~ mainbus_flux_deploy_key ~ '. Run mainbus secrets-init -e '
+         ~ mainbus_environment ~ ', then allow it on the repository, read-only: '
+         ~ mainbus_flux_sync.deploy_key_hint] if preflight_no_deploy_key | bool else [])
+     + (['No Flux code key at ' ~ mainbus_flux_code_key ~ ' (ADR-0040: the code has its own'
+         ~ ' deploy key). Run mainbus secrets-init -e ' ~ mainbus_environment ~ ', then allow it on the code'
+         ~ ' repository, read-only: ' ~ mainbus_code.deploy_key_hint] if preflight_no_code_key | bool else [])
+     + ([flux_access_problem] if preflight_ran_flux_access | bool else [])
+     + (['Not in what Flux reads (' ~ preflight_flux_at ~ '): ' ~ preflight_not_pushed | join(', ')
+         ~ '. Commit and push them: Flux applies what is pushed, not the local checkout.']
+        if preflight_not_pushed | length > 0 else [])
+     + (['No kubeconfig at ' ~ mainbus_kubeconfig ~ ". mainbus up writes it once the cluster runs; without"
+         ~ ' it mainbus ' ~ preflight_command ~ ' cannot reach the cluster.']
+        if 'kubeconfig' in preflight_checks and not preflight_kubeconfig_exists | bool else [])
+     + (['The cluster does not answer through ' ~ mainbus_kubeconfig ~ ' within '
+         ~ preflight_timeout ~ ' s (' ~ preflight_api.stderr | default('no answer') | trim
+         ~ '). mainbus ' ~ preflight_command ~ ' works through the API: bring it up first'
+         ~ ' (mainbus start if it is stopped).']
+        if 'cluster' in preflight_checks and preflight_cluster_required | bool
+           and preflight_kubeconfig_exists | bool and not preflight_cluster_answers | bool else [])
+     + ([mainbus_ca_old_certificate_problem] if preflight_cluster_answers | bool else [])
+     + (['The running cluster carries pod traffic over ' ~ preflight_pod_network_running ~ ', but '
+         ~ mainbus_env_file ~ ' asks for ' ~ mainbus_pod_network_backend ~ ' (network.encrypt_pod_traffic: '
+         ~ mainbus_pod_traffic_encryption | string | lower ~ '). Changing it on a running cluster cuts pods'
+         ~ ' on different nodes off from each other until every node has it: set it back, or plan the'
+         ~ ' outage and run with -e preflight_pod_network_change=true'
+         ~ ' (https://docs.hardstaq.com/mainbus/node-firewall.html#pod-traffic-encryption).']
+        if preflight_pod_network_running | length > 0
+           and preflight_pod_network_running != mainbus_pod_network_backend
+           and not preflight_pod_network_change | bool else []))
+    | select | list }}
+
+preflight_message: >-
+  {{ (['mainbus ' ~ preflight_command ~ ' ' ~ mainbus_environment ~ ': the preflight found '
+       ~ preflight_problems | length ~ ' problem' ~ ('' if preflight_problems | length == 1 else 's')
+       ~ '. Nothing was changed. Fix ' ~ ('it' if preflight_problems | length == 1 else 'each')
+       ~ ' and run again:']
+      + preflight_problems | map('regex_replace', '^', '- ') | list) | join(preflight_newline) }}
+
+# A line break, from a double-quoted YAML string: Jinja would take '\n' in a
+# folded scalar as a backslash and an n.
+preflight_newline: "\n"
+
+# Node VMs created before every node got a disk for container images
+# (libvirt_vm, the <node>-images.qcow2 volume in its domain), from the
+# domains the running group read (env_teardown targets). mainbus up keeps them
+# as they are (node_base, legacy); mainbus rebuild moves each onto one. The
+# node a rebuild works on is not named: it gets its disk in this run.
+preflight_nodes_without_images_disk: >-
+  {{ env_teardown_xml.results | default([])
+     | selectattr('item', 'in', env_teardown_targets | default([]))
+     | rejectattr('item', 'equalto', mainbus_rebuild_node | default(''))
+     | rejectattr('stdout', 'search', "volume='[^']*-images[.]qcow2'")
+     | map(attribute='item') | list
+     if preflight_ran_running | bool else [] }}
+
+# What it could not check, and what environment.yml chose that it says on
+# every run (mainbus_env_warnings), without stopping the run.
+preflight_warnings: >-
+  {{ (['The cluster does not answer yet (a new environment, or it is down): its own checks are'
+       ~ ' skipped.']
+      if 'cluster' in preflight_checks and not preflight_cluster_required | bool
+         and preflight_kubeconfig_exists | bool and not preflight_cluster_answers | bool else [])
+     + (['The remote ' ~ preflight_flux_at ~ ' is a commit this checkout does not have: git fetch,'
+         ~ ' so the preflight can check that the secrets are pushed.']
+        if preflight_pushed_unknown | bool else [])
+     + (['Pushed with other content than on disk: ' ~ preflight_pushed_differs | join(', ')
+         ~ '. Flux applies the pushed version until you push this one.']
+        if preflight_pushed_differs | length > 0 else [])
+     + ([preflight_nodes_without_images_disk | join(', ')
+         ~ (' keeps its' if preflight_nodes_without_images_disk | length == 1 else ' keep their')
+         ~ ' container images on /, next to etcd (created before every node got an images disk);'
+         ~ ' mainbus up leaves that as it is. Move each'
+         ~ ' with mainbus rebuild --node <node>, one at a time, waiting for the cluster to be healthy in'
+         ~ ' between (https://docs.hardstaq.com/mainbus/maintenance.html#rebuild-a-node).']
+        if preflight_nodes_without_images_disk | length > 0 else [])
+     + (mainbus_env_warnings if 'environment' in preflight_checks else [])
+     + (mainbus_env_registry.warnings if 'environment' in preflight_checks else [])
+     + (mainbus_maintenance_window.warnings if 'window' in preflight_checks else []) }}

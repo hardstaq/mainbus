@@ -1,0 +1,143 @@
+---
+# mainbus down and mainbus purge on Hetzner Cloud (ADR-0038, "What the make
+# targets mean on hcloud"; https://docs.hardstaq.com/mainbus/hcloud.html#mainbus-down-and-mainbus-purge).
+# down deletes the environment's servers and Volumes and keeps the rest
+# (the addresses, the Load Balancer, the Network, the Firewall, the
+# placement group, the SSH key, the snapshot), so DNS records and VPN peers
+# survive and mainbus up brings the servers back. purge then deletes mainbus
+# reserve's objects, every address and the snapshot, and .secrets as on
+# libvirt. Neither touches the backup bucket: it is in the backup project,
+# which this run's token cannot reach (ADR-0038, "Projects and tokens"). Only
+# purge with -e mainbus_purge_logs_bucket=true (mainbus purge --logs-bucket)
+# also empties and deletes the environment's own logs bucket, with the
+# logs-store key and no Hetzner token (roles/object_store, tasks/logs_bucket_delete.yml),
+# once the servers are gone and before anything else is deleted: a failure
+# there leaves the addresses, the snapshot and .secrets as they were, and the
+# command can be run again. The option is read from the variable where it is
+# acted on, and bin/mainbus states it (true or false) on every run, so a
+# group_vars or inventory entry cannot supply it (defaults/main.yml).
+#
+# Every call goes through a hetzner.hcloud module (the snapshot's through
+# the role's mainbus_hcloud_snapshot, on the same client), which reads the
+# token from HCLOUD_TOKEN: no task carries it.
+- name: Stop unless the typed code was typed back
+  ansible.builtin.assert:
+    that: hcloud_teardown_confirmed | bool
+    fail_msg: >-
+      mainbus down and mainbus purge delete the environment's servers and Volumes, and lift their delete
+      protection first: run them as mainbus down -e {{ hcloud_teardown_env }} (or mainbus purge), which asks
+      for a typed code and then passes mainbus_down_confirmed. Nothing was called.
+    quiet: true
+
+- name: Stop unless the logs bucket goes with a purge
+  ansible.builtin.assert:
+    that: hcloud_teardown_purge or not (mainbus_purge_logs_bucket | default(false) | bool)
+    fail_msg: >-
+      mainbus_purge_logs_bucket only goes with mainbus_purge: the logs bucket is deleted by mainbus purge -e
+      {{ hcloud_teardown_env }} --logs-bucket. Nothing was called.
+    quiet: true
+
+- name: Stop without a token
+  ansible.builtin.assert:
+    that: lookup('ansible.builtin.env', 'HCLOUD_TOKEN') | length > 0
+    fail_msg: >-
+      No Hetzner API token: HCLOUD_TOKEN is empty. Run mainbus down -e {{ hcloud_teardown_env }} (or mainbus
+      purge), which decrypts the cluster project's Write token
+      (https://docs.hardstaq.com/mainbus/hcloud.html#how-a-run-gets-the-token).
+    quiet: true
+
+- name: Stop unless the token goes over https (http only to a stub on loopback)
+  ansible.builtin.assert:
+    that: >-
+      hcloud_teardown_endpoint is match('https://')
+      or hcloud_teardown_endpoint is match('http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/')
+    fail_msg: >-
+      hcloud_teardown_endpoint must be https://, or http:// to a loopback address.
+      Found: {{ hcloud_teardown_endpoint }}
+    quiet: true
+
+- name: Stop unless mainbus reserve's absent, which purge runs, would take the environment
+  ansible.builtin.assert:
+    that: hcloud_teardown_purge_problems | length == 0
+    fail_msg: >-
+      mainbus purge deletes mainbus reserve's objects with mainbus reserve's own absent, which refuses this
+      environment: {{ hcloud_teardown_purge_problems | join(' ') }} Nothing was called.
+    quiet: true
+
+- name: The environment, every module on hcloud_teardown_endpoint
+  module_defaults:
+    group/hetzner.hcloud.all:
+      api_endpoint: "{{ hcloud_teardown_endpoint }}"
+  block:
+    # GETs only, before anything changes.
+    - name: List every server of the project
+      hetzner.hcloud.server_info: {}
+      register: hcloud_teardown_server_info
+
+    - name: List the environment's Volumes
+      hetzner.hcloud.volume_info:
+        label_selector: "{{ hcloud_teardown_selector }}"
+      register: hcloud_teardown_volume_info
+
+    - name: List the environment's snapshots
+      hetzner.hcloud.image_info:
+        type: snapshot
+        label_selector: "{{ hcloud_teardown_selector }}"
+      register: hcloud_teardown_snapshot_info
+      when: hcloud_teardown_purge
+
+    - name: Refuse a server of another environment or made by hand, and servers still present for the logs bucket
+      ansible.builtin.assert:
+        that: hcloud_teardown_refusals | length == 0
+        fail_msg: "{{ hcloud_teardown_refusals | join(' ') }}"
+        quiet: true
+
+    - name: Show what will be removed
+      ansible.builtin.debug:
+        msg: >-
+          Removing servers: {{ hcloud_teardown_target_servers | map(attribute='name') | join(', ') or 'none' }}
+          {{- (' (not in the inventory: ' ~ hcloud_teardown_unlisted_servers | join(', ') ~ ')')
+              if hcloud_teardown_unlisted_servers else '' }};
+          Volumes: {{ hcloud_teardown_target_volumes | map(attribute='name') | join(', ') or 'none' }}
+          {%- if hcloud_teardown_purge %}; snapshots: {{ hcloud_teardown_target_snapshots
+          | map(attribute='id') | join(', ') or 'none' }}; then mainbus reserve's objects and every address{% endif %}
+          {{- '; the logs bucket first' if mainbus_purge_logs_bucket | default(false) | bool else '' }}.
+
+    # First, with no Hetzner write before it (only the GET listings above): a
+    # failure leaves everything as it was, and the age key its sops file needs
+    # is deleted only later. The role's delete file takes no mode from a
+    # variable, and refuses unless the listing above found no server.
+    - name: Empty and delete the logs bucket, with logs-store only
+      ansible.builtin.include_role:
+        name: object_store
+        tasks_from: logs_bucket_delete
+      when: mainbus_purge_logs_bucket | default(false) | bool
+
+    - name: Stop unless the logs bucket is deleted or was absent, before anything else goes
+      ansible.builtin.assert:
+        that: object_store_logs_state is defined and object_store_logs_state.state in ['deleted', 'absent']
+        fail_msg: >-
+          The logs bucket was not reported deleted or absent: nothing else of the environment was changed.
+          Run the command again.
+        quiet: true
+      when: mainbus_purge_logs_bucket | default(false) | bool
+
+    - name: Delete the servers and Volumes
+      ansible.builtin.include_tasks: down.yml
+
+    - name: Delete mainbus reserve's objects, every address and the snapshot
+      ansible.builtin.include_tasks: purge.yml
+      when: hcloud_teardown_purge
+
+# The servers are gone: the next mainbus up's have new host keys behind the
+# same Primary IPs, which a kept known_hosts would refuse.
+- name: Forget the environment's host keys
+  ansible.builtin.file:
+    path: "{{ mainbus_known_hosts }}"
+    state: absent
+
+- name: Remove the generated secrets, but the age key and the root CA
+  ansible.builtin.include_role:
+    name: env_teardown
+    tasks_from: secrets
+  when: hcloud_teardown_purge

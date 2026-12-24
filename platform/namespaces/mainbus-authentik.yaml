@@ -1,0 +1,7 @@
+---
+# authentik (ADR-0008). Holds no volume: authentik keeps everything in
+# the platform database, and its Secrets are in Git, so the namespace can be pruned.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mainbus-authentik

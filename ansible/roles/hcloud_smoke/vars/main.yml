@@ -1,0 +1,31 @@
+---
+hcloud_smoke_env: "{{ mainbus_environment }}"
+hcloud_smoke_cfg: "{{ mainbus_env.hcloud | default({}) }}"
+# ADR-0038: Germany or Helsinki, never another location.
+hcloud_smoke_locations: [fsn1, nbg1, hel1]
+hcloud_smoke_max_hourly: "{{ hcloud_smoke_cfg.smoke.max_hourly_eur | default(0.05) }}"
+# Deleted in this order: a server holds its Primary IP, Firewall and
+# Network until it is gone.
+hcloud_smoke_kinds: [servers, primary_ips, firewalls, networks, ssh_keys]
+# hcloud_smoke_run is set once per run (tasks/smoke.yml).
+hcloud_smoke_name: mainbus-{{ hcloud_smoke_env }}-smoke-{{ hcloud_smoke_run }}
+hcloud_smoke_labels:
+  mainbus/env: "{{ hcloud_smoke_env }}"
+  mainbus/smoke: "{{ hcloud_smoke_run }}"
+hcloud_smoke_ssh_argv:
+  - "{{ hcloud_smoke_ssh }}"
+  - -F
+  - /dev/null
+  - -i
+  - "{{ mainbus_ssh_key }}"
+  - -o
+  - IdentitiesOnly=yes
+  - -o
+  - BatchMode=yes
+  - -o
+  - UserKnownHostsFile={{ hcloud_smoke_known_hosts.path }}
+  - -o
+  - StrictHostKeyChecking=accept-new
+  - -o
+  - ConnectTimeout=5
+  - root@{{ hcloud_smoke_ip }}

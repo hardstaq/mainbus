@@ -1,0 +1,11 @@
+---
+# Inputs this role reads from the inventory group_vars (ansible/inventory/group_vars/all.yml), not defined here:
+# mainbus_kubeconfig (where the file is written on the workstation), mainbus_api_endpoint (the address the written
+# kubeconfig points at), mainbus_environment (names the cluster, user and context mainbus-<env>) and
+# mainbus_rke2_kubectl_vip (the kubectl command that lists the nodes through the API endpoint).
+
+# The admin kubeconfig RKE2 writes on a server.
+kubeconfig_source: /etc/rancher/rke2/rke2.yaml
+
+# The server the kubeconfig is read from and that lists the nodes: the first of the inventory group rke2_servers.
+kubeconfig_server: "{{ groups['rke2_servers'] | first }}"

@@ -1,0 +1,11 @@
+---
+# One node, aws_nodes_node, by its action (vars/main.yml, aws_nodes_plan):
+# create and resume go through its first boot, keep only converges a node
+# and starts it if it is stopped.
+- name: The first boot of {{ aws_nodes_node }}
+  ansible.builtin.include_tasks: first_boot.yml
+  when: aws_nodes_actions[aws_nodes_node] in ['create', 'resume']
+
+- name: Converge a running node ({{ aws_nodes_node }})
+  ansible.builtin.include_tasks: keep.yml
+  when: aws_nodes_actions[aws_nodes_node] == 'keep'

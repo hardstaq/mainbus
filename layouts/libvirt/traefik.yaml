@@ -1,0 +1,45 @@
+---
+# Networking ingress: values for the Traefik that RKE2 installs. Ready only
+# once Traefik runs and kube-vip has announced its address, which proves the
+# LoadBalancer path end to end. Ingresses depend on mainbus-ca, not on this.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: traefik
+  namespace: flux-system
+spec:
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/traefik
+  prune: true
+  # No `wait: true`: Flux then ignores healthChecks, and the objects to check
+  # (RKE2's Traefik DaemonSet and Service) are not in this Kustomization's
+  # inventory, so only explicit healthChecks can wait for them.
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment
+  healthChecks:
+    - apiVersion: apps/v1
+      kind: DaemonSet
+      name: rke2-traefik
+      namespace: kube-system
+    - apiVersion: v1
+      kind: Service
+      name: rke2-traefik
+      namespace: kube-system
+  healthCheckExprs:
+    # Without this a LoadBalancer Service counts as ready once it has a
+    # ClusterIP; wait for kube-vip to publish the address instead. The
+    # address is substituted when the Kustomization platform applies this
+    # file (layouts/README.md), not by this Kustomization's postBuild.
+    - apiVersion: v1
+      kind: Service
+      current: >-
+        has(status.loadBalancer.ingress) &&
+        status.loadBalancer.ingress.exists(i, has(i.ip) && i.ip == '${ingress_ip}')

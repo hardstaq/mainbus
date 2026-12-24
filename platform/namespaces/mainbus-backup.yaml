@@ -1,0 +1,8 @@
+---
+# Backups (ADR-0031): the encrypting gateway to the backup object store.
+# Here so backup-secrets (the store's key and the encryption keys) can
+# land before the gateway starts. Holds no data.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mainbus-backup

@@ -1,0 +1,9 @@
+# Managed by MainBus (node_base, tasks/recovery.yml). Changes here are
+# overwritten.
+#
+# systemd feeds the hardware watchdog every half interval; a PID 1 that
+# stops for the whole interval gets the node reset by it (libvirt: the
+# domain's itco watchdog, action reset). 0 leaves it unarmed: node_recovery
+# off in environment.yml (https://docs.hardstaq.com/mainbus/maintenance.html#a-node-cut-off-from-the-network).
+[Manager]
+RuntimeWatchdogSec={{ mainbus_node_recovery_watchdog_secs if node_base_recovery | bool else 0 }}

@@ -1,0 +1,32 @@
+---
+# What the role sends and how it reads the answers (wg-portal v2.3.1, REST
+# API v1: the swagger.yaml of its REST API documentation and
+# internal/app/api/v1/models in its source). tests/vpn_operator_peer runs the
+# role against a stub that answers the same way.
+
+# files/api.sh, run in the pod by `bash -c`.
+vpn_operator_peer_api_script: "{{ lookup('ansible.builtin.file', 'api.sh') }}"
+vpn_operator_peer_exec: >-
+  {{ vpn_operator_peer_kubectl }} -n {{ vpn_operator_peer_namespace }}
+  exec -i deploy/wg-portal -c wg-portal -- bash -c {{ vpn_operator_peer_api_script | quote }} api
+
+# The answer of the last call (tasks/api.yml): status on the last line, the
+# body before it.
+vpn_operator_peer_status: "{{ vpn_operator_peer_api.stdout.splitlines() | last | default('0') | int }}"
+vpn_operator_peer_body: "{{ vpn_operator_peer_api.stdout.rpartition('\n')[0] }}"
+
+# The server interface's settings this role owns. Everything else (keys,
+# addresses, the peers' network) is what wg-portal prepared
+# (GET /interface/prepare, from advanced.start_cidr_v4 in its config.yaml).
+vpn_operator_peer_interface_settings:
+  DisplayName: MainBus VPN
+  Mode: server
+  ListenPort: "{{ vpn_operator_peer_listen_port | int }}"
+  Mtu: "{{ vpn_operator_peer_mtu | int }}"
+  # vpn_operator_peer_dns once the resolver serves (tasks/interface.yml).
+  PeerDefDns: "{{ vpn_operator_peer_dns_effective }}"
+  PeerDefDnsSearch: "{{ vpn_operator_peer_dns_search }}"
+  PeerDefEndpoint: "{{ vpn_operator_peer_endpoint }}"
+  PeerDefAllowedIPs: "{{ vpn_operator_peer_allowed_ips }}"
+  PeerDefMtu: "{{ vpn_operator_peer_mtu | int }}"
+  PeerDefPersistentKeepalive: "{{ vpn_operator_peer_keepalive | int }}"

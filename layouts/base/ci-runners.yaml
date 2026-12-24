@@ -1,0 +1,50 @@
+---
+# The CI runners (platform/ci-runners): the spawner, the cache
+# server and mainbus-ci's quota, policies and boundary. Needs:
+# - its secrets (the account mainbus-ci's password, the cache's secret);
+# - forgejo-certificate, for the Secret ci-runners-tls whose ca.crt its pods
+#   trust git.<domain> with;
+# - forgejo-customer-objects, which creates the account mainbus-ci and the
+#   registry account its images are pulled with;
+# - customer-policy, for the PriorityClass mainbus-customer every pod here
+#   names;
+# - calico-tiers, for its ClusterNetworkPolicy of tier Admin;
+# - longhorn, for the cache's volume (longhorn-nobackup);
+# - traefik, for git.<domain>.
+#
+# Its images come from the installation's own Forgejo registry, pushed by
+# `mainbus up` after Forgejo (platform/mainbus-ui/README.md, "Image"): until
+# then its pods wait in ImagePullBackOff and this Kustomization retries;
+# nothing depends on it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: ci-runners
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: ci-runners-secrets
+    - name: forgejo-certificate
+    - name: forgejo-customer-objects
+    - name: customer-policy
+    - name: calico-tiers
+    - name: longhorn
+    - name: traefik
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/ci-runners
+  prune: true
+  # Ready once the spawner and the cache server are; their images may not
+  # be pushed yet on a first install, so the timeout is the retry's.
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml): the
+    # cap and quota (ci_runners), the images, the Forgejo host.
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

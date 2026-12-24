@@ -1,0 +1,44 @@
+---
+# A pool of that name in another directory is not this environment's, and
+# defining it again would point it here (tasks/owner.yml).
+- name: Read the pool and check it is this environment's
+  ansible.builtin.include_tasks: owner.yml
+
+- name: Define the storage pool {{ mainbus_pool.name }}
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ mainbus_pool.name }}"
+    command: define
+    xml: "{{ lookup('ansible.builtin.template', 'pool.xml.j2') }}"
+
+- name: Read the state of the pool
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ mainbus_pool.name }}"
+    command: status
+  register: libvirt_pool_status
+  changed_when: false
+
+# libvirt refuses to build an active pool ("already active"), so this only
+# runs while the pool is inactive: the first up, or after a workstation
+# reboot (the pool is not autostarted). An active directory pool already has
+# its directory. Building an existing directory is harmless.
+- name: Build the pool directory
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ mainbus_pool.name }}"
+    command: build
+  when: libvirt_pool_status.status != 'active'
+  changed_when: false
+
+- name: Start the pool
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ mainbus_pool.name }}"
+    state: active
+
+- name: Keep the pool off autostart
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ mainbus_pool.name }}"
+    autostart: false

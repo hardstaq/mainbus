@@ -1,0 +1,18 @@
+---
+# Monitoring collector (ADR-0012): Grafana Alloy on every node. The namespace
+# comes from platform/namespaces/mainbus-monitoring.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - helmrepository.yaml
+  - rbac.yaml
+  - helmrelease.yaml
+configMapGenerator:
+  - name: alloy-config
+    namespace: mainbus-monitoring
+    files:
+      - config.alloy
+    options:
+      # Referenced by name from the HelmRelease; Alloy's config reloader
+      # picks up changes without a restart.
+      disableNameSuffixHash: true

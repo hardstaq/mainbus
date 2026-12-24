@@ -1,0 +1,14 @@
+---
+# The operator's own VPN peer (ADR-0026, platform/wg-portal/README.md): once
+# Flux has wg-portal Ready, its server interface and a peer named for the
+# operator, created through wg-portal's REST API as its local admin, reached
+# by `kubectl exec` through the Kubernetes API. The client configuration is
+# written to environments/<env>/.secrets/wg-<env>.conf. Runs on the
+# workstation: it needs only the API VIP, as from a cloud environment. If
+# wg-portal is not Ready in time (secrets not pushed yet), it says so and
+# changes nothing.
+- name: The operator's VPN peer
+  hosts: hypervisor
+  gather_facts: false
+  roles:
+    - vpn_operator_peer

@@ -1,0 +1,268 @@
+---
+# Password recovery by email (ADR-0018: authentik's enrolment and recovery
+# links go out through the Mail Relay). authentik 2026.8.4 ships no recovery
+# flow by default, only the example blueprint
+# blueprints/example/flows-recovery-email-verification.yaml, which is not
+# instantiated. This is that example, the same slug, names and stages, with
+# the email stage on the global settings (the HelmRelease's
+# authentik.email: the relay, the environment's sender).
+#
+# What it gives:
+# - "Forgot username or password?" on the login page (the default
+#   identification stage's recovery_flow): a user types their username or
+#   email, gets a link valid 30 minutes, sets a new password.
+# - Enrolment by the administrator: create the user in authentik, then
+#   "Send recovery link" (Directory > Users), which needs the brand's
+#   recovery flow and an email stage: the user sets their first password
+#   from that mail (README.md, "Mail"). There is no self-service sign-up
+#   flow on purpose: accounts are created by an administrator.
+#
+# It also owns MainBus's branding of the default brand and the heading of the
+# default authentication flow (README.md, "Branding"), because it is the one
+# blueprint that applies authentik's own "Default - Brand" and "Default -
+# Authentication flow" again, and those set the heading back to "Welcome to
+# authentik!": their metaapply entries run the importer unconditionally, at
+# every apply of this file and at every authentik upgrade that changes them.
+# The heading is therefore set below, after those entries, in this file, and
+# mainbus test refuses a blueprint that applies them without setting it.
+version: 1
+metadata:
+  name: MainBus - Recovery
+  labels:
+    blueprints.goauthentik.io/description: >-
+      Password recovery and first passwords by email, through the Mail Relay,
+      and the MainBus branding of the sign-in page. Managed in Git
+      (platform/authentik/blueprints); changes made in the UI are reverted.
+entries:
+  # The default brand and the default authentication flow are changed
+  # below; apply their blueprints first (discovery order is not guaranteed).
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: Default - Brand
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: Default - Authentication flow
+      required: true
+
+  # The sign-in page's heading, AFTER the entries above: Default -
+  # Authentication flow sets it to "Welcome to authentik!" every time it is
+  # applied, and this entry puts it right again in the same apply. Only the
+  # title: a partial update of authentik's own flow.
+  - model: authentik_flows.flow
+    state: present
+    identifiers:
+      slug: default-authentication-flow
+    attrs:
+      title: Sign in to MainBus
+
+  - model: authentik_flows.flow
+    id: flow
+    state: present
+    identifiers:
+      slug: default-recovery-flow
+    attrs:
+      name: Default recovery flow
+      title: Reset your password
+      designation: recovery
+      authentication: require_unauthenticated
+
+  - model: authentik_stages_prompt.prompt
+    id: prompt-field-password
+    state: present
+    identifiers:
+      name: default-recovery-field-password
+    attrs:
+      field_key: password
+      label: Password
+      type: password
+      required: true
+      placeholder: Password
+      order: 0
+      placeholder_expression: false
+  - model: authentik_stages_prompt.prompt
+    id: prompt-field-password-repeat
+    state: present
+    identifiers:
+      name: default-recovery-field-password-repeat
+    attrs:
+      field_key: password_repeat
+      label: Password (repeat)
+      type: password
+      required: true
+      placeholder: Password (repeat)
+      order: 1
+      placeholder_expression: false
+
+  # Skips identification when the flow was started from a recovery link the
+  # administrator sent (the user is already known).
+  - model: authentik_policies_expression.expressionpolicy
+    id: default-recovery-skip-if-restored
+    state: present
+    identifiers:
+      name: default-recovery-skip-if-restored
+    attrs:
+      expression: |
+        return bool(request.context.get('is_restored', True))
+
+  # The mail. use_global_settings: host, port, TLS and sender come from
+  # AUTHENTIK_EMAIL__* (the HelmRelease), never from this stage.
+  - model: authentik_stages_email.emailstage
+    id: default-recovery-email
+    state: present
+    identifiers:
+      name: default-recovery-email
+    attrs:
+      use_global_settings: true
+      token_expiry: minutes=30
+      subject: Reset your password
+      template: email/password_reset.html
+      activate_user_on_success: true
+      recovery_max_attempts: 5
+      recovery_cache_timeout: minutes=5
+
+  - model: authentik_stages_user_write.userwritestage
+    id: default-recovery-user-write
+    state: present
+    identifiers:
+      name: default-recovery-user-write
+    attrs:
+      user_creation_mode: never_create
+  - model: authentik_stages_identification.identificationstage
+    id: default-recovery-identification
+    state: present
+    identifiers:
+      name: default-recovery-identification
+    attrs:
+      user_fields:
+        - email
+        - username
+  - model: authentik_stages_user_login.userloginstage
+    id: default-recovery-user-login
+    state: present
+    identifiers:
+      name: default-recovery-user-login
+  - model: authentik_stages_prompt.promptstage
+    id: stages-prompt-password
+    state: present
+    identifiers:
+      name: Change your password
+    attrs:
+      fields:
+        - !KeyOf prompt-field-password
+        - !KeyOf prompt-field-password-repeat
+      validation_policies: []
+
+  - model: authentik_flows.flowstagebinding
+    id: flow-binding-identification
+    state: present
+    identifiers:
+      target: !KeyOf flow
+      stage: !KeyOf default-recovery-identification
+      order: 10
+    attrs:
+      evaluate_on_plan: true
+      re_evaluate_policies: true
+      policy_engine_mode: any
+      invalid_response_action: retry
+  - model: authentik_flows.flowstagebinding
+    id: flow-binding-email
+    state: present
+    identifiers:
+      target: !KeyOf flow
+      stage: !KeyOf default-recovery-email
+      order: 20
+    attrs:
+      evaluate_on_plan: true
+      re_evaluate_policies: true
+      policy_engine_mode: any
+      invalid_response_action: retry
+  - model: authentik_flows.flowstagebinding
+    state: present
+    identifiers:
+      target: !KeyOf flow
+      stage: !KeyOf stages-prompt-password
+      order: 30
+    attrs:
+      evaluate_on_plan: true
+      re_evaluate_policies: false
+      policy_engine_mode: any
+      invalid_response_action: retry
+  - model: authentik_flows.flowstagebinding
+    state: present
+    identifiers:
+      target: !KeyOf flow
+      stage: !KeyOf default-recovery-user-write
+      order: 40
+    attrs:
+      evaluate_on_plan: true
+      re_evaluate_policies: false
+      policy_engine_mode: any
+      invalid_response_action: retry
+  - model: authentik_flows.flowstagebinding
+    state: present
+    identifiers:
+      target: !KeyOf flow
+      stage: !KeyOf default-recovery-user-login
+      order: 100
+    attrs:
+      evaluate_on_plan: true
+      re_evaluate_policies: false
+      policy_engine_mode: any
+      invalid_response_action: retry
+  - model: authentik_policies.policybinding
+    state: present
+    identifiers:
+      policy: !KeyOf default-recovery-skip-if-restored
+      target: !KeyOf flow-binding-identification
+      order: 0
+    attrs:
+      negate: false
+      enabled: true
+      timeout: 30
+
+  # The brand's recovery flow: what "Send recovery link" and the login page
+  # use, and the MainBus branding. Only these attributes change (an existing
+  # object is updated partially, blueprints/v1/importer.py). The brand is the
+  # one Default - Brand creates, domain authentik-default: never set the domain,
+  # the default flag, attributes (replaced as a whole; the user email
+  # permission reads them) or custom CSS here.
+  #
+  # The files are those of the ConfigMap authentik-branding, served at
+  # /static/dist/assets/branding/ (branding/README.md). authentik fills
+  # %(theme)s with light and dark and hands each interface the file for its
+  # own background: logo-dark.svg is the one shown ON a dark background (white
+  # text), logo-light.svg the one for a light background (carbon text). The
+  # background is a flat carbon, the kit's page colour, in place of
+  # authentik's photograph, one file for both themes: the flow page puts the
+  # background's URL into a CSS variable as it is, so a %(theme)s in it would
+  # reach the browser unreplaced (authentik 2026.8.4, flows/views/interface.py).
+  # authentik does not check that a file exists: a name that is not in the
+  # ConfigMap is a broken image (mainbus test checks).
+  - model: authentik_brands.brand
+    state: present
+    identifiers:
+      domain: authentik-default
+    attrs:
+      flow_recovery: !KeyOf flow
+      branding_title: MainBus
+      branding_logo: /static/dist/assets/branding/logo-%(theme)s.svg
+      branding_favicon: /static/dist/assets/branding/favicon.png
+      branding_default_flow_background: /static/dist/assets/branding/background.svg
+  # The "Forgot username or password?" link on the login page. user_fields
+  # is restated with Default - Authentication flow's value: the stage's
+  # serializer checks user_fields or sources from the submitted attributes
+  # alone, so without it the partial update fails ("When no user fields are
+  # selected, at least one source must be selected") and authentik refuses
+  # this whole blueprint (stages/identification/api.py, 2026.8.4).
+  - model: authentik_stages_identification.identificationstage
+    state: present
+    identifiers:
+      name: default-authentication-identification
+    attrs:
+      user_fields:
+        - email
+        - username
+      recovery_flow: !KeyOf flow

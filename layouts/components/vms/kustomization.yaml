@@ -1,0 +1,10 @@
+---
+# Virtual machines (KubeVirt and CDI): the VM component,
+# selected by an environment's clusters/<env>/platform.yaml with
+# components: [../components/vms] exactly where its environment.yml has a
+# virtualization section (mainbus_vm_component).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - vms-operators.yaml
+  - vms.yaml

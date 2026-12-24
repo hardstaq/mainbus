@@ -1,0 +1,56 @@
+---
+# Read one bucket (aws_buckets_item: what, bucket, kind) with its kind:
+# HeadBucket, then, when it exists, its region and each part
+# (aws_buckets_parts). Reads only. Every request carries
+# x-amz-expected-bucket-owner, the environment's account: a bucket of the
+# same name in another account (S3's names are global) answers 403 and is
+# never read or written. Sets aws_buckets_reads ({action: the module's
+# answer}), aws_buckets_state and aws_buckets_problems (filter_plugins).
+- name: Look up the bucket, {{ aws_buckets_item.bucket }}
+  mainbus_aws:
+    kind: "{{ aws_buckets_item.kind }}"
+    service: s3
+    action: HeadBucket
+    bucket: "{{ aws_buckets_item.bucket }}"
+    allow_errors: [NotFound, NoSuchBucket, Forbidden, AccessDenied, PermanentRedirect]
+  register: aws_buckets_head
+
+- name: Read the bucket's region and configuration, {{ aws_buckets_item.what }}
+  mainbus_aws:
+    kind: "{{ aws_buckets_item.kind }}"
+    service: s3
+    action: "{{ item }}"
+    bucket: "{{ aws_buckets_item.bucket }}"
+    allow_errors:
+      - AccessDenied
+      - NoSuchLifecycleConfiguration
+      - NoSuchPublicAccessBlockConfiguration
+      - ServerSideEncryptionConfigurationNotFoundError
+      - OwnershipControlsNotFoundError
+      - NoSuchBucketPolicy
+      - NoSuchTagSet
+      - NoSuchTagSetError
+      - ObjectLockConfigurationNotFoundError
+  loop: >-
+    {{ ['GetBucketLocation']
+       + (aws_buckets_parts | map('mainbus_aws_bucket_actions') | map(attribute='get') | list) }}
+  register: aws_buckets_gets
+  when: aws_buckets_head.error is none
+
+- name: What the bucket is, {{ aws_buckets_item.what }}
+  ansible.builtin.set_fact:
+    aws_buckets_reads: >-
+      {{ {'HeadBucket': aws_buckets_head}
+         | combine(dict(aws_buckets_gets.results | default([]) | rejectattr('skipped', 'defined')
+                        | map(attribute='item')
+                        | zip(aws_buckets_gets.results | default([]) | rejectattr('skipped', 'defined')))) }}
+
+- name: Judge the bucket, {{ aws_buckets_item.what }}
+  ansible.builtin.set_fact:
+    aws_buckets_state: "{{ aws_buckets_reads | mainbus_aws_bucket_state }}"
+    aws_buckets_problems: >-
+      {{ (aws_buckets_reads | mainbus_aws_bucket_state)
+         | mainbus_aws_bucket_problems(aws_buckets_reads, aws_buckets_item.what, aws_buckets_item.bucket,
+                                       aws_buckets_env, aws_buckets_region,
+                                       aws_buckets_lock_required and aws_buckets_item.what == 'backup',
+                                       aws_buckets_item.kind) }}

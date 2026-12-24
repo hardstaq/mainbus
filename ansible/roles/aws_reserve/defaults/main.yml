@@ -1,0 +1,40 @@
+---
+# mainbus reserve on aws (ADR-0046, "Stable objects"; https://docs.hardstaq.com/mainbus/aws.html#mainbus-reserve):
+# the environment's objects that have a stable identity and no
+# instance, as ONE CloudFormation stack mainbus-<env>, rendered here from
+# environment.yml and the inventory and deployed through change sets. The
+# tests (tests/aws_reserve) set the endpoint and the waits.
+
+# apply creates the stack or executes a change set of it, then writes
+# provider.yml from its Outputs (mainbus reserve, 05-aws-reserve.yml). plan
+# only reads, and makes a change set it never executes (mainbus drift,
+# with the cluster_read key). absent deletes the stack once no instance is
+# left, then provider.yml (mainbus purge, through roles/aws_teardown).
+aws_reserve_mode: apply
+
+# A change set that would replace or delete what holds an address or the
+# network (the stack policy's resources: the VPC, the subnets, every
+# Elastic IP and network interface, the load balancer) is refused, since
+# it changes a public or private address. -e aws_reserve_allow_replace=true
+# lets one run execute it (the stack policy lifted for that execution).
+aws_reserve_allow_replace: false
+
+# The generated, committed inventory file (never edited by hand).
+aws_reserve_provider_file: "{{ mainbus_env_dir }}/inventory/provider.yml"
+
+# The target groups' health checks (ADR-0046, "Ingress and API"; AWS allows
+# an interval of 5 to 300 s, a timeout of 2 to 120 s, thresholds of 2 to
+# 10) and how long a deregistered node keeps its connections.
+aws_reserve_health:
+  interval: 10
+  timeout: 5
+  healthy: 2
+  unhealthy: 2
+  deregistration_delay: 30
+
+# How long a stack operation or a change set is waited for: 180 times 10 s,
+# 30 minutes (a Network Load Balancer takes a few minutes to provision).
+aws_reserve_poll_retries: 180
+aws_reserve_poll_delay: 10
+# CreateStack's own limit, after which CloudFormation rolls back.
+aws_reserve_timeout_minutes: 30

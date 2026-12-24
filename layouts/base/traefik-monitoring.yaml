@@ -1,0 +1,30 @@
+---
+# Alloy scrapes Traefik (platform/traefik/README.md, "Metrics"): the
+# PodMonitor, after monitoring-metrics has installed its CRD. Its own
+# Kustomization so that traefik, which every Ingress relies on, never waits
+# for the monitoring stack. It does not wait for traefik either: a
+# PodMonitor that selects no pod yet does no harm, and traefik's health
+# checks wait for kube-vip. Nothing depends on it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: traefik-monitoring
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: monitoring-metrics
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/traefik/monitoring
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

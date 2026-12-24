@@ -1,0 +1,46 @@
+---
+# A chart: values sized at their keys, a post-renderer that adds an init
+# container (as Forgejo's login-source), and a setting that is a JSON
+# string (as Longhorn's CSI components).
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: chart
+  namespace: fixture
+spec:
+  postRenderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: Deployment
+              name: chart-server
+            patch: |
+              - op: add
+                path: /spec/template/spec/initContainers/-
+                value:
+                  name: login
+                  resources:
+                    requests:
+                      cpu: ${sizing_chart_login_requests_cpu:=10m}
+                      memory: ${sizing_chart_login_requests_memory:=32Mi}
+                    limits:
+                      memory: ${sizing_chart_login_limits_memory:=192Mi}
+  values:
+    server:
+      resources:
+        requests:
+          cpu: ${sizing_chart_server_requests_cpu:=200m}
+          memory: ${sizing_chart_server_requests_memory:=256Mi}
+        limits:
+          memory: ${sizing_chart_server_limits_memory:=1Gi}
+    worker:
+      resources:
+        requests:
+          cpu: ${sizing_chart_worker_requests_cpu:=50m}
+          memory: ${sizing_chart_worker_requests_memory:=64Mi}
+    settings:
+      components: >-
+        {"csi-attacher": {"requests": {"cpu": "${sizing_chart_csi_attacher_requests_cpu:=5m}",
+        "memory": "${sizing_chart_csi_attacher_requests_memory:=32Mi}"}},
+        "csi-resizer": {"requests": {"cpu": "${sizing_chart_csi_resizer_requests_cpu:=5m}",
+        "memory": "${sizing_chart_csi_resizer_requests_memory:=32Mi}"}}}

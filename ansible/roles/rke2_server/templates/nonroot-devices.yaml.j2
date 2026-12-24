@@ -1,0 +1,26 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# Non-root pods may open the raw block devices of their volumes (KubeVirt:
+# CDI importers and KubeVirt VMs on Block PVCs, platform/vms/README.md,
+# "Block volumes and non-root pods").
+#
+# Kubernetes applies fsGroup to filesystem volumes only. A Block PVC reaches
+# the container as a device node with the host's ownership, root:disk 0660,
+# so CDI's importer (uid 107, no supplementary groups) gets "blockdev: cannot
+# open /dev/cdi-block-volume: Permission denied". With this option, RKE2
+# renders device_ownership_from_security_context = true into its containerd
+# config ([plugins.'io.containerd.cri.v1.runtime'] for containerd 2.x), and
+# containerd gives each device node in the container the pod's runAsUser and
+# runAsGroup instead. Only the node inside the container changes, not the
+# host's. CDI's doc/block_cri_ownership_config.md and Harvester set the same.
+#
+# The RKE2 flag, not a config-v3.toml.tmpl: RKE2's base template already
+# declares [plugins.'io.containerd.cri.v1.runtime'] with this key set from
+# the flag (k3s pkg/agent/templates/templates.go, ContainerdConfigTemplateV3,
+# in RKE2 v1.36.5), so a template that appends the table after
+# {{ '{{ template "base" . }}' }} declares it twice, which TOML rejects and
+# containerd would not start. The flag keeps RKE2's generated config whole.
+#
+# RKE2 reads it when it starts. On a running server the rke2_server role
+# restarts RKE2 when the running containerd does not have it (tasks/main.yml).
+nonroot-devices: true

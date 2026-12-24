@@ -1,0 +1,43 @@
+---
+# Networking ingress: values for the Traefik that RKE2 installs, with the
+# aws Component (platform/traefik/aws, which includes the hcloud one: no
+# LoadBalancer Service, the Network Load Balancer's subnet as the only
+# trusted proxy).
+# Ready once Traefik's DaemonSet runs on every node: the NLB, not a
+# Service, reaches its host ports over ip targets (the nodes' fixed private
+# addresses), with PROXY protocol v2 on 80 and 443 and client IP
+# preservation off, and its health check (tcp 80 and 443) is AWS's.
+# Ingresses depend on mainbus-ca, not on this.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: traefik
+  namespace: flux-system
+spec:
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/traefik
+  # platform/traefik/aws, appended to platform/traefik's kustomization.yaml
+  # by kustomize-controller (ADR-0046, "Ingress and the API").
+  components:
+    - aws
+  prune: true
+  # No `wait: true`: Flux then ignores healthChecks, and the object to check
+  # (RKE2's Traefik DaemonSet) is not in this Kustomization's inventory, so
+  # only an explicit healthCheck can wait for it.
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment
+  # The DaemonSet alone: the chart's Service is a ClusterIP here, ready as
+  # soon as it exists, and no address is announced to wait for.
+  healthChecks:
+    - apiVersion: apps/v1
+      kind: DaemonSet
+      name: rke2-traefik
+      namespace: kube-system

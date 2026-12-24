@@ -1,0 +1,111 @@
+---
+# Before anything is removed: the pool must be this environment's (its
+# directory, libvirt_pool's owner.yml), since teardown deletes the nodes'
+# volumes in it, and for a purge the network too (its metadata,
+# libvirt_network's owner.yml). Another environment's, or one MainBus did
+# not create, stops the run here with nothing changed.
+- name: Check that the pool is this environment's
+  ansible.builtin.include_role:
+    name: libvirt_pool
+    tasks_from: owner
+
+- name: Check that the network is this environment's
+  when: env_teardown_purge
+  ansible.builtin.include_role:
+    name: libvirt_network
+    tasks_from: owner
+
+- name: Select the domains to remove
+  ansible.builtin.import_tasks: targets.yml
+
+- name: Show what will be removed
+  ansible.builtin.debug:
+    msg: "Removing domains: {{ env_teardown_targets | join(', ') if env_teardown_targets else 'none' }}"
+
+- name: Stop the domains
+  community.libvirt.virt:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ item }}"
+    state: destroyed
+  loop: "{{ env_teardown_targets }}"
+
+- name: Undefine the domains
+  community.libvirt.virt:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ item }}"
+    command: undefine
+  loop: "{{ env_teardown_targets }}"
+
+# The pool is not autostarted: after a workstation reboot it is defined but
+# inactive, and vol-delete fails on an inactive pool. The disks would stay
+# and the next `up` would boot them again: the old cluster, and after a
+# purge an SSH key that no longer matches the one on the disk. Whether the
+# pool is defined is what the check above read (libvirt_pool_existing).
+- name: Start the pool, so its volumes can be deleted
+  community.libvirt.virt_pool:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ mainbus_pool.name }}"
+    state: active
+  when: libvirt_pool_existing.rc == 0
+
+# The targets and the inventory nodes without any domain:
+# env_teardown_volume_nodes in vars/main.yml.
+- name: Select the volumes to delete
+  ansible.builtin.set_fact:
+    env_teardown_volume_nodes: "{{ env_teardown_volume_nodes }}"
+
+- name: Delete the node volumes
+  ansible.builtin.command:
+    cmd: >-
+      virsh --connect {{ mainbus_libvirt_uri }}
+      vol-delete --pool {{ mainbus_pool.name }} {{ item.0 }}-{{ item.1 }}.qcow2
+  loop: "{{ env_teardown_volume_nodes | product(mainbus_node_volume_kinds) | list }}"
+  register: env_teardown_vol
+  changed_when: env_teardown_vol.rc == 0
+  # Gone already (a node without an images disk, an earlier teardown, no
+  # pool) is fine; any other failure leaves a disk `up` would reuse.
+  failed_when: env_teardown_vol.rc != 0 and 'not found' not in env_teardown_vol.stderr | lower
+
+- name: Forget the environment's host keys
+  ansible.builtin.file:
+    path: "{{ mainbus_known_hosts }}"
+    state: absent
+
+- name: Purge everything else of this environment
+  when: env_teardown_purge
+  block:
+    - name: Delete the base image volume
+      ansible.builtin.command:
+        cmd: >-
+          virsh --connect {{ mainbus_libvirt_uri }}
+          vol-delete --pool {{ mainbus_pool.name }} {{ mainbus_base_volume }}
+      register: env_teardown_base
+      changed_when: env_teardown_base.rc == 0
+      failed_when: false
+
+    # pool-delete refuses a directory that is not empty; the pool then stays
+    # defined, so what is left in it is still listed (virsh vol-list).
+    - name: Stop and remove the pool (only if empty)
+      ansible.builtin.command:
+        cmd: >-
+          sh -c 'virsh --connect {{ mainbus_libvirt_uri }} pool-destroy {{ mainbus_pool.name }};
+          virsh --connect {{ mainbus_libvirt_uri }} pool-delete {{ mainbus_pool.name }}
+          && virsh --connect {{ mainbus_libvirt_uri }} pool-undefine {{ mainbus_pool.name }}'
+      register: env_teardown_pool
+      changed_when: true
+      failed_when: false
+
+    - name: Stop and remove the network
+      ansible.builtin.command:
+        cmd: >-
+          sh -c 'virsh --connect {{ mainbus_libvirt_uri }} net-destroy {{ mainbus_network.name }};
+          virsh --connect {{ mainbus_libvirt_uri }} net-undefine {{ mainbus_network.name }}'
+      register: env_teardown_net
+      changed_when: true
+      failed_when: false
+
+    - name: Remove the generated secrets, but the age key and the root CA
+      ansible.builtin.import_tasks: secrets.yml
+
+    # What happened to the age key is said by bin/mainbus, after the play, so
+    # it is the last thing a purge prints.

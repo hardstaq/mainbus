@@ -1,0 +1,21 @@
+---
+# Keeps the zypper repository the RKE2 installer adds disabled on the running
+# system, so OS updates never move RKE2 off the version in the release file
+# (see install.yml). Only RKE2 upgrades, through the installer, use it.
+#
+# Changes /etc on the running system: run it only while no new snapshot is
+# pending. A pending snapshot gets the change only at its first boot, and not
+# at all if it changed the file itself, as the installer's does
+# (install.yml).
+
+- name: Check for the RKE2 repository
+  ansible.builtin.stat:
+    path: "{{ rke2_server_repo_file }}"
+  register: rke2_server_repo
+
+- name: Keep the RKE2 repository disabled
+  ansible.builtin.replace:
+    path: "{{ rke2_server_repo_file }}"
+    regexp: "^enabled=1$"
+    replace: enabled=0
+  when: rke2_server_repo.stat.exists

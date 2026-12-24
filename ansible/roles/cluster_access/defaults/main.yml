@@ -1,0 +1,57 @@
+---
+# Cluster access through authentik (ADR-0017, platform/cluster-access/README.md).
+
+# authentik OIDC clients whose tokens the Kubernetes API server
+# accepts, one line each. authentik issues tokens per application, so each
+# line is one JWT authenticator: issuer
+# https://auth.<domain>/application/o/<application>/, audience <client_id>.
+# Every line gets the same claim mappings, so a person is the same Kubernetes
+# user, with the same groups and therefore the same RBAC, whichever client
+# they sign in with. A line may add refused_groups: authentik groups whose
+# members that client's tokens never authenticate (a user validation rule;
+# a refused token gets 401). mainbus test checks each line against its
+# blueprint in platform/authentik/blueprints.
+cluster_access_oidc_clients:
+  # The command line: kubelogin (https://docs.hardstaq.com/mainbus/cluster-access.html). Public client with
+  # PKCE, blueprint kubernetes.yaml.
+  - {application: kubernetes, client_id: kubernetes}
+  # The command line from any browser: mainbus kubeconfig's device code
+  # (ADR-0017). Public client, the device code grant only, no
+  # refresh token, a consent click every time; blueprint kubernetes.yaml.
+  # Nothing refused: operators, like everyone, sign in with their own
+  # identity here.
+  - {application: kubernetes-device, client_id: kubernetes-device}
+  # >>> Cluster UI: Headlamp (platform/headlamp), blueprint headlamp.yaml.
+  # Replacing the UI replaces this line, nothing else here. >>>
+  - {application: headlamp, client_id: headlamp}
+  # <<< Cluster UI <<<
+  # The MainBus UI's backups pages (platform/mainbus-ui; ADR-0017)
+  # call the API with the signed-in person's own ID token, so RBAC and
+  # admission apply to the person.
+  # Confidential client, blueprint mainbus-ui.yaml. The UI holds no right of
+  # its own there. refused_groups: the operator's groups, which
+  # platform/cluster-access/rbac.yaml binds cluster-wide (cluster-admin,
+  # view). The API server refuses a mainbus-ui token carrying one, so no
+  # token the UI ever sees is worth more than a customer's; operators use
+  # kubectl and Headlamp.
+  - {application: mainbus-ui, client_id: mainbus-ui, refused_groups: [mainbus-admins, mainbus-viewers]}
+
+# How long to wait for the platform CA after Flux, in tries 10 seconds apart.
+# On a fresh environment Flux deploys cert-manager and mainbus-ca within a few
+# minutes; if the CA is still missing after this, the step is skipped (with a
+# message) and the next `mainbus up` does it.
+cluster_access_ca_retries: 60
+
+# After a server's restart: its API server, then the cluster through the VIP.
+cluster_access_ready_retries: 60
+
+# After writing the configuration: how long to wait for the API server to
+# apply it (tasks/applied.yml), in seconds, and how often to look. On a
+# server that trusted no authentik client before this run (a new environment),
+# the wait also covers authentik coming up after Flux, as for the operator's VPN
+# peer; if it does not apply in time, the run fails.
+cluster_access_apply_timeout_first: 1800
+# On a server that already trusts authentik, a change applies within a minute
+# when authentik answers; if not, the run goes on with a warning.
+cluster_access_apply_timeout: 180
+cluster_access_apply_poll_delay: 20

@@ -1,0 +1,37 @@
+---
+# The two buckets on Hetzner Object Storage (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets;
+# ADR-0038): the backup bucket backup_store.bucket in the backup project,
+# made by hand and never by automation (nor deleted by it), read with
+# backup-store; Loki's bucket logs.bucket in the cluster project, which
+# mainbus up creates and only mainbus purge --logs-bucket deletes, read with
+# logs-store. Both at the backup store's endpoint and region. Every
+# request is signed by curl (--aws-sigv4, files/s3-request.sh), the key
+# decrypted in memory and handed to curl on a pipe. Tests point
+# object_store_endpoint at a stub.
+object_store_endpoint: "{{ mainbus_env.backup_store.endpoint | regex_replace('/+$', '') }}"
+object_store_region: "{{ mainbus_env.backup_store.region }}"
+object_store_backup_bucket: "{{ mainbus_env.backup_store.bucket }}"
+object_store_logs_bucket: "{{ mainbus_env.logs.bucket }}"
+object_store_secrets_dir: "{{ mainbus_data_dir }}/clusters/{{ mainbus_environment }}/secrets"
+object_store_backup_key_file: "{{ object_store_secrets_dir }}/backup/backup-store.sops.yaml"
+object_store_logs_key_file: "{{ object_store_secrets_dir }}/monitoring/logs-store.sops.yaml"
+object_store_request: "{{ role_path }}/files/s3-request.sh"
+# mainbus purge --logs-bucket (tasks/logs_bucket_facts.yml and
+# logs_bucket_delete.yml): files/logs_bucket.py counts and empties the logs
+# bucket and deletes it, then waits WAIT seconds, asking every INTERVAL, for
+# the listing to stop showing it (a store lists a deleted bucket for some
+# seconds more); it refuses a WAIT or INTERVAL that is not finite. These two
+# are the only settings here. What is deleted is not a variable: the bucket,
+# the backup bucket, the endpoint, the region, the stage, the provider and the
+# key file are read from the environment file itself at the point of deletion,
+# and the variables above are only compared with it
+# (tasks/logs_bucket_key.yml); stage pre's permission is the flag
+# --logs-bucket-pre itself, mainbus_purge_logs_bucket_pre, and the script is
+# the role's own.
+object_store_delete_wait: 180
+object_store_delete_interval: 5
+# Stage pre and prod: the backup bucket has Object Lock, and mainbus up keeps
+# its default retention at Compliance mainbus_backup_object_lock_days
+# (group_vars, mainbus_backup_object_lock_required). Stage lab neither.
+object_store_lock_required: "{{ mainbus_backup_object_lock_required | bool }}"
+object_store_lock_days: "{{ mainbus_backup_object_lock_days }}"

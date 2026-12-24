@@ -1,0 +1,95 @@
+---
+# mainbus purge --logs-bucket (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets): the facts about
+# the environment's own logs bucket, run by playbooks/logs-bucket.yml before
+# the typed code. Reads only: logs_bucket.py runs in mode facts, written here
+# and chosen by no variable, so no extra var turns it into a delete (that is
+# logs_bucket_delete.yml's, run by hcloud_teardown). The refusals and the key
+# read are logs_bucket_key.yml's: logs-store only, decrypted in memory
+# (no_log) and handed to files/logs_bucket.py on its stdin, as main.yml hands
+# it to s3-request.sh: never an argument, a file or the output. The play sets
+# ansible_pipelining, so no module's payload lands in a file either.
+
+- name: The refusals, and the logs key
+  ansible.builtin.include_tasks: logs_bucket_key.yml
+
+# The key never leaves this task: not a fact, not an argument, not the output.
+- name: Run logs_bucket.py on the logs bucket, mode facts
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ role_path }}/files/logs_bucket.py"
+      - facts
+      - "{{ ansible_inventory_sources | object_store_logs_file('endpoint') }}"
+      - "{{ ansible_inventory_sources | object_store_logs_file('logs_bucket') }}"
+      - "{{ ansible_inventory_sources | object_store_logs_file('backup_bucket') }}"
+      - "{{ ansible_inventory_sources | object_store_logs_file('region') }}"
+      - "{{ ansible_inventory_sources | object_store_logs_file('name') }}"
+      - "{{ object_store_delete_wait }}"
+      - "{{ object_store_delete_interval }}"
+    # Written in the task itself: a task variable that holds the decrypted key would be replaced by an
+    # extra var, which would put another key (the backup project's) in its place.
+    stdin: "{{ (object_store_logs_key_read.stdout | from_yaml)['access-key-id'] }}\n{{
+      (object_store_logs_key_read.stdout | from_yaml)['secret-access-key'] }}"
+    stdin_add_newline: true
+  register: object_store_logs_run
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Stop unless the logs bucket was judged
+  ansible.builtin.assert:
+    that:
+      - object_store_logs_run.rc == 0
+      - object_store_logs_run.stdout is match('^\{.*\}\s*$')
+      - (object_store_logs_run.stdout | from_json).state in ['present', 'absent']
+    fail_msg: >-
+      {{ object_store_logs_answer.problems | default([]) | join(' ')
+         or ('The logs bucket ' ~ object_store_logs_bucket ~ ' could not be judged: logs_bucket.py exited '
+             ~ object_store_logs_run.rc
+             ~ ' (' ~ (object_store_logs_run.stderr | default('') | trim | truncate(300)) ~ ').'
+             ~ ' Nothing was deleted.') }}
+    quiet: true
+  vars:
+    object_store_logs_answer: >-
+      {{ object_store_logs_run.stdout | from_json
+         if object_store_logs_run.stdout | default('') is match('^\{.*\}\s*$') else {'state': '', 'problems': []} }}
+
+- name: Keep the answer
+  ansible.builtin.set_fact:
+    object_store_logs_state: "{{ object_store_logs_run.stdout | from_json }}"
+
+- name: What the logs bucket holds
+  ansible.builtin.debug:
+    msg: >-
+      The logs bucket {{ object_store_logs_bucket }} at {{ object_store_endpoint }}:
+      {{ object_store_logs_state.objects }} objects ({{ object_store_logs_state.older }} older versions,
+      {{ object_store_logs_state.markers }} delete markers, {{ object_store_logs_state.uploads }} unfinished
+      uploads), {{ object_store_logs_state.bytes | human_readable }} in total. It will be emptied and deleted.
+  when: object_store_logs_state.state == 'present'
+
+- name: The logs bucket is absent
+  ansible.builtin.debug:
+    msg: >-
+      The logs bucket {{ object_store_logs_bucket }} does not exist at {{ object_store_endpoint }}:
+      nothing to delete there.
+  when: object_store_logs_state.state == 'absent'
+
+# The proof that this file ran to its end, for bin/mainbus: ansible-playbook exits 0 when it ran no task at all
+# (a tag setting in its environment, no host in the hypervisor group), so the exit code proves nothing. The CLI
+# names a file in mainbus_purge_logs_marker (in a private directory of its run) and asks for the typed code only
+# once it is there. Only this task writes it, and last: the environment as the inventory names it, the
+# bucket as the environment file names it, and the state of the answer, never a key. A run that names no
+# file (a hand run) writes none.
+- name: Tell bin/mainbus that the facts were shown
+  ansible.builtin.copy:
+    dest: "{{ mainbus_purge_logs_marker }}"
+    content: |
+      mainbus-logs-bucket-marker 1
+      phase=facts
+      environment={{ mainbus_environment }}
+      bucket={{ ansible_inventory_sources | object_store_logs_file('logs_bucket') }}
+      state={{ object_store_logs_state.state }}
+    mode: "0600"
+  check_mode: false
+  when: mainbus_purge_logs_marker | default('') | length > 0

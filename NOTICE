@@ -1,0 +1,92 @@
+MainBus
+Copyright (c) 2026 Virgil-Cristian Todea (Hardstaq)
+
+MainBus is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License, version 3, as
+published by the Free Software Foundation (SPDX: AGPL-3.0-only). It is
+distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. The full text is in LICENSE. In short: if you modify
+MainBus and let people use the modified version over a network, you must
+offer them its source code under the same licence.
+
+Contributions are accepted under the Hardstaq Contributor License
+Agreement, https://github.com/hardstaq/cla (see CONTRIBUTING.md).
+
+Third-party files in this repository
+
+The files below come from other projects and stay under their own
+licences. Nothing in this notice restricts the rights those licences give.
+
+- platform/vms/operators/kubevirt/kubevirt-operator.yaml
+  platform/vms/operators/cdi/cdi-operator.yaml
+  from the KubeVirt and CDI projects, Apache License 2.0, unmodified.
+  Copyright The KubeVirt Authors and The CDI Authors. The release file
+  (releases/vX.Y.Z.yaml, section vms) has the version, the download
+  address and the sha256 of each. The source is the tag of that version
+  in https://github.com/kubevirt/kubevirt and
+  https://github.com/kubevirt/containerized-data-importer.
+- platform/monitoring-metrics/dashboards/authentik.json
+  adapted from the authentik project's dashboard,
+  https://github.com/goauthentik/authentik/blob/version/2026.8.4/website/static/monitoring/grafana-dashboard.json,
+  Copyright (c) 2023 Jens Langhammer. The original and this adaptation
+  are under the Creative Commons Attribution-ShareAlike 4.0 International
+  licence (CC BY-SA 4.0), https://creativecommons.org/licenses/by-sa/4.0/.
+  What was changed is in the file's description.
+- platform/monitoring-metrics/dashboards/nodes.json
+  platform/monitoring-metrics/dashboards/db.json
+  platform/monitoring-metrics/dashboards/etcd.json
+  adapted from their upstream projects, Apache License 2.0 (the source of
+  each is in the file's description)
+- tests/customer_layer/fixtures/volumesnapshot-crds.yaml
+  the VolumeSnapshot CRDs of the kubernetes-csi/external-snapshotter
+  project, Apache License 2.0, unmodified below the file's comment, which
+  has the download address and the sha256 of each.
+- ansible/roles/rke2_server/files/mainbus-ci-buildkit.json
+  its base rules are generated from the default seccomp profile of the
+  containerd project (https://github.com/containerd/containerd), Apache
+  License 2.0. MainBus added the rules whose comment starts with
+  "mainbus-ci: ".
+
+A copy of the Apache License 2.0, the licence of the KubeVirt and CDI
+manifests, of the nodes, db and etcd dashboards, of the VolumeSnapshot CRDs
+and of containerd's profile, is in
+LICENSES/Apache-2.0.txt (verbatim from
+https://www.apache.org/licenses/LICENSE-2.0.txt).
+
+Ansible code that MainBus imports
+
+Four files of MainBus import code that is licensed under the GNU General
+Public License, version 3 or later (GPL-3.0-or-later). That code is not in
+this repository: `mainbus deps` installs it.
+
+- ansible/filter_plugins/mainbus_say.py
+  imports ansible.utils.display, from ansible-core.
+- ansible/library/mainbus_aws.py
+  ansible/library/mainbus_hcloud_api.py
+  import ansible.module_utils.secrets, from ansible-core.
+- ansible/roles/hcloud_teardown/library/mainbus_hcloud_snapshot.py
+  imports the module utilities of the hetzner.hcloud collection.
+
+Section 13 of the GNU General Public License, version 3, and section 13
+of the GNU Affero General Public License, version 3, each allow combining
+work under the one with work under the other. The four files stay under
+AGPL-3.0-only, and the code they import stays under GPL-3.0-or-later.
+
+mainbus_aws.py, mainbus_hcloud_api.py and
+ansible/roles/generated_secrets/library/mainbus_generated_secrets.py also
+import ansible.module_utils.basic, which ansible-core licenses under the
+BSD 2-Clause licence.
+
+Third-party software
+
+The software a MainBus installation runs (Kubernetes, the platform
+components, the operating system and their dependencies) is not part of
+this repository. Each program keeps its own licence.
+
+Trademarks
+
+The licence grants no rights to the names Hardstaq or MainBus, nor to
+their logos. You may say truthfully that your work is based on MainBus,
+but a modified version must not be presented as MainBus or as a product
+of Hardstaq.

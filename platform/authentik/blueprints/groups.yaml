@@ -1,0 +1,58 @@
+---
+# MainBus groups in authentik (README.md, "Groups and roles").
+#
+# Only the groups the platform maps to a role. Membership is identity data,
+# managed in authentik like users, not here: the groups start empty. Other
+# groups (per team, per stage) are the installation's own.
+version: 1
+metadata:
+  name: MainBus - Groups
+  labels:
+    blueprints.goauthentik.io/description: >-
+      Groups the MainBus platform tools map to roles. Managed in Git
+      (platform/authentik/blueprints); changes made in the UI are reverted.
+entries:
+  # Administrators of the platform's tools: Grafana Admin (monitoring), and
+  # cluster-admin in Kubernetes as oidc:mainbus-admins
+  # (platform/cluster-access). Not an authentik superuser: administering
+  # authentik itself stays with "authentik Admins" (akadmin).
+  - model: authentik_core.group
+    state: present
+    identifiers:
+      name: mainbus-admins
+    attrs:
+      is_superuser: false
+
+  # Read-only access to the cluster: Kubernetes' built-in "view" role in every
+  # namespace, as oidc:mainbus-viewers (platform/cluster-access, ADR-0017's
+  # minimal default). No Grafana role. For the operator only: a second,
+  # read-only operator account. The groups claim drops it for everyone but the
+  # operator (claims.yaml), so a customer's person in it gets nothing; the
+  # customer's people are in mainbus-vpn-users and customer-developers or
+  # customer-viewers (customer-groups.yaml).
+  - model: authentik_core.group
+    state: present
+    identifiers:
+      name: mainbus-viewers
+    attrs:
+      is_superuser: false
+
+  # The customer's people with VPN access: they may sign in to the VPN portal,
+  # wg-portal (ADR-0026, platform/wg-portal/README.md), to see and download
+  # their own configuration, and an administrator gives them their peers (a
+  # person's wg-portal user is made by an administrator's one sign-in as that
+  # person, "A peer for a new user"). The group also keeps their peers in the
+  # VPN leavers job (platform/vpn-leavers: a peer whose user is in none of the
+  # groups is disabled) and admits them to the password manager
+  # (blueprints/vaultwarden.yaml). The operator (mainbus-admins) and the
+  # customer's admins (customer-admins, ADR-0024) sign in without it. Starts
+  # empty, like the others. Customer admins may add and remove its members
+  # (blueprints/customer-groups.yaml: add_user_to_group and
+  # remove_user_from_group on this group, no change_group), and the invariant
+  # alert does not fire for that one change (authentik-alerts.yaml).
+  - model: authentik_core.group
+    state: present
+    identifiers:
+      name: mainbus-vpn-users
+    attrs:
+      is_superuser: false

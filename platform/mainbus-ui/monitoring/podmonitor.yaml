@@ -1,0 +1,21 @@
+---
+# Alloy reads PodMonitors cluster-wide (platform/monitoring-metrics/
+# README.md): the UI's counters on its ops port, never through the Ingress.
+# Applied by mainbus-ui-monitoring, after the monitoring stack has installed
+# the PodMonitor CRD.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: mainbus-ui
+  namespace: mainbus-ui
+  labels:
+    app.kubernetes.io/name: mainbus-ui
+    app.kubernetes.io/part-of: mainbus-ui
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mainbus-ui
+  podMetricsEndpoints:
+    - port: ops
+      path: /metrics
+      interval: 60s

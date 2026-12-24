@@ -1,0 +1,290 @@
+---
+# Flux in customer namespaces (ADR-0024, "Flux in
+# customer namespaces"; ../README.md "Flux in your namespaces").
+#
+# Customers hold admin there, and Flux's distribution aggregates
+# flux-edit-flux-system (every kind of source, kustomize, helm and
+# notification.toolkit.fluxcd.io) into admin, as the Flux Operator does
+# flux-operator-edit (ResourceSet, ResourceSetInputProvider). The FluxInstance
+# runs without the multitenant lockdown: kustomize-controller,
+# helm-controller and the operator apply as cluster-admin whatever names no
+# serviceAccountName, and follow references into any namespace. Unjudged, a
+# customer Kustomization without serviceAccountName would apply anything
+# cluster wide as cluster-admin.
+#
+# So, in customer namespaces:
+# - Kustomizations, HelmReleases and ResourceSets name a serviceAccountName.
+#   Flux and the operator impersonate that account of the object's own
+#   namespace, so they apply no more than the customer's own RBAC grants it.
+# - No reference leaves the namespace: sources (sourceRef, chartRef),
+#   dependsOn, ResourceSetInputProvider selectors, Alert event sources and
+#   Receiver resources. Those are read with the controllers' own identity:
+#   another namespace's source would hand the customer the platform's
+#   repositories (the environment repository, the customer repository), and
+#   a ResourceSet's dependsOn readyExpr can test any field of any object.
+# - No kubeConfig: a customer deploys to this cluster, as its own account.
+#
+# This is what the FluxInstance's cluster.multitenant would give (default
+# account impersonation and --no-cross-namespace-refs), judged where the
+# customer can write instead of in the controllers, so the platform's own
+# Kustomizations and HelmReleases keep applying unchanged, and the
+# operator's ResourceSets (which cluster.multitenant does not cover) are
+# judged too. ADR-0024 says why.
+#
+# Image automation and source-watcher are not installed (the FluxInstance's
+# components): installing them needs their kinds judged here first (mainbus test
+# checks the components).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-flux-kustomizations
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [kustomize.toolkit.fluxcd.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [kustomizations]
+  validations:
+    - expression: has(object.spec.serviceAccountName) && object.spec.serviceAccountName != ''
+      message: >-
+        In a customer namespace, a Flux object names spec.serviceAccountName,
+        an account of this namespace that Flux applies as: without one it
+        would apply as the platform's controller.
+    - expression: >-
+        !has(object.spec.sourceRef.namespace) || object.spec.sourceRef.namespace == ''
+        || object.spec.sourceRef.namespace == request.namespace
+      message: >-
+        In a customer namespace, a Flux object refers only to objects of its
+        own namespace (sourceRef, chartRef, dependsOn, selectors, event
+        sources, resources).
+    - expression: >-
+        !has(object.spec.dependsOn) || object.spec.dependsOn.all(d,
+        !has(d.namespace) || d.namespace == '' || d.namespace == request.namespace)
+      message: >-
+        In a customer namespace, a Flux object refers only to objects of its
+        own namespace (sourceRef, chartRef, dependsOn, selectors, event
+        sources, resources).
+    - expression: "!has(object.spec.kubeConfig)"
+      message: >-
+        In a customer namespace, a Flux object sets no spec.kubeConfig: it
+        applies to this cluster, as its own service account.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-flux-kustomizations
+spec:
+  policyName: mainbus-customer-flux-kustomizations
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+---
+# Its own policy per kind, so each expression is type-checked against that
+# kind's schema only.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-flux-helmreleases
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [helm.toolkit.fluxcd.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [helmreleases]
+  validations:
+    - expression: has(object.spec.serviceAccountName) && object.spec.serviceAccountName != ''
+      message: >-
+        In a customer namespace, a Flux object names spec.serviceAccountName,
+        an account of this namespace that Flux applies as: without one it
+        would apply as the platform's controller.
+    - expression: >-
+        !has(object.spec.chart) || !has(object.spec.chart.spec.sourceRef.namespace)
+        || object.spec.chart.spec.sourceRef.namespace == ''
+        || object.spec.chart.spec.sourceRef.namespace == request.namespace
+      message: >-
+        In a customer namespace, a Flux object refers only to objects of its
+        own namespace (sourceRef, chartRef, dependsOn, selectors, event
+        sources, resources).
+    - expression: >-
+        !has(object.spec.chartRef) || !has(object.spec.chartRef.namespace)
+        || object.spec.chartRef.namespace == '' || object.spec.chartRef.namespace == request.namespace
+      message: >-
+        In a customer namespace, a Flux object refers only to objects of its
+        own namespace (sourceRef, chartRef, dependsOn, selectors, event
+        sources, resources).
+    - expression: >-
+        !has(object.spec.dependsOn) || object.spec.dependsOn.all(d,
+        !has(d.namespace) || d.namespace == '' || d.namespace == request.namespace)
+      message: >-
+        In a customer namespace, a Flux object refers only to objects of its
+        own namespace (sourceRef, chartRef, dependsOn, selectors, event
+        sources, resources).
+    - expression: "!has(object.spec.kubeConfig)"
+      message: >-
+        In a customer namespace, a Flux object sets no spec.kubeConfig: it
+        applies to this cluster, as its own service account.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-flux-helmreleases
+spec:
+  policyName: mainbus-customer-flux-helmreleases
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+---
+# The Flux Operator's ResourceSet. Its dependsOn is read with the operator's
+# own identity, and an empty namespace there means a cluster-scoped object,
+# so every dependency names this namespace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-flux-resourcesets
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [fluxcd.controlplane.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [resourcesets]
+  validations:
+    - expression: has(object.spec.serviceAccountName) && object.spec.serviceAccountName != ''
+      message: >-
+        In a customer namespace, a Flux object names spec.serviceAccountName,
+        an account of this namespace that Flux applies as: without one it
+        would apply as the platform's controller.
+    - expression: >-
+        !has(object.spec.dependsOn) || object.spec.dependsOn.all(d,
+        has(d.namespace) && d.namespace == request.namespace)
+      message: >-
+        In a customer namespace, a Flux object refers only to objects of its
+        own namespace (sourceRef, chartRef, dependsOn, selectors, event
+        sources, resources).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-flux-resourcesets
+spec:
+  policyName: mainbus-customer-flux-resourcesets
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+---
+# ResourceSetInputProvider: its ExternalArtifact selectors may name another
+# namespace, or every one ('*'), read with the operator's identity unless it
+# names an account. Kept to its own namespace, it reads nothing the customer
+# cannot.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-flux-input-providers
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [fluxcd.controlplane.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [resourcesetinputproviders]
+  validations:
+    - expression: >-
+        !has(object.spec.selectors) || object.spec.selectors.all(s,
+        !has(s.namespace) || s.namespace == '' || s.namespace == request.namespace)
+      message: >-
+        In a customer namespace, a Flux object refers only to objects of its
+        own namespace (sourceRef, chartRef, dependsOn, selectors, event
+        sources, resources).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-flux-input-providers
+spec:
+  policyName: mainbus-customer-flux-input-providers
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+---
+# notification-controller: an Alert on another namespace's objects would
+# send the platform's events to the customer's Provider; a Receiver on them
+# would let the customer trigger the platform's reconciliations.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-flux-alerts
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [notification.toolkit.fluxcd.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [alerts]
+  validations:
+    - expression: >-
+        !has(object.spec.eventSources) || object.spec.eventSources.all(s,
+        !has(s.namespace) || s.namespace == '' || s.namespace == request.namespace)
+      message: >-
+        In a customer namespace, a Flux object refers only to objects of its
+        own namespace (sourceRef, chartRef, dependsOn, selectors, event
+        sources, resources).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-flux-alerts
+spec:
+  policyName: mainbus-customer-flux-alerts
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-flux-receivers
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [notification.toolkit.fluxcd.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [receivers]
+  validations:
+    - expression: >-
+        !has(object.spec.resources) || object.spec.resources.all(r,
+        !has(r.namespace) || r.namespace == '' || r.namespace == request.namespace)
+      message: >-
+        In a customer namespace, a Flux object refers only to objects of its
+        own namespace (sourceRef, chartRef, dependsOn, selectors, event
+        sources, resources).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-flux-receivers
+spec:
+  policyName: mainbus-customer-flux-receivers
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer

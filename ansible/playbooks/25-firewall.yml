@@ -1,0 +1,13 @@
+---
+# The host firewall (ADR-0028, https://docs.hardstaq.com/mainbus/node-firewall.html), after the nodes are
+# prepared and before RKE2 starts on them, one node at a time: each change
+# loads with an automatic rollback and is confirmed from outside before the
+# next node. The first failure stops the run.
+- name: Host firewall, one node at a time
+  hosts: mainbus_nodes
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  max_fail_percentage: 0
+  roles:
+    - node_firewall

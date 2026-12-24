@@ -1,0 +1,639 @@
+---
+# RKE2 server on Leap Micro. Run with `serial: 1`: the first server
+# initialises the cluster, the others join it one at a time.
+
+- name: Create the RKE2 configuration directory
+  ansible.builtin.file:
+    path: /etc/rancher/rke2
+    state: directory
+    mode: "0755"
+
+# The first-server guard (vars/main.yml, rke2_server_init_refusals): the
+# first server's config.yaml has no `server:`, so a first server without an
+# etcd of its own would start a new cluster. Before that file is written,
+# the other servers are probed from it and read, but only while it has no
+# etcd: a rerun on a running cluster reads nothing more, even with another
+# server down.
+- name: Look for the first server's own etcd
+  ansible.builtin.stat:
+    path: "{{ rke2_server_etcd_dir }}"
+    get_checksum: false
+  register: rke2_server_first_etcd
+  when: rke2_server_is_first | bool
+
+# On the address the others would join on (vars/main.yml): on hcloud the
+# public one never answers on 9345, which would read as "not running".
+- name: Probe the other servers' RKE2 supervisor port
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[item].mainbus_node_ip }}"
+    port: 9345
+    timeout: "{{ rke2_server_init_probe_timeout }}"
+  loop: "{{ rke2_server_init_peers }}"
+  register: rke2_server_init_probe
+  failed_when: false
+  changed_when: false
+  when: rke2_server_is_first | bool and not rke2_server_first_etcd.stat.exists
+
+- name: Look for the other servers' etcd
+  ansible.builtin.stat:
+    path: "{{ rke2_server_etcd_dir }}"
+    get_checksum: false
+  delegate_to: "{{ item }}"
+  loop: "{{ rke2_server_init_peers }}"
+  register: rke2_server_init_peer_etcd
+  ignore_unreachable: true
+  failed_when: false
+  when: rke2_server_is_first | bool and not rke2_server_first_etcd.stat.exists
+
+- name: Refuse to start a new cluster beside a running one
+  ansible.builtin.assert:
+    that: rke2_server_init_refusals | length == 0
+    fail_msg: >-
+      {{ inventory_hostname }}, the first server of environment {{ mainbus_environment }}, has no
+      etcd of its own ({{ rke2_server_etcd_dir }}), so this run would start a new cluster on it, but:
+      {{ rke2_server_init_refusals | join('; ') }}. Restore or rebuild, never init: bring it back
+      with mainbus rebuild -e {{ mainbus_environment }} --node {{ inventory_hostname }}
+      (https://docs.hardstaq.com/mainbus/maintenance.html#rebuild-a-node), or remove the rest with mainbus down first.
+    quiet: true
+  when: rke2_server_is_first | bool
+
+# The network guard (vars/main.yml, rke2_server_network_refusals): the
+# service and pod CIDRs cannot change once the cluster exists. The file
+# holds the join token, so the read is never logged.
+- name: Read the RKE2 configuration the server has
+  ansible.builtin.slurp:
+    src: "{{ rke2_server_config_file }}"
+  register: rke2_server_config_before
+  failed_when: false
+  no_log: true
+
+- name: Refuse to change the cluster's networks
+  ansible.builtin.assert:
+    that: rke2_server_network_refusals | length == 0
+    fail_msg: >-
+      {{ inventory_hostname }} of environment {{ mainbus_environment }} already runs on other networks
+      than {{ mainbus_env_file }} asks for: {{ rke2_server_network_refusals | join('; ') }}. A cluster's
+      service and pod CIDRs are fixed at its first start. Set network.service_cidr and network.pod_cidr
+      back to what the server has, or build the environment again from scratch with the new ones
+      (https://docs.hardstaq.com/mainbus/environments.html#cluster-networks). Its RKE2 configuration is left as it is.
+    quiet: true
+
+# The file holds the join token (templates/config.yaml.j2, token:), so a run
+# with --diff must not print it. diff: false, not no_log, so a failure still
+# shows its message ("Write the failover token" in node_base sets both).
+- name: Write the RKE2 configuration
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: "{{ rke2_server_config_file }}"
+    mode: "0600"
+  register: rke2_server_config
+  diff: false
+
+- name: Create the RKE2 drop-in directory
+  ansible.builtin.file:
+    path: "{{ rke2_server_dropin_dir }}"
+    state: directory
+    mode: "0755"
+
+# Non-root pods get their raw block devices (KubeVirt, the template explains
+# why). Before the installer's snapshot below, like config.yaml, so a new
+# server's first RKE2 start already has it. On a running server the restart
+# below goes by what containerd runs, not by whether this file changed.
+- name: Let non-root pods open their block devices
+  ansible.builtin.template:
+    src: nonroot-devices.yaml.j2
+    dest: "{{ rke2_server_nonroot_devices_dropin }}"
+    mode: "0600"
+
+# The VPN pod may set net.ipv4.ip_forward in its own namespace (the template
+# explains why). Before the installer's snapshot, like the drop-in above; on
+# a running server the restart below goes by what the kubelet runs.
+- name: Let pods turn on IPv4 forwarding in their own namespace
+  ansible.builtin.template:
+    src: ip-forward.yaml.j2
+    dest: "{{ rke2_server_ip_forward_dropin }}"
+    mode: "0600"
+
+# When the kubelet deletes unused images (the template explains the
+# thresholds). Before the installer's snapshot, like the drop-ins above; on
+# a running server the restart below goes by what the kubelet runs.
+- name: Set the kubelet's image garbage collection thresholds
+  ansible.builtin.template:
+    src: image-gc.yaml.j2
+    dest: "{{ rke2_server_image_gc_dropin }}"
+    mode: "0600"
+
+# Whether RKE2 is installed: a new server gets the drop-ins below that a
+# check may refuse (the reservations, the ID range per user namespace)
+# before the installer's snapshot; an installed one only once those checks
+# passed, further down, so a refused run leaves the file the running
+# kubelet started with and its next start (a reboot, mainbus maintain) does
+# not take what mainbus up refused.
+- name: Check whether RKE2 is installed
+  ansible.builtin.command: rpm -q rke2-server  # noqa: command-instead-of-module
+  register: rke2_server_rpm
+  changed_when: false
+  failed_when: false
+
+# What the kubelet keeps off its pods for the node itself, and when it
+# evicts for memory (the template explains it; environment.yml's kubelet
+# section). The preflight judged the section; the node's own size is
+# judged here, the only one known on hcloud. Before the installer's
+# snapshot on a new server, like the drop-ins above; on an installed one
+# below, once the node's pods fit, and the restart goes by what the
+# kubelet runs.
+- name: Check the kubelet's reservations against the node's size
+  ansible.builtin.assert:
+    that: rke2_server_kubelet_size_problems | length == 0
+    fail_msg: "{{ rke2_server_kubelet_size_problems | join(' ') }}"
+    quiet: true
+  vars:
+    rke2_server_kubelet_size_problems: >-
+      {{ mainbus_env | mainbus_kubelet_problems(mainbus_env_file, rke2_server_kubelet_node_size) }}
+
+- name: Set the kubelet's reservations and memory eviction
+  ansible.builtin.template:
+    src: kubelet-reserves.yaml.j2
+    dest: "{{ rke2_server_kubelet_reserves_dropin }}"
+    mode: "0600"
+  when: rke2_server_rpm.rc != 0
+
+# Graceful node shutdown (the templates explain it;
+# https://docs.hardstaq.com/mainbus/local-environment.html#graceful-node-shutdown).
+# logind's limit first, before the installer's
+# snapshot like the drop-ins above, and reloaded at once, so the kubelet
+# finds it when it starts and takes its delay lock for the whole table.
+- name: Create logind's drop-in directory
+  ansible.builtin.file:
+    path: "{{ rke2_server_logind_dropin | dirname }}"
+    state: directory
+    mode: "0755"
+
+- name: Let a delay lock hold a shutdown back for the kubelet's table
+  ansible.builtin.template:
+    src: logind-shutdown.conf.j2
+    dest: "{{ rke2_server_logind_dropin }}"
+    mode: "0644"
+  register: rke2_server_logind_result
+
+# SIGHUP makes logind read its configuration again (as the kubelet itself
+# would do it); sessions are kept. Here, not in a handler: the kubelet must
+# find the limit when RKE2 starts or restarts below.
+- name: Reload logind  # noqa: no-handler
+  ansible.builtin.command:
+    argv: [systemctl, kill, --signal=SIGHUP, systemd-logind.service]
+  when: rke2_server_logind_result is changed
+  changed_when: true
+
+- name: Create RKE2's kubelet drop-in directory
+  ansible.builtin.file:
+    path: "{{ rke2_server_kubelet_dropin_dir }}"
+    state: directory
+    mode: "0700"
+
+# On a running server the restart below goes by what the kubelet runs.
+- name: Let the kubelet stop the pods by priority at a shutdown
+  ansible.builtin.template:
+    src: kubelet-shutdown.conf.j2
+    dest: "{{ rke2_server_shutdown_dropin }}"
+    mode: "0600"
+
+# The IDs of a pod with its own user namespace (the template explains it;
+# ADR-0042). On a new server here; on an installed one below, only once no
+# pod on the node holds a range of another size, and the restart goes by
+# what the kubelet runs.
+- name: Give each pod with its own user namespace the CI job pod's ID range
+  ansible.builtin.template:
+    src: kubelet-userns.conf.j2
+    dest: "{{ rke2_server_userns_dropin }}"
+    mode: "0600"
+  when: rke2_server_rpm.rc != 0
+
+# Pod traffic encryption (environment.yml network.encrypt_pod_traffic; the
+# template explains it). rke2-canal is the CNI: its values must be in RKE2's
+# manifests directory before the first start, Flux comes too late. Off and
+# never on: nothing is written, RKE2 runs its default (VXLAN). Off after
+# being on: the file stays, saying vxlan, so the cluster's HelmChartConfig
+# follows. The preflight refuses either change on a running cluster unless
+# told otherwise (https://docs.hardstaq.com/mainbus/node-firewall.html). On hcloud always, whatever the
+# backend: flannel's interface and the pods' MTU differ from the chart's
+# defaults there (ADR-0038, "Network").
+- name: Look for the pod network's settings
+  ansible.builtin.stat:
+    path: "{{ rke2_server_canal_config }}"
+  register: rke2_server_canal_config_file
+
+- name: Look for RKE2's manifests directory
+  ansible.builtin.stat:
+    path: "{{ rke2_server_canal_config | dirname }}"
+  register: rke2_server_manifests_dir
+
+# Only before RKE2's first start: a running RKE2 made them, with its own
+# modes. The server directory too, which RKE2 creates 0700 and leaves as it
+# finds it (it holds the cluster's TLS keys), not with the default 0755 a
+# parent would get.
+- name: Create RKE2's server and manifests directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - "{{ rke2_server_canal_config | dirname | dirname }}"
+    - "{{ rke2_server_canal_config | dirname }}"
+  when: >-
+    (mainbus_pod_traffic_encryption | bool or mainbus_provider == 'hcloud')
+    and not rke2_server_manifests_dir.stat.exists
+
+- name: Write the pod network's settings
+  ansible.builtin.template:
+    src: canal-config.yaml.j2
+    dest: "{{ rke2_server_canal_config }}"
+    mode: "0600"
+  when: >-
+    mainbus_pod_traffic_encryption | bool or mainbus_provider == 'hcloud'
+    or rke2_server_canal_config_file.stat.exists
+
+# The API server's authentication configuration (authentik, ADR-0017): its
+# directory, a configuration without authenticators if there is none, its
+# SELinux label, and cluster_access's drop-in, written by cluster_access's
+# own tasks. Before the installer's snapshot, like the drop-ins above, so
+# the API server starts with --authentication-config from its first boot
+# and 45-cluster-access.yml only rewrites the file (the API server reloads
+# it) instead of restarting RKE2 on every server while Flux deploys. Not part
+# of the restart below: on a running server cluster_access handles it.
+- name: Prepare the API server's authentication configuration
+  ansible.builtin.include_role:
+    name: cluster_access
+    tasks_from: first_start
+
+# The installation's own registry (templates/registries.yaml.j2, ADR-0029):
+# the registry account from its generated secret, decrypted on the
+# workstation with the environment's age key, kept in memory only. Before
+# the installer's snapshot, like config.yaml, so a new server's first start
+# already has it.
+- name: Read the registry account from its generated secret
+  ansible.builtin.command:
+    cmd: "{{ mainbus_bin_dir }}/sops decrypt {{ mainbus_registry_secret_file | quote }}"
+  environment:
+    SOPS_AGE_KEY_FILE: "{{ mainbus_age_key }}"
+  delegate_to: "{{ groups['hypervisor'] | first }}"
+  run_once: true
+  register: rke2_server_registry_secret
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Stop without the registry account
+  ansible.builtin.assert:
+    that: rke2_server_registry_secret.rc == 0
+    fail_msg: >-
+      Cannot decrypt {{ mainbus_registry_secret_file }}. It is generated by
+      `mainbus secrets-init` (mainbus up's preflight checks it); see https://docs.hardstaq.com/mainbus/secrets.html.
+    quiet: true
+
+- name: Write the registry configuration
+  ansible.builtin.template:
+    src: registries.yaml.j2
+    dest: "{{ rke2_server_registries }}"
+    mode: "0600"
+  vars:
+    rke2_server_registry_account: "{{ (rke2_server_registry_secret.stdout | from_yaml).stringData }}"
+  register: rke2_server_registries_result
+  no_log: true
+
+# Before the installer's snapshot below, like config.yaml, so it is in it.
+- name: Write the pods' resolv.conf
+  ansible.builtin.template:
+    src: resolv.conf.j2
+    dest: "{{ rke2_server_resolv_conf }}"
+    mode: "0644"
+  when: mainbus_pod_nameservers | default([]) | length > 0
+  register: rke2_server_resolv
+
+- name: Create the static pod directory
+  ansible.builtin.file:
+    path: /var/lib/rancher/rke2/agent/pod-manifests
+    state: directory
+    mode: "0755"
+
+# kube-vip holds the control-plane VIP. Static pod, so it runs before the
+# cluster can schedule anything. Generated with `kube-vip manifest pod` from
+# the pinned version; the kubeconfig path is adapted to RKE2 and requests are added.
+# On libvirt only: on hcloud the API is on the Load Balancer and there is no
+# layer 2 to announce on (ADR-0038, "No kube-vip on hcloud"), so a static pod
+# left there is removed and the kubelet stops it.
+- name: Install the kube-vip static pod
+  ansible.builtin.template:
+    src: kube-vip.yaml.j2
+    dest: "{{ rke2_server_kube_vip_manifest }}"
+    mode: "0600"
+  when: mainbus_provider == 'libvirt'
+
+- name: Remove the kube-vip static pod
+  ansible.builtin.file:
+    path: "{{ rke2_server_kube_vip_manifest }}"
+    state: absent
+  when: mainbus_provider != 'libvirt'
+
+# Before any snapshot is created below, so the change is in its base.
+- name: Keep the RKE2 repository disabled
+  ansible.builtin.include_tasks: repository.yml
+
+# Installs only. Upgrades of an installed RKE2 go through `mainbus maintain`
+# (node_maintenance), which drains the node first.
+- name: Install RKE2
+  when: rke2_server_rpm.rc != 0
+  block:
+    - name: Install RKE2 into a new snapshot
+      ansible.builtin.include_tasks: install.yml
+
+    # Returns only once the same node is fully booted (node_reboot).
+    - name: Reboot into the snapshot with RKE2
+      ansible.builtin.include_role:
+        name: node_reboot
+
+    # The installer's snapshot is the first one node_base did not see boot.
+    - name: Check the update settings in the snapshot with RKE2
+      ansible.builtin.include_role:
+        name: node_base
+        tasks_from: check_no_self_update
+
+# containerd's directory, the images disk's mount (node_base), has the label
+# RKE2's policy gives it (container_var_lib_t) only once rke2-selinux is
+# installed, above: node_base mounts it earlier, when the policy does not
+# know the path yet and restorecon gives var_lib_t. What containerd creates
+# inherits its directory's label, and with var_lib_t the pods' sandboxes exit
+# with 127 and etcd never starts. So it is labelled here, before
+# RKE2 starts, recursively: a fresh directory is empty, and on a node where
+# containerd already ran under the wrong label this repairs what it created.
+# Compared with the policy, so a correct node is left as it is.
+- name: Read the SELinux label of containerd's directory
+  ansible.builtin.command:
+    argv: [stat, -c, "%C", "{{ rke2_server_containerd_dir }}"]
+  register: rke2_server_containerd_label
+  changed_when: false
+
+- name: Read the label RKE2's policy gives containerd's directory
+  ansible.builtin.command:
+    argv: [matchpathcon, -n, "{{ rke2_server_containerd_dir }}"]
+  register: rke2_server_containerd_policy_label
+  changed_when: false
+
+- name: Label containerd's directory as RKE2's policy says
+  ansible.builtin.command:
+    argv: [restorecon, -R, "{{ rke2_server_containerd_dir }}"]
+  when: rke2_server_containerd_label.stdout != rke2_server_containerd_policy_label.stdout
+  changed_when: true
+
+# A first start pulls RKE2's runtime image from docker.io and fails the unit
+# when that pull fails once ("failed to get runtime
+# image ... all endpoints failed", the unit's own restart then came up). Try
+# the start again rather than stopping the whole run.
+- name: Enable and start rke2-server
+  ansible.builtin.systemd_service:
+    name: rke2-server.service
+    enabled: true
+    state: started
+  register: rke2_server_start
+  until: rke2_server_start is succeeded
+  retries: 3
+  delay: 15
+
+- name: Wait for the local API server to be ready
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} get --raw /readyz"
+  register: rke2_server_ready
+  until: rke2_server_ready.rc == 0
+  retries: 60
+  delay: 10
+  changed_when: false
+
+# After the kubelet's first start, so /var/lib/kubelet is the kubelet's own
+# directory and carries its label; the profile needs no restart.
+- name: Install the CI pods' seccomp profile
+  ansible.builtin.include_tasks: seccomp.yml
+
+# Restart on what is running, not on what changed in this run (as in
+# cluster_access): a server that was running before the drop-in existed, or
+# a run that wrote it and failed before the restart, is caught here on the
+# next run. A new server started with the drop-in and is not restarted.
+- name: Read the running containerd's CRI configuration
+  ansible.builtin.command:
+    cmd: "{{ rke2_server_crictl }} info"
+  register: rke2_server_crictl_info
+  changed_when: false
+
+- name: Read the running kubelet's configuration
+  ansible.builtin.command:
+    cmd: "{{ rke2_server_kubelet_configz_cmd }}"
+  register: rke2_server_kubelet_configz
+  until: rke2_server_kubelet_configz.rc == 0
+  retries: 30
+  delay: 5
+  changed_when: false
+
+# What the running RKE2 rendered from registries.yaml at its start: the
+# registry's hosts.toml exists only once RKE2 started with the file.
+- name: Read the running containerd's configuration for the registry
+  ansible.builtin.stat:
+    path: "{{ rke2_server_registry_hosts_toml }}"
+  register: rke2_server_registry_hosts
+
+- name: Read the running API server's static pod
+  ansible.builtin.slurp:
+    src: "{{ rke2_server_apiserver_manifest }}"
+  register: rke2_server_apiserver_pod
+
+# A kubelet restarted with the reservations admits the node's pods again
+# against the smaller Allocatable and rejects those that no longer fit
+# (OutOfcpu, OutOfmemory) instead of keeping them. So before that restart,
+# the requests of the pods bound to this node are summed against what
+# Allocatable will be, and a node where they do not fit stops the run here,
+# before anything is restarted. Only when the running kubelet lacks them.
+# The same restart lowers the pods' cgroup limit (kubepods.slice) to the
+# capacity less both reservations and starts the memory eviction, which
+# act on what the pods use, not on what they request: the node's memory
+# in use is read too, and checked against the limit, the hard eviction of
+# the pods' Allocatable and the soft eviction. The two cgroup reads may
+# fail (a cgroupfs kubelet has no kubepods.slice): their empty output
+# reaches the check, which refuses unreadable input with its numbers.
+- name: Read this node and its pods for the reservations' restart
+  ansible.builtin.command:
+    cmd: "{{ item }}"
+  loop:
+    - "{{ mainbus_rke2_kubectl }} get node {{ inventory_hostname }} -o json"
+    - "{{ mainbus_rke2_kubectl }} get pods -A --field-selector spec.nodeName={{ inventory_hostname }} -o json"
+    - cat /proc/meminfo
+    - cat {{ rke2_server_kubepods_cgroup }}/memory.current
+    - cat {{ rke2_server_kubepods_cgroup }}/memory.stat
+  register: rke2_server_fit_reads
+  changed_when: false
+  failed_when: rke2_server_fit_reads.rc != 0 and rke2_server_kubepods_cgroup not in item
+  when: not (rke2_server_kubelet_reserves_running | bool)
+
+- name: Refuse the restart when the node's pods would not fit its new Allocatable
+  ansible.builtin.assert:
+    that: rke2_server_kubelet_fit.fits | bool
+    fail_msg: >-
+      {{ inventory_hostname }}'s pods request {{ rke2_server_kubelet_fit.requested.cpu_m }}m of CPU and
+      {{ rke2_server_kubelet_fit.requested.memory_mib }}Mi of memory, more than the
+      {{ rke2_server_kubelet_fit.allocatable.cpu_m }}m and {{ rke2_server_kubelet_fit.allocatable.memory_mib }}Mi
+      Allocatable would be with the kubelet section of {{ mainbus_env_file }} (capacity
+      {{ rke2_server_kubelet_fit.capacity.cpu_m }}m and {{ rke2_server_kubelet_fit.capacity.memory_mib }}Mi less
+      {{ rke2_server_kubelet_reserved_total.cpu_m }}m and {{ rke2_server_kubelet_reserved_total.memory_mib }}Mi).
+      Its kubelet, restarted with them, would reject the pods that no longer fit. Neither RKE2 nor its
+      drop-in {{ rke2_server_kubelet_reserves_dropin }} was changed, so mainbus up stops here on this node:
+      lower the requests on this node or the reservations, and run mainbus up again
+      (https://docs.hardstaq.com/mainbus/environments.html#the-kubelet-section).
+    quiet: true
+  vars:
+    rke2_server_node_object: "{{ rke2_server_fit_reads.results[0] }}"
+    rke2_server_node_pods: "{{ rke2_server_fit_reads.results[1] }}"
+  when: not (rke2_server_kubelet_reserves_running | bool)
+
+- name: Refuse the restart when the node's memory in use would not fit its new limits
+  ansible.builtin.assert:
+    that: rke2_server_kubelet_memory_fit.fits | bool
+    fail_msg: >-
+      {{ inventory_hostname }}'s pods use {{ rke2_server_kubelet_memory_fit.pods_working_set_mib }}Mi of memory
+      (working set of {{ rke2_server_kubepods_cgroup }}) against the
+      {{ rke2_server_kubelet_memory_fit.pods_limit_mib }}Mi limit the restart gives them (capacity
+      {{ rke2_server_kubelet_memory_fit.capacity_mib }}Mi less both reservations), which they must stay
+      under by more than the hard eviction threshold of {{ rke2_server_kubelet_memory_fit.hard_eviction_mib }}Mi
+      (under {{ rke2_server_kubelet_memory_fit.pods_hard_eviction_mib }}Mi, the new memory Allocatable,
+      or the kubelet evicts them at once), and the node has
+      {{ rke2_server_kubelet_memory_fit.available_mib }}Mi available against the soft eviction threshold of
+      {{ rke2_server_kubelet_memory_fit.soft_eviction_mib }}Mi
+      {{- '' if rke2_server_kubelet_memory_fit.known else ' (unreadable, which counts as not fitting)' }}.
+      Restarted with the kubelet section of {{ mainbus_env_file }}, the kernel would reclaim or OOM-kill
+      inside the pods' cgroup, or the kubelet would start evicting. Neither RKE2 nor its drop-in
+      {{ rke2_server_kubelet_reserves_dropin }} was changed, so mainbus up stops here on this node: move or
+      stop what uses the memory on this node (mainbus maintain drains it), or lower the reservations, and run
+      mainbus up again (https://docs.hardstaq.com/mainbus/environments.html#the-kubelet-section).
+    quiet: true
+  vars:
+    rke2_server_node_object: "{{ rke2_server_fit_reads.results[0] }}"
+    rke2_server_node_meminfo: "{{ rke2_server_fit_reads.results[2] }}"
+    rke2_server_kubepods_current: "{{ rke2_server_fit_reads.results[3] }}"
+    rke2_server_kubepods_stat: "{{ rke2_server_fit_reads.results[4] }}"
+  when: not (rke2_server_kubelet_reserves_running | bool)
+
+# Only now on an installed server, once its pods fit (above).
+- name: Set the kubelet's reservations and memory eviction on an installed server
+  ansible.builtin.template:
+    src: kubelet-reserves.yaml.j2
+    dest: "{{ rke2_server_kubelet_reserves_dropin }}"
+    mode: "0600"
+  when: rke2_server_rpm.rc == 0
+
+# A kubelet restarted with another ID range per pod refuses to start while a
+# pod it gave the old range to is still on the node (templates/
+# kubelet-userns.conf.j2): every pod on the node would be left without its
+# kubelet. Only pods with hostUsers: false have such a range, CI job pods
+# and any customer pod that asks for one; none of MainBus's own. The node
+# must be drained first, then this run goes on.
+- name: Look for pods holding a user namespace range on this node
+  ansible.builtin.find:
+    paths: "{{ rke2_server_kubelet_pods_dir }}"
+    patterns: userns
+    depth: 2
+    recurse: true
+  register: rke2_server_userns_pods
+  when: not (rke2_server_userns_running | bool)
+
+- name: Refuse to restart the kubelet with another ID range under such pods
+  ansible.builtin.assert:
+    that:
+      - rke2_server_userns_pods.matched == 0
+    fail_msg: >-
+      {{ inventory_hostname }}'s kubelet gives pods with their own user namespace another number of IDs than
+      {{ rke2_server_userns_ids_per_pod }}, and {{ rke2_server_userns_pods.matched }} pod(s) on it hold such a range
+      ({{ rke2_server_userns_pods.files | map(attribute='path') | map('dirname') | map('basename') | join(', ') }}):
+      a kubelet restarted now would not start. Drain the node (`kubectl drain {{ inventory_hostname }}
+      --ignore-daemonsets --delete-emptydir-data`), wait for those pods' directories under
+      {{ rke2_server_kubelet_pods_dir }} to go, run again, then uncordon it. The drop-in
+      {{ rke2_server_userns_dropin }} was not changed, so the kubelet's next start keeps the range it has.
+    quiet: true
+  when: not (rke2_server_userns_running | bool)
+
+# Only now on an installed server, once no pod holds a range (above).
+- name: Give each pod with its own user namespace the CI job pod's ID range on an installed server
+  ansible.builtin.template:
+    src: kubelet-userns.conf.j2
+    dest: "{{ rke2_server_userns_dropin }}"
+    mode: "0600"
+  when: rke2_server_rpm.rc == 0
+
+# Here, not in a handler: Ansible cannot run include_role from a handler,
+# and this server must be restarted and checked before the next one starts
+# (serial: 1, any_errors_fatal in playbooks/30-rke2.yml). One restart for
+# every reason: a changed config.yaml or resolv.conf on a server installed
+# before this run (on a new one the reboot above started RKE2 with them), or
+# a running containerd without the non-root devices option, or a running
+# kubelet that does not allow the VPN pod's forwarding sysctl or has other
+# image garbage collection thresholds or other reservations or memory
+# eviction or another graceful shutdown table or another ID range per
+# user namespace, or
+# a containerd started before registries.yaml existed, or an API server that
+# keeps pods on a lost node for longer than rke2_server_pod_eviction_seconds.
+- name: Restart RKE2 to apply its configuration
+  ansible.builtin.include_tasks: restart.yml
+  when: >-
+    (rke2_server_rpm.rc == 0
+     and (rke2_server_config is changed or rke2_server_resolv is changed
+          or rke2_server_registries_result is changed))
+    or not rke2_server_registry_hosts.stat.exists
+    or not (rke2_server_nonroot_devices_running | bool)
+    or not (rke2_server_ip_forward_running | bool)
+    or not (rke2_server_image_gc_running | bool)
+    or not (rke2_server_kubelet_reserves_running | bool)
+    or not (rke2_server_shutdown_running | bool)
+    or not (rke2_server_userns_running | bool)
+    or not (rke2_server_pod_eviction_running | bool)
+
+# Graceful node shutdown takes effect only if logind took the limit and
+# the running kubelet holds its delay lock. Neither is in the kubelet's
+# configz: read on the node. The kubelet takes the lock as it starts, so
+# a server just (re)started may need a moment.
+- name: Read logind's limit for delay locks
+  ansible.builtin.command:
+    argv: [busctl, get-property, org.freedesktop.login1, /org/freedesktop/login1,
+           org.freedesktop.login1.Manager, InhibitDelayMaxUSec]
+  register: rke2_server_logind_delay
+  until: rke2_server_logind_delay.rc == 0 and rke2_server_logind_delay_ok | bool
+  retries: 6
+  delay: 5
+  changed_when: false
+  failed_when: false
+
+- name: Read the shutdown inhibitor locks
+  ansible.builtin.command:
+    argv: [systemd-inhibit, --list, --no-legend, --no-pager]
+  register: rke2_server_inhibitors
+  until: rke2_server_inhibitors.rc == 0 and rke2_server_shutdown_lock_held | bool
+  retries: 24
+  delay: 5
+  changed_when: false
+  failed_when: false
+
+- name: Check that a shutdown waits for the kubelet to stop the pods
+  ansible.builtin.assert:
+    that:
+      - rke2_server_logind_delay_ok | bool
+      - rke2_server_shutdown_lock_held | bool
+    fail_msg: >-
+      {{ inventory_hostname }} would shut down without stopping its pods first
+      (https://docs.hardstaq.com/mainbus/local-environment.html#graceful-node-shutdown):
+      {{ ('logind lets a delay lock hold a shutdown for ' ~ (rke2_server_logind_delay.stdout | default('?') | trim)
+          ~ ' microseconds, less than the ' ~ rke2_server_shutdown_grace_total ~ ' s of the kubelet table ('
+          ~ rke2_server_logind_dropin ~ ', `systemd-analyze cat-config systemd/logind.conf`); ')
+         if not rke2_server_logind_delay_ok | bool else '' }}
+      {{- ('the kubelet holds no shutdown delay lock (`systemd-inhibit --list`; why: `journalctl -u rke2-server'
+          ~ ' | grep -i "shutdown manager"`, and SELinux denials in `journalctl -b | grep avc:`)')
+         if not rke2_server_shutdown_lock_held | bool else '' }}.
+    quiet: true
+
+# Last: the node is as it will run. The VPN pod's image, so that a failover
+# to this server does not wait for a registry.
+- name: Have the VPN pod's image on this server
+  ansible.builtin.include_tasks: wg_portal_image.yml

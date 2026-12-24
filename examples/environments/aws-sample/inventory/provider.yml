@@ -1,0 +1,44 @@
+---
+# What AWS gave this environment's stable objects (ADR-0046, "mainbus
+# reserve"): in a real environment mainbus reserve writes this file from the
+# stack mainbus-<env>'s Outputs, it is committed and never edited, and
+# mainbus up refuses when AWS and it disagree. Here it is written by hand in
+# that shape, with documentation addresses (RFC 5737) and made-up ids.
+# Read with environment.yml as part of the inventory: the addresses become
+# mainbus_addresses (group_vars), each node's Elastic IP its ansible_host.
+all:
+  vars:
+    mainbus_provider_addresses:
+      # The load balancer's Elastic IP: ingress (80, 443) and the API (6443).
+      loadbalancer: 198.51.100.10
+      # The VPN's Elastic IP (UDP 51821), associated to the floating
+      # secondary address aws.network.vpn_private_ip of the node that holds it.
+      vpn: 198.51.100.20
+    mainbus_provider_aws:
+      # yamllint disable-line rule:line-length
+      stack_id: arn:aws:cloudformation:eu-central-1:123456789012:stack/mainbus-aws-sample/0a1b2c3d-0000-4000-8000-000000000000
+      vpc_id: vpc-0a1b2c3d4e5f60001
+      nodes_subnet_id: subnet-0a1b2c3d4e5f60011
+      loadbalancer_subnet_id: subnet-0a1b2c3d4e5f60012
+      nodes_security_group_id: sg-0a1b2c3d4e5f60021
+      loadbalancer_security_group_id: sg-0a1b2c3d4e5f60022
+      placement_group: mainbus-aws-sample
+      # yamllint disable-line rule:line-length
+      loadbalancer_arn: arn:aws:elasticloadbalancing:eu-central-1:123456789012:loadbalancer/net/mainbus-aws-sample/0a1b2c3d4e5f6001
+      vpn_allocation_id: eipalloc-0a1b2c3d4e5f60031
+      ingress_allocation_id: eipalloc-0a1b2c3d4e5f60032
+  children:
+    mainbus_nodes:
+      hosts:
+        mainbus-node-1:
+          ansible_host: 198.51.100.11
+          mainbus_node_eni: eni-0a1b2c3d4e5f60041
+          mainbus_node_allocation_id: eipalloc-0a1b2c3d4e5f60051
+        mainbus-node-2:
+          ansible_host: 198.51.100.12
+          mainbus_node_eni: eni-0a1b2c3d4e5f60042
+          mainbus_node_allocation_id: eipalloc-0a1b2c3d4e5f60052
+        mainbus-node-3:
+          ansible_host: 198.51.100.13
+          mainbus_node_eni: eni-0a1b2c3d4e5f60043
+          mainbus_node_allocation_id: eipalloc-0a1b2c3d4e5f60053

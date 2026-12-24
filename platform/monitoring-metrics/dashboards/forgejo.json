@@ -1,0 +1,2123 @@
+{
+ "title": "Forgejo",
+ "uid": "mainbus-forgejo",
+ "description": "Forgejo (platform/forgejo): its pods, its counters (gitea_*, ServiceMonitor forgejo; Forgejo serves no request metrics, so requests, errors and latency come from Traefik), resources, its volume and its logs. Written for MainBus (scripts/dashboard-components.py).",
+ "tags": [
+  "mainbus",
+  "forgejo"
+ ],
+ "editable": false,
+ "schemaVersion": 41,
+ "graphTooltip": 1,
+ "time": {
+  "from": "now-1h",
+  "to": "now"
+ },
+ "refresh": "1m",
+ "timezone": "utc",
+ "templating": {
+  "list": []
+ },
+ "annotations": {
+  "list": [
+   {
+    "builtIn": 1,
+    "datasource": {
+     "type": "grafana",
+     "uid": "-- Grafana --"
+    },
+    "enable": true,
+    "hide": true,
+    "iconColor": "rgba(0, 211, 255, 1)",
+    "name": "Annotations & Alerts",
+    "type": "dashboard"
+   }
+  ]
+ },
+ "links": [
+  {
+   "type": "dashboards",
+   "tags": [
+    "mainbus"
+   ],
+   "asDropdown": true,
+   "title": "MainBus",
+   "includeVars": false,
+   "keepTime": true,
+   "icon": "external link",
+   "targetBlank": false
+  }
+ ],
+ "panels": [
+  {
+   "id": 1,
+   "type": "row",
+   "title": "Health",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 0
+   },
+   "panels": []
+  },
+  {
+   "id": 2,
+   "type": "stat",
+   "title": "Pods running",
+   "description": "Pods of the component in phase Running now (kube-state-metrics). Red at none.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum(kube_pod_status_phase{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", phase=\"Running\"}) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "0",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 1
+   }
+  },
+  {
+   "id": 3,
+   "type": "stat",
+   "title": "Pods not ready",
+   "description": "Pods Pending, Failed or Unknown, and Running pods whose Ready condition is false (kube-state-metrics). Completed job pods are not counted.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "(sum(kube_pod_status_phase{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", phase=~\"Pending|Failed|Unknown\"}) or vector(0)) + (count((kube_pod_status_ready{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", condition=\"true\"} == 0) and on (namespace, pod) (kube_pod_status_phase{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", phase=\"Running\"} == 1)) or vector(0))",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "0",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 1
+   }
+  },
+  {
+   "id": 4,
+   "type": "stat",
+   "title": "Restarts in range",
+   "description": "Container restarts over the dashboard's time range (kube-state-metrics).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "round(sum(increase(kube_pod_container_status_restarts_total{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", container=~\".+\"}[$__range]))) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 5
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "0",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 1
+   }
+  },
+  {
+   "id": 5,
+   "type": "stat",
+   "title": "OOM kills in range",
+   "description": "Out-of-memory kills in the component's pods over the time range (cAdvisor, per pod: a container that hit its memory limit). The memory panel below says which container.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "round(sum(increase(container_oom_events_total{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\"}[$__range]))) or vector(0)",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "0",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 12,
+    "y": 1
+   }
+  },
+  {
+   "id": 6,
+   "type": "stat",
+   "title": "Scrape targets down",
+   "description": "Targets of the scrape job(s) forgejo-http that did not answer the last scrape (up is 0). No data: the job is not scraped at all.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "count(up{job=~\"forgejo-http\"} == 0) or (0 * count(up{job=~\"forgejo-http\"}))",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "Not scraped",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 1
+   }
+  },
+  {
+   "id": 7,
+   "type": "stat",
+   "title": "Repositories",
+   "description": "Repositories in Forgejo (gitea_repositories, counted on each scrape).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(gitea_repositories{job=\"forgejo-http\"})",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "No data",
+     "mappings": []
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 1
+   }
+  },
+  {
+   "id": 8,
+   "type": "timeseries",
+   "title": "Objects",
+   "description": "What Forgejo counts in its database on each scrape: users, organisations, repositories, open issues (gitea_*).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(gitea_users{job=\"forgejo-http\"})",
+     "legendFormat": "users"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(gitea_organizations{job=\"forgejo-http\"})",
+     "legendFormat": "organisations"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(gitea_repositories{job=\"forgejo-http\"})",
+     "legendFormat": "repositories"
+    },
+    {
+     "refId": "D",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(gitea_issues_open{job=\"forgejo-http\"})",
+     "legendFormat": "open issues"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 5
+   }
+  },
+  {
+   "id": 9,
+   "type": "timeseries",
+   "title": "Scrape duration",
+   "description": "How long the scrape of /metrics took (scrape_duration_seconds) against the ServiceMonitor's 20 s timeout: Forgejo counts its objects in the database on each scrape, so a slow database shows here first.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(scrape_duration_seconds{job=\"forgejo-http\"})",
+     "legendFormat": "scrape"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "vector(20)",
+     "legendFormat": "scrapeTimeout"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "scrapeTimeout"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 5
+   }
+  },
+  {
+   "id": 10,
+   "type": "row",
+   "title": "Through Traefik",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 12
+   },
+   "panels": []
+  },
+  {
+   "id": 11,
+   "type": "timeseries",
+   "title": "Requests by status",
+   "description": "Requests per second through Traefik to the component's service, by HTTP status (traefik_service_requests_total). 502 and 503: Traefik found no ready pod or the pod did not answer.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (code) (rate(traefik_service_requests_total{service=~\"mainbus-forgejo-forgejo-http-http@kubernetes\"}[$__rate_interval]))",
+     "legendFormat": "{{code}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 13
+   }
+  },
+  {
+   "id": 12,
+   "type": "timeseries",
+   "title": "5xx ratio",
+   "description": "Share of the component's requests answered 5xx, by Traefik or by the component.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum(rate(traefik_service_requests_total{service=~\"mainbus-forgejo-forgejo-http-http@kubernetes\", code=~\"5..\"}[$__rate_interval])) / sum(rate(traefik_service_requests_total{service=~\"mainbus-forgejo-forgejo-http-http@kubernetes\"}[$__rate_interval]))",
+     "legendFormat": "5xx"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 13
+   }
+  },
+  {
+   "id": 13,
+   "type": "timeseries",
+   "title": "Latency p50 / p95 / p99",
+   "description": "Time from Traefik to the component's answer (traefik_service_request_duration_seconds), all requests of the service.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "histogram_quantile(0.5, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~\"mainbus-forgejo-forgejo-http-http@kubernetes\"}[$__rate_interval])))",
+     "legendFormat": "p50"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "histogram_quantile(0.95, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~\"mainbus-forgejo-forgejo-http-http@kubernetes\"}[$__rate_interval])))",
+     "legendFormat": "p95"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "histogram_quantile(0.99, sum by (le) (rate(traefik_service_request_duration_seconds_bucket{service=~\"mainbus-forgejo-forgejo-http-http@kubernetes\"}[$__rate_interval])))",
+     "legendFormat": "p99"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 16,
+    "y": 13
+   }
+  },
+  {
+   "id": 14,
+   "type": "row",
+   "title": "Registry (from Forgejo's request logs)",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 20
+   },
+   "panels": []
+  },
+  {
+   "id": 15,
+   "type": "timeseries",
+   "title": "Pulls and pushes",
+   "description": "Container registry calls per interval (Loki, Forgejo's request lines): pulls are GET and HEAD of manifests, pushes PUT of manifests, blob downloads GET of blobs, uploads POST, PATCH and PUT on blobs/uploads. 401 answers (the token challenge every client gets first) are left out.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum (count_over_time({namespace=\"mainbus-forgejo\", container=\"forgejo\"} |= \"router: completed\" |~ `completed [A-Z]+ /v2/[^ ]+/manifests/` | regexp `completed (?P<method>[A-Z]+) (?P<path>[^ ]+) for [^ ]+ (?P<code>[0-9]{3}) ` | method=~\"GET|HEAD\" | code!=\"401\" [$__auto]))",
+     "legendFormat": "manifest pulls",
+     "queryType": "range"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum (count_over_time({namespace=\"mainbus-forgejo\", container=\"forgejo\"} |= \"router: completed\" |~ `completed [A-Z]+ /v2/[^ ]+/manifests/` | regexp `completed (?P<method>[A-Z]+) (?P<path>[^ ]+) for [^ ]+ (?P<code>[0-9]{3}) ` | method=\"PUT\" | code!=\"401\" [$__auto]))",
+     "legendFormat": "manifest pushes",
+     "queryType": "range"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum (count_over_time({namespace=\"mainbus-forgejo\", container=\"forgejo\"} |= \"router: completed\" |~ `completed [A-Z]+ /v2/[^ ]+/blobs/sha256` | regexp `completed (?P<method>[A-Z]+) (?P<path>[^ ]+) for [^ ]+ (?P<code>[0-9]{3}) ` | method=\"GET\" | code!=\"401\" [$__auto]))",
+     "legendFormat": "blob downloads",
+     "queryType": "range"
+    },
+    {
+     "refId": "D",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum (count_over_time({namespace=\"mainbus-forgejo\", container=\"forgejo\"} |= \"router: completed\" |~ `completed [A-Z]+ /v2/[^ ]+/blobs/uploads` | regexp `completed (?P<method>[A-Z]+) (?P<path>[^ ]+) for [^ ]+ (?P<code>[0-9]{3}) ` | method=~\"POST|PUT|PATCH\" | code!=\"401\" [$__auto]))",
+     "legendFormat": "blob uploads",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 12,
+    "x": 0,
+    "y": 21
+   }
+  },
+  {
+   "id": 16,
+   "type": "timeseries",
+   "title": "Registry errors by status",
+   "description": "Container registry (/v2/) and package API (/api/packages/) answers 4xx and 5xx per interval, 401 left out (Loki). 404 on HEAD of a blob is a client checking before it uploads.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum by (method, code) (count_over_time({namespace=\"mainbus-forgejo\", container=\"forgejo\"} |= \"router: completed\" |~ `completed [A-Z]+ (/v2/|/api/packages/)` | regexp `completed (?P<method>[A-Z]+) (?P<path>[^ ]+) for [^ ]+ (?P<code>[0-9]{3}) ` | code=~\"4..|5..\" | code!=\"401\" [$__auto]))",
+     "legendFormat": "{{method}} {{code}}",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 12,
+    "x": 12,
+    "y": 21
+   }
+  },
+  {
+   "id": 17,
+   "type": "timeseries",
+   "title": "Failed blob uploads",
+   "description": "Blob upload calls (POST, PATCH, PUT on blobs/uploads) answered 4xx or 5xx per interval, 401 left out (Loki): a push that did not land.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum by (code) (count_over_time({namespace=\"mainbus-forgejo\", container=\"forgejo\"} |= \"router: completed\" |~ `completed [A-Z]+ /v2/[^ ]+/blobs/uploads` | regexp `completed (?P<method>[A-Z]+) (?P<path>[^ ]+) for [^ ]+ (?P<code>[0-9]{3}) ` | code=~\"4..|5..\" | code!=\"401\" [$__auto]))",
+     "legendFormat": "{{code}}",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 8,
+    "x": 0,
+    "y": 27
+   }
+  },
+  {
+   "id": 18,
+   "type": "timeseries",
+   "title": "Registry latency p95",
+   "description": "95th percentile of Forgejo's own time for manifest and blob reads, and for blob uploads, per interval, in milliseconds (Loki, the request lines' duration).",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "quantile_over_time(0.95, {namespace=\"mainbus-forgejo\", container=\"forgejo\"} |= \"router: completed\" |~ `completed (GET|HEAD) /v2/[^ ]+/(manifests|blobs)/` | regexp ` in (?P<ms>[0-9.]+)ms` | unwrap ms [$__auto]) by ()",
+     "legendFormat": "reads (ms)",
+     "queryType": "range"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "quantile_over_time(0.95, {namespace=\"mainbus-forgejo\", container=\"forgejo\"} |= \"router: completed\" |~ `completed [A-Z]+ /v2/[^ ]+/blobs/uploads` | regexp ` in (?P<ms>[0-9.]+)ms` | unwrap ms [$__auto]) by ()",
+     "legendFormat": "uploads (ms)",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 8,
+    "x": 8,
+    "y": 27
+   }
+  },
+  {
+   "id": 19,
+   "type": "timeseries",
+   "title": "Package API",
+   "description": "Calls to the other package registries (/api/packages/: npm, Maven, PyPI and the rest) per interval, by method and status (Loki).",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum by (method, code) (count_over_time({namespace=\"mainbus-forgejo\", container=\"forgejo\"} |= \"router: completed\" |~ `completed [A-Z]+ /api/packages/` | regexp `completed (?P<method>[A-Z]+) (?P<path>[^ ]+) for [^ ]+ (?P<code>[0-9]{3}) ` [$__auto]))",
+     "legendFormat": "{{method}} {{code}}",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 8,
+    "x": 16,
+    "y": 27
+   }
+  },
+  {
+   "id": 20,
+   "type": "timeseries",
+   "title": "Bytes through Traefik (all of Forgejo)",
+   "description": "Bytes per second Traefik received for and sent from Forgejo (traefik_service_requests_bytes_total, _responses_bytes_total). Router metrics are off, so the registry's share is not separate: under pull and push load it is most of it.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum(rate(traefik_service_requests_bytes_total{service=~\"mainbus-forgejo-forgejo-http-http@kubernetes\"}[$__rate_interval]))",
+     "legendFormat": "received (pushes)"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum(rate(traefik_service_responses_bytes_total{service=~\"mainbus-forgejo-forgejo-http-http@kubernetes\"}[$__rate_interval]))",
+     "legendFormat": "sent (pulls)"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "Bps",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 0,
+    "y": 33
+   }
+  },
+  {
+   "id": 21,
+   "type": "timeseries",
+   "title": "Data volume (repositories, packages, queue)",
+   "description": "forgejo-data used against its capacity (kubelet volume stats). Repositories, packages and LFS, Actions logs and the queue's LevelDB share it, so package storage is part of this line, not separate. MainBusForgejoVolumeFillingUp watches it.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(kubelet_volume_stats_used_bytes{namespace=\"mainbus-forgejo\", persistentvolumeclaim=\"forgejo-data\"})",
+     "legendFormat": "used"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max(kubelet_volume_stats_capacity_bytes{namespace=\"mainbus-forgejo\", persistentvolumeclaim=\"forgejo-data\"})",
+     "legendFormat": "capacity"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "capacity"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 12,
+    "y": 33
+   }
+  },
+  {
+   "id": 22,
+   "type": "row",
+   "title": "Queues and Actions runners",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 40
+   },
+   "panels": []
+  },
+  {
+   "id": 23,
+   "type": "timeseries",
+   "title": "Queue warnings and errors",
+   "description": "Forgejo log lines at level W, E or F that name a queue, per interval (Loki). Forgejo exports no queue length or worker metrics; Site administration, Monitoring, Queues shows them live.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum by (level) (count_over_time({namespace=\"mainbus-forgejo\", container=\"forgejo\"} |~ `(?i)queue` | regexp `\\) \\[(?P<level>[WEF])\\] ` [$__auto]))",
+     "legendFormat": "{{level}}",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 8,
+    "x": 0,
+    "y": 41
+   }
+  },
+  {
+   "id": 24,
+   "type": "stat",
+   "title": "Runners polling",
+   "description": "Calls Actions runners made asking for work (RunnerService/FetchTask) over the time range (Loki, Forgejo's request lines). It reads No runners while none is registered.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum(count_over_time({namespace=\"mainbus-forgejo\", container=\"forgejo\"} |= \"router: completed\" |= `/api/actions/runner.v1.RunnerService/FetchTask` [$__range]))",
+     "queryType": "instant"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "orange",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     },
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "No runners",
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "No runners"
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "orientation": "auto"
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 41
+   }
+  },
+  {
+   "id": 25,
+   "type": "timeseries",
+   "title": "Runner calls",
+   "description": "Actions runner calls per interval, by call (FetchTask: asking for a job; UpdateTask and UpdateLog: a job running) and status (Loki). Empty while no runner exists.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum by (call, code) (count_over_time({namespace=\"mainbus-forgejo\", container=\"forgejo\"} |= \"router: completed\" |= `/api/actions/runner.v1.RunnerService/` | regexp `completed [A-Z]+ /api/actions/runner.v1.RunnerService/(?P<call>[A-Za-z]+) for [^ ]+ (?P<code>[0-9]{3}) ` [$__auto]))",
+     "legendFormat": "{{call}} {{code}}",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 12,
+    "x": 12,
+    "y": 41
+   }
+  },
+  {
+   "id": 26,
+   "type": "row",
+   "title": "Resources",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 47
+   },
+   "panels": []
+  },
+  {
+   "id": 27,
+   "type": "timeseries",
+   "title": "CPU: busiest pod against request and limit",
+   "description": "Per container, the CPU of its busiest pod (the chart's 5 m recording rule over cAdvisor) against the container's request and limit (kube-state-metrics). A container without a limit draws no limit line.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", container=~\".+\"})",
+     "legendFormat": "{{container}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (kube_pod_container_resource_requests{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", container=~\".+\", resource=\"cpu\"})",
+     "legendFormat": "{{container}} request"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (kube_pod_container_resource_limits{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", container=~\".+\", resource=\"cpu\"})",
+     "legendFormat": "{{container}} limit"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "cores",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".* request"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "orange"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".* limit"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 48
+   }
+  },
+  {
+   "id": 28,
+   "type": "timeseries",
+   "title": "Memory: busiest pod against request and limit",
+   "description": "Per container, the working set of its busiest pod (cAdvisor) against the container's request and limit. At the limit, the kernel kills the container (OOM).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (node_namespace_pod_container:container_memory_working_set_bytes{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", container=~\".+\"})",
+     "legendFormat": "{{container}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (kube_pod_container_resource_requests{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", container=~\".+\", resource=\"memory\"})",
+     "legendFormat": "{{container}} request"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (container) (kube_pod_container_resource_limits{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", container=~\".+\", resource=\"memory\"})",
+     "legendFormat": "{{container}} limit"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "bytes",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".* request"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "orange"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".* limit"
+      },
+      "properties": [
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          10,
+          10
+         ]
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 48
+   }
+  },
+  {
+   "id": 29,
+   "type": "timeseries",
+   "title": "CPU throttled",
+   "description": "Share of CFS periods in which the container was throttled at its CPU limit, all its pods (cAdvisor). None without a CPU limit.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (container) (rate(container_cpu_cfs_throttled_periods_total{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", container=~\".+\"}[$__rate_interval])) / sum by (container) (rate(container_cpu_cfs_periods_total{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", container=~\".+\"}[$__rate_interval]))",
+     "legendFormat": "{{container}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 16,
+    "y": 48
+   }
+  },
+  {
+   "id": 30,
+   "type": "timeseries",
+   "title": "Restarts and OOM kills",
+   "description": "Container restarts per container (kube-state-metrics) and OOM kills in the component's pods (cAdvisor), per interval.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum by (container) (increase(kube_pod_container_status_restarts_total{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\", container=~\".+\"}[$__rate_interval])) > 0",
+     "legendFormat": "restarts {{container}}"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "sum(increase(container_oom_events_total{namespace=~\"mainbus-forgejo\", pod=~\"forgejo-[a-z0-9]+-[a-z0-9]+\"}[$__rate_interval])) > 0",
+     "legendFormat": "OOM kills"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 0,
+    "y": 55
+   }
+  },
+  {
+   "id": 31,
+   "type": "timeseries",
+   "title": "Volumes used",
+   "description": "Each volume's used share of its capacity (kubelet volume stats).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "expr": "max by (persistentvolumeclaim) (kubelet_volume_stats_used_bytes{namespace=~\"mainbus-forgejo\", persistentvolumeclaim=~\".+\"} / kubelet_volume_stats_capacity_bytes{namespace=~\"mainbus-forgejo\", persistentvolumeclaim=~\".+\"})",
+     "legendFormat": "{{persistentvolumeclaim}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 8,
+    "y": 55
+   }
+  },
+  {
+   "id": 32,
+   "type": "row",
+   "title": "Logs",
+   "collapsed": false,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 62
+   },
+   "panels": []
+  },
+  {
+   "id": 33,
+   "type": "timeseries",
+   "title": "Error lines",
+   "description": "Log lines matching `\\) \\[(E|F)\\] |(?i)panic` per interval, per container (Loki).",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum by (container) (count_over_time({namespace=\"mainbus-forgejo\"} |~ `\\) \\[(E|F)\\] |(?i)panic` [$__auto]))",
+     "legendFormat": "{{container}}",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 6,
+    "w": 24,
+    "x": 0,
+    "y": 63
+   }
+  },
+  {
+   "id": 34,
+   "type": "logs",
+   "title": "Error lines",
+   "description": "The component's log lines matching `\\) \\[(E|F)\\] |(?i)panic`, newest first, at most 500 per query (Loki). Every line is in the collapsed row below.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "{namespace=\"mainbus-forgejo\"} |~ `\\) \\[(E|F)\\] |(?i)panic`",
+     "queryType": "range",
+     "maxLines": 500
+    }
+   ],
+   "options": {
+    "showTime": true,
+    "wrapLogMessage": true,
+    "sortOrder": "Descending",
+    "enableLogDetails": true,
+    "dedupStrategy": "none",
+    "prettifyLogMessage": false,
+    "showCommonLabels": false,
+    "showLabels": false
+   },
+   "gridPos": {
+    "h": 10,
+    "w": 24,
+    "x": 0,
+    "y": 69
+   }
+  },
+  {
+   "id": 35,
+   "type": "row",
+   "title": "All log lines",
+   "collapsed": true,
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 79
+   },
+   "panels": [
+    {
+     "id": 36,
+     "type": "logs",
+     "title": "All log lines",
+     "description": "Every log line of the component, newest first, at most 500 per query (Loki).",
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "targets": [
+      {
+       "refId": "A",
+       "datasource": {
+        "type": "loki",
+        "uid": "loki"
+       },
+       "expr": "{namespace=\"mainbus-forgejo\"}",
+       "queryType": "range",
+       "maxLines": 500
+      }
+     ],
+     "options": {
+      "showTime": true,
+      "wrapLogMessage": true,
+      "sortOrder": "Descending",
+      "enableLogDetails": true,
+      "dedupStrategy": "none",
+      "prettifyLogMessage": false,
+      "showCommonLabels": false,
+      "showLabels": false
+     },
+     "gridPos": {
+      "h": 14,
+      "w": 24,
+      "x": 0,
+      "y": 80
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,78 @@
+---
+# The cluster side of `stop` and `start` (tasks/hibernate.yml, tasks/wake.yml;
+# https://docs.hardstaq.com/mainbus/local-environment.html#stop-and-start). Both run on the hypervisor,
+# with the pinned kubectl and the environment's admin kubeconfig (through the
+# VIP, written by `up`), so they need no SSH to a node and still work when
+# one node is down.
+env_power_kubectl: "{{ mainbus_bin_dir }}/kubectl --kubeconfig {{ mainbus_kubeconfig }}"
+
+# The platform database's CloudNativePG Cluster (platform/db). `stop` hibernates it
+# (cnpg.io/hibernation=on: the operator shuts PostgreSQL down cleanly and
+# deletes the instance pods, the volumes stay) before the VMs power off;
+# `start` removes the annotation.
+env_power_cnpg_namespace: mainbus-db
+env_power_cnpg_name: platform
+
+# The field manager of that annotation. Not kubectl's default
+# (kubectl-annotate): Flux's kustomize-controller takes over the fields of
+# every manager whose name starts with "kubectl" and then drops what its
+# manifests do not set, which would remove the annotation at the next
+# reconcile. Fields of other managers it leaves alone.
+env_power_field_manager: mainbus-power
+
+# Seconds. PostgreSQL's smart shutdown waits up to the Cluster's
+# smartShutdownTimeout (15 s, platform/db/cluster.yaml; 180 s upstream)
+# for clients to disconnect before a fast shutdown; three instances.
+env_power_hibernate_timeout: 600
+# After the VMs boot: the API through the VIP answers, then the whole
+# cluster is healthy (nodes Ready, Longhorn volumes not degraded, the platform database
+# Ready, every Flux Kustomization Ready, every pod Ready since the boot),
+# checked every
+# env_power_poll_delay seconds.
+env_power_api_timeout: 600
+# Seconds between attempts to wake the platform database while its webhook is not up yet.
+env_power_wake_delay: 10
+env_power_healthy_timeout: 1200
+env_power_poll_delay: 15
+# Whether tasks/wake.yml adds the Flux variables the ConfigMap
+# mainbus-environment lacks before that wait (the flux role's
+# tasks/missing.yml): start.yml sets it, a drill's health check does not.
+env_power_flux_missing: false
+
+# How the role runs virsh; tests/env_power/stop_run.yml points it at a stub.
+env_power_virsh: virsh --connect {{ mainbus_libvirt_uri }}
+
+# Before the ACPI shutdown, `stop` stops what uses Longhorn volumes
+# (tasks/quiesce.yml): it cordons every node that is not cordoned yet,
+# marking it with this annotation (value "stop") so `start` uncordons only
+# those, deletes the pods that mount a claim, and waits up to
+# env_power_detach_timeout seconds until every Longhorn volume is detached.
+# A volume still attached when systemd shuts a node down can hang it
+# (https://docs.hardstaq.com/mainbus/local-environment.html#a-vm-that-does-not-power-off).
+env_power_cordon_annotation: mainbus.hardstaq.com/cordoned-by
+env_power_detach_timeout: 300
+
+# Seconds `stop` waits, for every VM at once, until each is shut off, read
+# every env_power_shutdown_poll seconds. systemd gives each unit 90 s
+# (DefaultTimeoutStopSec) and nodes took 90 to 92 s with volumes still
+# attached; with them detached a node needs well under
+# that. A VM still running after this fails the run, naming it.
+env_power_shutdown_timeout: 300
+env_power_shutdown_poll: 5
+
+# The mark `stop` sets on each VM it asks to shut down: live metadata of
+# the domain (virsh metadata --live), which libvirt drops when the domain
+# stops, so it outlives neither a shutdown nor a destroy. A running VM that
+# carries it never finished that shutdown, and `start` refuses it at once
+# (tasks/unfinished.yml). Its own namespace: setting metadata replaces
+# whatever the domain holds under the same URI.
+env_power_stop_uri: https://hardstaq.com/ns/mainbus-power/1
+env_power_stop_key: mainbus-power
+#
+# Read by the role but not defaulted here, on purpose; all of this is prose so that no key is added.
+# env_power_state is "running" or "shutdown" and is required by tasks/main.yml. playbooks/start.yml and stop.yml set
+# it; it has no default, so a caller that forgets it fails.
+# Read only when present (vars/main.yml uses default()): preflight_command, set by the playbook that imports the
+# preflight (start.yml, drill.yml, rebuild.yml, 50-maintain.yml), and mainbus_rebuild_node, the extra var of
+# mainbus rebuild. env_power_boot_epoch and env_power_booted_nodes are set by tasks/main.yml itself once the
+# nodes are booted, for the health wait that follows; a caller may also set them.

@@ -1,0 +1,52 @@
+---
+# Reboots a node and returns only when the next task can rely on it: the same
+# machine, a new boot, systemd done starting it, and a fresh SSH connection.
+# Every reboot in the node roles goes through here (node_base, rke2_server,
+# node_maintenance), never through ansible.builtin.reboot directly.
+#
+# ansible.builtin.reboot alone returns as soon as one command (`whoami`)
+# answers with a new boot ID. That says nothing about the rest of the boot,
+# and nothing about which machine answered: when a second
+# `mainbus up` tears the VMs down and recreates them under a running one,
+# its reboot "succeeds" while the next task finds no SSH at the address
+# ("Data could not be sent to remote host", https://docs.hardstaq.com/mainbus/local-environment.html).
+# Hence, after the reboot: a new connection (the reboot module's checks ran
+# over an SSH ControlPersist master), a wait for systemd to finish the boot
+# (sshd up for good, NetworkManager online), and a check that the machine ID
+# is the one from before the reboot, so a replaced node stops the run instead
+# of being configured half-way.
+
+- name: Read the node's machine and boot ID before the reboot
+  ansible.builtin.command: cat /etc/machine-id /proc/sys/kernel/random/boot_id
+  register: node_reboot_before
+  changed_when: false
+
+- name: Reboot
+  ansible.builtin.reboot:
+    reboot_timeout: "{{ node_reboot_timeout }}"
+
+- name: Drop the SSH connection the reboot checks used
+  ansible.builtin.meta: reset_connection
+
+- name: Wait for SSH on a fresh connection
+  ansible.builtin.wait_for_connection:
+    timeout: "{{ node_reboot_timeout }}"
+
+# `--wait` blocks until the boot has finished; `timeout` bounds it. Degraded
+# (a unit failed) still lets the run go on; the roles check what they need.
+- name: Wait for systemd to finish booting
+  ansible.builtin.command: timeout {{ node_reboot_timeout }} systemctl is-system-running --wait
+  register: node_reboot_system
+  changed_when: false
+  failed_when: node_reboot_system.stdout not in ['running', 'degraded']
+
+- name: Read the node's machine and boot ID after the reboot
+  ansible.builtin.command: cat /etc/machine-id /proc/sys/kernel/random/boot_id
+  register: node_reboot_after
+  changed_when: false
+
+- name: Check that the same node came back from the reboot
+  ansible.builtin.assert:
+    that: node_reboot_problems | length == 0
+    fail_msg: "{{ inventory_hostname }}: {{ node_reboot_problems | join('; ') }}"
+    quiet: true

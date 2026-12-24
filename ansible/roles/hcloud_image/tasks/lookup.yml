@@ -1,0 +1,47 @@
+---
+# What the judgements of vars/main.yml read: the environment's SSH key here
+# and in the project, the nodes' Firewall, the server types, the snapshots
+# of this release's OS and a temporary server left by an earlier run. GETs
+# only.
+- name: Look for the environment's SSH key
+  ansible.builtin.stat:
+    path: "{{ mainbus_ssh_key }}.pub"
+  register: hcloud_image_key_file
+
+- name: Its MD5 fingerprint, the form the API lists keys by
+  ansible.builtin.command:
+    argv: [ssh-keygen, -l, -E, md5, -f, "{{ mainbus_ssh_key }}.pub"]
+  register: hcloud_image_key_md5
+  changed_when: false
+  when: hcloud_image_key_file.stat.exists
+
+- name: The fingerprint, empty without a key
+  ansible.builtin.set_fact:
+    hcloud_image_fingerprint: >-
+      {{ (hcloud_image_key_md5.stdout.split()[1] | regex_replace('^MD5:', ''))
+         if hcloud_image_key_file.stat.exists else '' }}
+
+- name: Look up the project's SSH key
+  hetzner.hcloud.ssh_key_info:
+    name: "{{ hcloud_image_ssh_key }}"
+  register: hcloud_image_key_info
+
+- name: Look up the nodes' Firewall
+  hetzner.hcloud.firewall_info:
+    name: "{{ hcloud_image_firewall }}"
+  register: hcloud_image_firewall_info
+
+- name: Look up the server types
+  hetzner.hcloud.server_type_info:
+  register: hcloud_image_type_info
+
+- name: Look up the snapshots of this release's OS
+  hetzner.hcloud.image_info:
+    type: snapshot
+    label_selector: "{{ hcloud_image_selector }}"
+  register: hcloud_image_info
+
+- name: Look up a temporary server of an earlier run
+  hetzner.hcloud.server_info:
+    name: "{{ hcloud_image_server }}"
+  register: hcloud_image_server_info

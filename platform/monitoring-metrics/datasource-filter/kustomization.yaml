@@ -1,0 +1,21 @@
+---
+# The data source filter (README.md, "The data source filter"), part of the
+# Flux Kustomization monitoring-metrics: Grafana's data sources point at it,
+# so it is applied with the release that points them.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - networkpolicy.yaml
+configMapGenerator:
+  - name: datasource-filter-config
+    namespace: mainbus-monitoring
+    files:
+      - nginx.conf
+    options:
+      labels:
+        app.kubernetes.io/name: datasource-filter
+        app.kubernetes.io/part-of: monitoring
+      annotations:
+        # nginx's variables are not Flux variables.
+        kustomize.toolkit.fluxcd.io/substitute: disabled

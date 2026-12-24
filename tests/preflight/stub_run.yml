@@ -1,0 +1,551 @@
+---
+# Runs the preflight (roles/preflight) against a throwaway repository in a
+# temporary directory: a git checkout with its own .sops.yaml, age key and
+# secrets (generated with the real module and the pinned sops), a bare
+# clone as the remote Flux reads (file://, so no SSH and no network), a
+# second bare repository as the code's (the libvirt sample has two sources,
+# ADR-0040), read at an annotated tag, a
+# stub virsh, a stub kubectl and the pinned tools linked into a stub bin
+# directory. Nothing outside the temporary directory is read or written but
+# the pinned tools; no lab, no libvirt (the running group needs libvirt's
+# Python binding and is tested by tests/env_power/judgements.yml).
+# - everything there: passes, quickly, with and without a cluster;
+# - each problem alone: refused with that problem and its fix, one message;
+# - several problems: all of them in the one message;
+# - what it cannot check (the remote has a commit this checkout lacks):
+#   a warning, not a refusal;
+# - the environment's data root outside the code, derived from the
+#   inventory as bin/mainbus runs it, and a code root without ansible.cfg
+#   (data_root.yml).
+- name: The preflight with stubs
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    repo: "{{ stub_dir }}/repo"
+    real_bin: "{{ lookup('ansible.builtin.env', 'HOME') }}/.cache/mainbus/bin/{{ mainbus_release }}"
+    # The environment's data root is the throwaway repository; the code
+    # root (the release file, the scripts) stays this checkout.
+    mainbus_data_dir: "{{ repo }}"
+    mainbus_secrets_dir: "{{ stub_dir }}/secrets"
+    mainbus_bin_dir: "{{ stub_dir }}/bin"
+    mainbus_flux_sync: "{{ test_flux_sync }}"
+    test_flux_sync:
+      url: file://{{ stub_dir }}/remote.git
+      ref: refs/heads/master
+      path: clusters/{{ mainbus_environment }}
+      known_hosts: [example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST]
+      deploy_key_hint: gh repo deploy-key add (the hint)
+    # The libvirt sample has two sources (ADR-0040): the code is a second
+    # throwaway repository, read at an annotated tag (file:// too).
+    mainbus_code: "{{ test_code }}"
+    test_code:
+      url: file://{{ stub_dir }}/code.git
+      ref: refs/tags/v0.2.0
+      known_hosts: [example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST]
+      deploy_key_hint: gh repo deploy-key add (the code hint)
+    mainbus_generated_secrets:
+      - file: customer-objects/forgejo-images.sops.yaml
+        name: forgejo-images
+        namespace: mainbus-forgejo
+        type: kubernetes.io/basic-auth
+        data:
+          username: {value: mainbus-images}
+          password: {generate: password, length: 20}
+      - file: app/app-a.sops.yaml
+        name: app-a
+        namespace: app
+        data:
+          password: {generate: password, length: 20}
+      - file: app/app-b.sops.yaml
+        name: app-b
+        namespace: app
+        data:
+          password: {template: "${app/app-a/password}"}
+    mainbus_typed_secrets: "{{ test_typed }}"
+    test_typed:
+      - {file: mail/mail-upstream.sops.yaml, name: mail-upstream, namespace: mail, keys: [TOKEN]}
+    hypervisor_check_kvm_device: "{{ stub_dir }}/kvm"
+    env_secrets_virsh: "{{ stub_dir }}/virsh"
+    env_secrets_node_addresses: []
+    preflight_kubectl: "{{ stub_dir }}/kubectl"
+    # Every group but running; the commands the role looks for by default.
+    test_checks: [workstation, environment, secrets, flux, image, cluster]
+    test_system_tools: >-
+      {{ (lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/preflight/defaults/main.yml')
+          | from_yaml).preflight_system_tools }}
+    # The environment's file as written, and edited for one case.
+    test_env: >-
+      {{ (lookup('ansible.builtin.file', inventory_dir ~ '/environment.yml') | from_yaml).all.vars.mainbus_env }}
+    test_env_edited: >-
+      {{ test_env | dict2items | rejectattr('key', 'eq', 'vpn') | items2dict
+         | combine({'stage': 'staging', 'exposure': test_env.exposure | combine({'authentik': 'public'})}) }}
+    git: git -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false -c tag.gpgsign=false
+    ours: >-
+      <domain type='kvm'><name>mainbus-node-1</name><metadata><mainbus:node xmlns:mainbus='{{ mainbus_vm_namespace }}'>
+      <mainbus:environment>{{ mainbus_environment }}</mainbus:environment></mainbus:node></metadata></domain>
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-preflight-test-
+      register: stub_tmp
+
+    - name: Create the directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - "{{ mainbus_secrets_dir }}"
+        - "{{ mainbus_bin_dir }}"
+        - "{{ stub_dir }}/path"
+        - "{{ repo }}/clusters/{{ mainbus_environment }}/secrets/mail"
+
+    - name: Link the pinned tools
+      ansible.builtin.file:
+        src: "{{ real_bin }}/{{ item }}"
+        dest: "{{ mainbus_bin_dir }}/{{ item }}"
+        state: link
+      loop: [sops, age, age-keygen, kubectl]
+
+    - name: A stand-in for /dev/kvm
+      ansible.builtin.copy:
+        dest: "{{ hypervisor_check_kvm_device }}"
+        content: ""
+        mode: "0600"
+
+    # libvirt answers unless virsh-fail exists; the environment's domains
+    # are listed from the file domains, their XML from domain.xml.
+    - name: Write the stub virsh
+      ansible.builtin.copy:
+        dest: "{{ item }}"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          [[ -f "{{ stub_dir }}/virsh-fail" ]] && { echo "error: failed to connect to the hypervisor" >&2; exit 1; }
+          case "$*" in
+            *" version") echo "Compiled against library: libvirt 11.0.0" ;;
+            *"list --all --name"*) cat "{{ stub_dir }}/domains" 2>/dev/null ;;
+            *"dumpxml "*) cat "{{ stub_dir }}/domain.xml" ;;
+            *) exit 2 ;;
+          esac
+      loop: ["{{ env_secrets_virsh }}", "{{ stub_dir }}/path/virsh"]
+
+    # The API answers while api-up exists; the old root's Certificate is
+    # listed while old-certificate exists.
+    - name: Write the stub kubectl
+      ansible.builtin.copy:
+        dest: "{{ preflight_kubectl }}"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          case "$*" in
+            "get --raw /readyz")
+              [[ -f "{{ stub_dir }}/api-up" ]] || { echo "dial tcp: connection refused" >&2; exit 1; }
+              echo ok ;;
+            *"get certificates.cert-manager.io mainbus-ca"*) cat "{{ stub_dir }}/old-certificate" 2>/dev/null ;;
+            *"-n mainbus-db get clusters.postgresql.cnpg.io platform --ignore-not-found -o json")
+              [[ -f "{{ stub_dir }}/api-up" ]] || { echo "dial tcp: connection refused" >&2; exit 1; }
+              cat "{{ stub_dir }}/db.json" 2>/dev/null ;;
+            *"get nodes -o json")
+              [[ -f "{{ stub_dir }}/api-up" ]] || { echo "dial tcp: connection refused" >&2; exit 1; }
+              cat "{{ stub_dir }}/nodes.json" 2>/dev/null || echo '{"items": []}' ;;
+            *"-n kube-system get configmap rke2-canal-config -o json")
+              [[ -f "{{ stub_dir }}/api-up" ]] || { echo "dial tcp: connection refused" >&2; exit 1; }
+              backend=$(cat "{{ stub_dir }}/backend" 2>/dev/null || echo vxlan)
+              printf '{"data": {"net-conf.json": "{\\"Backend\\": {\\"Type\\": \\"%s\\"}}"}}\n' "$backend" ;;
+            *) echo "stub kubectl: unexpected: $*" >&2; exit 2 ;;
+          esac
+
+    - name: A throwaway age key
+      ansible.builtin.command:
+        cmd: "{{ mainbus_bin_dir }}/age-keygen -o {{ mainbus_age_key }}"
+        creates: "{{ mainbus_age_key }}"
+
+    - name: Read its public key
+      ansible.builtin.command:
+        cmd: "{{ mainbus_bin_dir }}/age-keygen -y {{ mainbus_age_key }}"
+      register: test_public
+      changed_when: false
+
+    - name: The repository's .sops.yaml
+      ansible.builtin.copy:
+        dest: "{{ mainbus_sops_config }}"
+        mode: "0644"
+        content: |
+          creation_rules:
+            - path_regex: ^clusters/{{ mainbus_environment }}/.*\.sops\.yaml$
+              encrypted_regex: ^(data|stringData)$
+              age: {{ test_public.stdout }}
+
+    - name: The generated secrets, with the real module
+      ansible.builtin.include_role:
+        name: generated_secrets
+
+    - name: The typed secret (only its presence is checked)
+      ansible.builtin.copy:
+        dest: "{{ repo }}/clusters/{{ mainbus_environment }}/secrets/{{ test_typed[0].file }}"
+        content: "stub\n"
+        mode: "0644"
+
+    - name: The Flux deploy key (only its presence is checked; file:// needs none)
+      ansible.builtin.copy:
+        dest: "{{ mainbus_flux_deploy_key }}"
+        content: "stub\n"
+        mode: "0600"
+
+    - name: Commit everything and push it to the remote Flux reads
+      ansible.builtin.shell:
+        cmd: >-
+          set -e;
+          {{ git }} -C {{ repo | quote }} init -q -b master;
+          {{ git }} -C {{ repo | quote }} add -A;
+          {{ git }} -C {{ repo | quote }} commit -q -m fixtures;
+          git clone -q --bare {{ repo | quote }} {{ (stub_dir ~ '/remote.git') | quote }}
+        executable: /bin/bash
+      changed_when: true
+
+    - name: The Flux code key (only its presence is checked)
+      ansible.builtin.copy:
+        dest: "{{ mainbus_flux_code_key }}"
+        content: "stub\n"
+        mode: "0600"
+
+    # Two commits, the annotated tag on the first: Flux reads the commit the
+    # tag points to (its peeled line), not the tag object, nor master's tip.
+    - name: The code's repository, with an annotated tag, as the remote Flux reads the code from
+      ansible.builtin.shell:
+        cmd: >-
+          set -e;
+          {{ git }} init -q -b master code;
+          {{ git }} -C code commit -q --allow-empty -m release;
+          {{ git }} -C code tag -a v0.2.0 -m v0.2.0;
+          {{ git }} -C code commit -q --allow-empty -m later;
+          git clone -q --bare code code.git;
+          git -C code rev-parse v0.2.0^{commit} > code-tag-commit
+        chdir: "{{ stub_dir }}"
+        executable: /bin/bash
+      changed_when: true
+
+    - name: The data root outside the code, in a run of its own
+      ansible.builtin.include_tasks: data_root.yml
+
+    - name: Run the cases
+      ansible.builtin.include_tasks: stub_case.yml
+      loop:
+        - name: everything there, no cluster yet
+          timed: true
+        - name: everything there, the cluster answers
+          sh: touch api-up secrets/kubeconfig
+          undo: rm -f api-up secrets/kubeconfig
+          timed: true
+        - name: a command missing
+          system_tools: [git, mainbus-no-such-command]
+          problems: ["Commands missing on the workstation: mainbus-no-such-command"]
+        - name: a pinned tool missing
+          sh: mv bin/sops bin/sops.off
+          undo: mv bin/sops.off bin/sops
+          problems: ["Pinned tools missing in .*: sops. Run mainbus tools"]
+        - name: no docker
+          docker: "false"
+          problems: ["docker with buildx does not answer"]
+        - name: libvirt does not answer
+          sh: touch virsh-fail
+          undo: rm -f virsh-fail
+          problems: ["prepare-workstation.sh.*failed to connect"]
+        - name: environment.yml with a missing key, a public authentik and an unknown stage
+          env_edit: true
+          problems: ["lacks vpn.endpoint", "and authentik must be vpn", "must be lab, pre or prod"]
+        # Another environment next to this one, on the same libvirt, with
+        # this one's bridge and domain (mainbus_env_cross_problems).
+        - name: another environment shares the bridge and the domain
+          sh: |
+            mkdir -p environments/{{ mainbus_environment }}/inventory environments/lab2/inventory
+            cp '{{ inventory_dir }}/environment.yml' environments/{{ mainbus_environment }}/inventory/
+            printf '%s\n' 'all:' '  vars:' '    mainbus_env:' '      domain: {{ mainbus_domain }}' \
+              '      libvirt:' '        uri: {{ mainbus_libvirt_uri }}' '        vm_prefix: lab2-' \
+              '        network: {name: lab2, bridge: {{ mainbus_network.bridge }}}' \
+              > environments/lab2/inventory/environment.yml
+          env_dir: environments/{{ mainbus_environment }}
+          undo: rm -r environments
+          problems: ["Environments lab2 and {{ mainbus_environment }} share the bridge .* on the same libvirt",
+                     "Environments lab2 and {{ mainbus_environment }} share the domain "]
+        # An environment of another registered repository (the registry,
+        # scripts/mainbus_locate.py) with this one's domain and the same
+        # cluster ranges: the domain is refused, the ranges may repeat
+        # (ADR-0040, decision 3).
+        - name: an environment of another registered repository shares the domain
+          sh: |
+            mkdir -p other/environments/acme/inventory
+            printf '%s\n' 'all:' '  vars:' '    mainbus_env:' '      domain: {{ mainbus_domain }}' \
+              '      network: {service_cidr: {{ mainbus_service_cidr }}, pod_cidr: {{ mainbus_pod_cidr }}}' \
+              '      vpn: {peer_cidr: {{ mainbus_vpn_peer_cidr }}, endpoint: 203.0.113.99:51820}' \
+              > other/environments/acme/inventory/environment.yml
+          repo: other
+          undo: rm -r other
+          problems: ["Environments acme and {{ mainbus_environment }} share the domain "]
+        # A registered repository that does not exist: said, not refused.
+        - name: a registered repository is missing
+          repo: no-such-repository
+          warnings: ["Registered environment repositories missing .*no-such-repository. Their environments"]
+        - name: nodes exist and the RKE2 token is missing
+          sh: printf '{{ groups["mainbus_nodes"] | first }}\n' > domains
+          xml: true
+          undo: rm -f domains domain.xml
+          problems: ["already has nodes .*rke2-token.*operator-records.html"]
+        # The cases above have no node and no RKE2 token: a fresh
+        # environment passes, and env_secrets makes the token after the
+        # preflight, before the first node (tests/env_secrets). A first
+        # mainbus up stopped after the nodes exist and before RKE2 resumes.
+        - name: nodes exist with the token the first run made
+          sh: >-
+            printf '{{ groups["mainbus_nodes"] | first }}\n' > domains
+            && touch secrets/id_ed25519 secrets/rke2-token secrets/{{ mainbus_ca_root_key | basename }}
+          xml: true
+          undo: >-
+            rm -f domains domain.xml secrets/id_ed25519 secrets/rke2-token
+            secrets/{{ mainbus_ca_root_key | basename }}
+        - name: no age key yet
+          sh: >-
+            cp repo/.sops.yaml sops.keep
+            && sed -i 's/age: .*/age: PLACEHOLDER_AGE_RECIPIENT_{{ mainbus_environment }}/' repo/.sops.yaml
+          undo: mv sops.keep repo/.sops.yaml
+          problems: ["No age key for {{ mainbus_environment }} yet.*mainbus secrets-init"]
+        - name: the age key lost
+          sh: mv secrets/age.key age.keep
+          undo: mv age.keep secrets/age.key
+          problems: ["age key .* is missing, but .sops.yaml already"]
+        - name: another age key
+          sh: mv secrets/age.key age.keep && bin/age-keygen -o secrets/age.key 2>/dev/null
+          undo: mv age.keep secrets/age.key
+          problems: ["has public key .*Restore the matching key"]
+        - name: a generated secret missing
+          sh: mv repo/clusters/{{ mainbus_environment }}/secrets/customer-objects/forgejo-images.sops.yaml images.keep
+          undo: mv images.keep repo/clusters/{{ mainbus_environment }}/secrets/customer-objects/forgejo-images.sops.yaml
+          problems: ["Generated secrets missing: .*forgejo-images.sops.yaml. Run mainbus secrets-init"]
+        - name: half a group of generated secrets
+          sh: mv repo/clusters/{{ mainbus_environment }}/secrets/app/app-b.sops.yaml b.keep
+          undo: mv b.keep repo/clusters/{{ mainbus_environment }}/secrets/app/app-b.sops.yaml
+          problems: ["share generated values"]
+        - name: a typed secret missing
+          sh: mv repo/clusters/{{ mainbus_environment }}/secrets/mail/mail-upstream.sops.yaml mail.keep
+          undo: mv mail.keep repo/clusters/{{ mainbus_environment }}/secrets/mail/mail-upstream.sops.yaml
+          problems: ["Typed secrets missing: .*mail-upstream.sops.yaml.*mainbus secret-set"]
+        - name: the registry account does not decrypt
+          sh: >-
+            printf 'garbage\n'
+            > repo/clusters/{{ mainbus_environment }}/secrets/customer-objects/forgejo-images.sops.yaml
+          undo: >-
+            git -C repo checkout -q --
+            clusters/{{ mainbus_environment }}/secrets/customer-objects/forgejo-images.sops.yaml
+          problems: ["Cannot decrypt .*forgejo-images.sops.yaml"]
+          warnings: ["Pushed with other content than on disk: .*forgejo-images"]
+        - name: no Flux deploy key
+          sh: mv secrets/flux-deploy-key deploy.keep
+          undo: mv deploy.keep secrets/flux-deploy-key
+          problems: ["No Flux deploy key .*mainbus secrets-init.*the hint"]
+        - name: the repository cannot be read
+          flux_url: file:///nonexistent/mainbus.git
+          problems: ["Flux cannot read file:///nonexistent/mainbus.git"]
+        - name: the branch is not on the remote
+          flux_ref: refs/heads/elsewhere
+          problems: ["refs/heads/elsewhere is not on the remote"]
+        # The second source (ADR-0040): the code's own key, repository and ref.
+        # The environment's source is still read with its own key: a secret
+        # not pushed is found next to the missing code key.
+        - name: no Flux code key
+          sh: >-
+            mv secrets/flux-code-key code.keep
+            && printf 'stub\n' > repo/clusters/{{ mainbus_environment }}/secrets/mail/mail-new.sops.yaml
+          undo: >-
+            mv code.keep secrets/flux-code-key
+            && rm -f repo/clusters/{{ mainbus_environment }}/secrets/mail/mail-new.sops.yaml
+          typed_extra: true
+          problems: ["No Flux code key .*mainbus secrets-init.*the code hint",
+                     "Not in what Flux reads .*mail-new.sops.yaml. Commit and push"]
+        - name: no Flux code key, the environment's repository cannot be read
+          sh: mv secrets/flux-code-key code.keep
+          undo: mv code.keep secrets/flux-code-key
+          flux_url: file:///nonexistent/mainbus.git
+          problems: ["No Flux code key .*mainbus secrets-init.*the code hint",
+                     "Flux cannot read file:///nonexistent/mainbus.git"]
+        - name: the code's repository cannot be read
+          code_url: file:///nonexistent/code.git
+          problems: ["Flux cannot read file:///nonexistent/code.git with its deploy key for the code"]
+        - name: the code's tag is not on the remote
+          code_ref: refs/tags/v0.2.0-rc.1
+          problems: ["refs/tags/v0.2.0-rc.1 is not on the remote file://.*/code.git [(]the code[)]"]
+        - name: the code at a branch
+          code_ref: refs/heads/master
+        - name: a secret not pushed
+          sh: printf 'stub\n' > repo/clusters/{{ mainbus_environment }}/secrets/mail/mail-new.sops.yaml
+          undo: rm -f repo/clusters/{{ mainbus_environment }}/secrets/mail/mail-new.sops.yaml
+          typed_extra: true
+          problems: ["Not in what Flux reads .*mail-new.sops.yaml. Commit and push"]
+        - name: the old in-cluster root's Certificate
+          sh: touch api-up secrets/kubeconfig && echo certificate.cert-manager.io/mainbus-ca > old-certificate
+          undo: rm -f api-up secrets/kubeconfig old-certificate
+          problems: ["old in-cluster root"]
+        # Pod traffic encryption (https://docs.hardstaq.com/mainbus/node-firewall.html): no change of
+        # flannel's backend on a running cluster unless asked.
+        - name: encryption asked for a running cluster on VXLAN
+          sh: touch api-up secrets/kubeconfig
+          undo: rm -f api-up secrets/kubeconfig
+          env_encrypt: true
+          problems: ["carries pod traffic over vxlan, but .* asks for wireguard .*preflight_pod_network_change=true"]
+        - name: the same, the outage planned
+          sh: touch api-up secrets/kubeconfig
+          undo: rm -f api-up secrets/kubeconfig
+          env_encrypt: true
+          backend_change: true
+        - name: encryption turned off on a running cluster on WireGuard
+          sh: touch api-up secrets/kubeconfig && echo wireguard > backend
+          undo: rm -f api-up secrets/kubeconfig backend
+          problems: ["carries pod traffic over wireguard, but .* asks for vxlan"]
+        - name: encryption on a cluster still on WireGuard
+          sh: touch api-up secrets/kubeconfig && echo wireguard > backend
+          undo: rm -f api-up secrets/kubeconfig backend
+          env_encrypt: true
+        - name: encryption for a new cluster (it does not answer yet)
+          env_encrypt: true
+        - name: the old root's Certificate while the cluster does not answer (skipped)
+          sh: echo certificate.cert-manager.io/mainbus-ca > old-certificate && touch secrets/kubeconfig
+          undo: rm -f old-certificate secrets/kubeconfig
+          warnings: ["The cluster does not answer yet"]
+        - name: a rebuild while the cluster does not answer
+          sh: touch secrets/kubeconfig
+          undo: rm -f secrets/kubeconfig
+          checks: [workstation, kubeconfig, cluster]
+          required: true
+          problems: ["does not answer through .*dial tcp"]
+        # The running group's database half (env_power not_hibernated): a
+        # mainbus stop interrupted after the hibernation. Without the
+        # environment's libvirt section, so its domstate half (which needs
+        # libvirt's Python binding) is skipped and only the API is read.
+        - name: The platform database hibernated while the VMs run
+          sh: >-
+            touch api-up secrets/kubeconfig
+            && echo '{"metadata":{"annotations":{"cnpg.io/hibernation":"on"}}}' > db.json
+          undo: rm -f api-up secrets/kubeconfig db.json
+          checks: [running]
+          no_libvirt: true
+          problems: ["The platform database is hibernated: run mainbus start"]
+        - name: The platform database awake
+          sh: >-
+            touch api-up secrets/kubeconfig
+            && echo '{"metadata":{"annotations":{"cnpg.io/hibernation":"off"}}}' > db.json
+          undo: rm -f api-up secrets/kubeconfig db.json
+          checks: [running]
+          no_libvirt: true
+        # A mainbus stop interrupted after it cordoned the nodes, with nothing
+        # hibernated (no Cluster yet): node-1 cordoned by stop, node-2 by
+        # hand (not refused here), node-3 uncordoned by hand with the
+        # annotation left (not refused either).
+        - name: Nodes cordoned by a stop that did not finish
+          sh: >-
+            touch api-up secrets/kubeconfig
+            && echo '{"items": [
+            {"metadata": {"name": "mainbus-node-1", "annotations": {"mainbus.hardstaq.com/cordoned-by": "stop"}},
+             "spec": {"unschedulable": true}},
+            {"metadata": {"name": "mainbus-node-2"}, "spec": {"unschedulable": true}},
+            {"metadata": {"name": "mainbus-node-3", "annotations": {"mainbus.hardstaq.com/cordoned-by": "stop"}},
+             "spec": {}}]}' > nodes.json
+          undo: rm -f api-up secrets/kubeconfig nodes.json
+          checks: [running]
+          no_libvirt: true
+          problems: ["Nodes cordoned by a mainbus stop that did not finish: mainbus-node-1 [(]"]
+        - name: The platform database hibernated, the API does not answer (domstate's to judge)
+          sh: >-
+            touch secrets/kubeconfig
+            && echo '{"metadata":{"annotations":{"cnpg.io/hibernation":"on"}}}' > db.json
+          undo: rm -f secrets/kubeconfig db.json
+          checks: [running]
+          no_libvirt: true
+        - name: start is not refused for a hibernated platform database
+          sh: >-
+            touch api-up secrets/kubeconfig
+            && echo '{"metadata":{"annotations":{"cnpg.io/hibernation":"on"}}}' > db.json
+          undo: rm -f api-up secrets/kubeconfig db.json
+          checks: [workstation, kubeconfig]
+        - name: start without a kubeconfig
+          checks: [workstation, kubeconfig]
+          problems: ["No kubeconfig at"]
+        # The maintenance window (ADR-0032), maintain's and rebuild's check
+        # group: on stage prod only, the second Tuesday 22:00 for 6 h in
+        # Berlin; 1794346200 is 10 November 2026 22:30 there, 1794913200 a
+        # week later at noon.
+        - name: maintain on prod inside its window
+          checks: [window]
+          command: maintain
+          env_merge: &prod_window
+            stage: prod
+            maintenance: {window: {day: 2nd tue, start: "22:00", hours: 6, timezone: Europe/Berlin}}
+          now: 1794346200
+        - name: maintain on prod outside its window
+          checks: [window]
+          command: maintain
+          env_merge: *prod_window
+          now: 1794913200
+          problems:
+            - "Outside the maintenance window .* next at 2026-12-08T22:00:00[+]01:00[.] On stage prod mainbus maintain"
+        - name: rebuild on prod outside its window
+          checks: [window]
+          command: rebuild
+          env_merge: *prod_window
+          now: 1794913200
+          problems: ["Outside the maintenance window .* mainbus rebuild runs only in it .* mainbus rebuild --reason "]
+        - name: maintain on prod outside its window, with a reason
+          checks: [window]
+          command: maintain
+          env_merge: *prod_window
+          now: 1794913200
+          reason: CVE-2026-0001 in the kernel
+          warnings: ["mainbus maintain on stage prod outside the maintenance window .* for: CVE-2026-0001 in the"]
+        - name: maintain on prod without a window
+          checks: [window]
+          command: maintain
+          env_merge: {stage: prod}
+          now: 1794913200
+          problems: ["has no maintenance.window: on stage prod mainbus maintain runs only in"]
+        - name: maintain on the lab outside the window, which holds only prod
+          checks: [window]
+          command: maintain
+          env_merge: {maintenance: {window: {day: 2nd tue, start: "22:00", hours: 6, timezone: Europe/Berlin}}}
+          now: 1794913200
+        - name: several problems at once
+          system_tools: [mainbus-no-such-command]
+          docker: "false"
+          sh: mv secrets/flux-deploy-key deploy.keep
+          undo: mv deploy.keep secrets/flux-deploy-key
+          problems: ["Commands missing", "docker with buildx", "No Flux deploy key"]
+        # Last: it moves the remote past this checkout for good.
+        - name: the remote has a commit this checkout lacks
+          sh: >-
+            git clone -q remote.git other && {{ git }} -C other commit -q --allow-empty -m later
+            && git -C other push -q origin master
+          warnings: ["is a commit this checkout does not have: git fetch"]
+      loop_control:
+        loop_var: case
+        label: "{{ case.name }}"
+
+    # The commit Flux reads the code at, through the annotated tag: the
+    # commit it points to, read from the real git ls-remote.
+    - name: Read both sources once more
+      ansible.builtin.include_role:
+        name: flux_access
+        tasks_from: read
+
+    - name: The code's commit is the one the annotated tag points to, the environment's the remote's master
+      ansible.builtin.assert:
+        that:
+          - flux_access_problem == ''
+          - flux_access_code_sha == lookup('ansible.builtin.file', stub_dir ~ '/code-tag-commit') | trim
+          - flux_access_remote_sha | length == 40
+        fail_msg: "{{ flux_access_problem }} code {{ flux_access_code_sha }} environment {{ flux_access_remote_sha }}"
+        quiet: true
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

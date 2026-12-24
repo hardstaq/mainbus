@@ -1,0 +1,56 @@
+---
+# The web UI and the REST API, for Traefik (ingress.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: wg-portal
+  namespace: mainbus-vpn
+  labels:
+    app.kubernetes.io/name: wg-portal
+    app.kubernetes.io/part-of: vpn
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: wg-portal
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+---
+# The WireGuard endpoint, the one public port the VPN adds (ADR-0026): UDP
+# 51820 on its own LoadBalancer address, announced by kube-vip like Traefik's
+# (environment.yml, loadbalancer.addresses.vpn, Flux variable ${vpn_ip}).
+# Where kube-vip cannot announce an address (a routed cloud network), the
+# provider layer puts the endpoint in front instead, and environment.yml's
+# vpn.endpoint names it (README.md, "Endpoint on other providers").
+#
+# externalTrafficPolicy Cluster, as for Traefik: kube-proxy forwards from
+# whichever node holds the address, so wg-portal sees a node's address as
+# the peer's endpoint, not the client's. WireGuard does not care; the
+# clients' keepalive (25 s) holds the conntrack entry open.
+apiVersion: v1
+kind: Service
+metadata:
+  name: wg-portal-wireguard
+  namespace: mainbus-vpn
+  labels:
+    app.kubernetes.io/name: wg-portal
+    app.kubernetes.io/part-of: vpn
+  annotations:
+    kube-vip.io/loadbalancerIPs: ${vpn_ip}
+spec:
+  type: LoadBalancer
+  # No NodePort on every node address (ADR-0028): kube-vip and kube-proxy
+  # need only the LoadBalancer address. A provider that forwards to a
+  # NodePort instead (README.md, "Endpoint on other providers") turns it
+  # back on for that environment.
+  allocateLoadBalancerNodePorts: false
+  externalTrafficPolicy: Cluster
+  selector:
+    app.kubernetes.io/name: wg-portal
+  ports:
+    - name: wireguard
+      port: 51820
+      targetPort: wireguard
+      protocol: UDP

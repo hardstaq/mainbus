@@ -1,0 +1,25 @@
+---
+# The platform CA: ClusterIssuer mainbus-ca. Every Ingress with
+# cert-manager.io/cluster-issuer: mainbus-ca depends on this Kustomization.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: mainbus-ca
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cert-manager
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/mainbus-ca
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

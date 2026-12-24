@@ -1,0 +1,585 @@
+---
+# Monitoring coverage: how each part of the platform is observed, which
+# MainBus alerts watch it, and what is not covered, with the reason.
+# One entry per platform/<dir>, and for what runs outside platform/ (the
+# nodes, the control plane, kube-vip, the node firewall, the CNI, Flux, the
+# backup store VM).
+#
+# Per entry:
+#   dirs        the platform/<dir> directories it covers (none outside
+#               platform/). mainbus test fails if a platform/<dir> is in no
+#               entry.
+#   dashboards  its Grafana dashboards, files in
+#               platform/monitoring-metrics/dashboards (ADR-0036). Required
+#               for every entry with dirs, short of the list NO_DASHBOARD
+#               in tests/render/validate.py, each with its reason; each
+#               dir's README links them,
+#               and every dashboard file is in at least one entry
+#               (platform/README.md, "A finished component").
+#   metrics     how its own metrics reach Prometheus, a list of:
+#                 monitor: <path>   a PodMonitor or ServiceMonitor in Git;
+#                                   the file must exist and hold one
+#                 chart: {file, value}  a chart value that makes the chart
+#                                   write the monitor; the value must be
+#                                   set in that HelmRelease
+#                 operator: <text>  written at run time by an upstream
+#                                   operator, from a field in Git
+#                 alloy: <path>     built into Alloy's pipeline (config.alloy)
+#               Empty: none of its own.
+#   state       what kube-state-metrics reads of it (ready pods, jobs), if
+#               an alert uses that.
+#   logs        pods (pod log files, every pod's, through Alloy), journal
+#               (the nodes' systemd journal), or none.
+#   alerts      MainBus's own alerts (platform/monitoring-alerts) that watch it;
+#               mainbus test fails on a name that is not one. Upstream rule
+#               sets are named in upstream_alerts. The chart's pod, job,
+#               volume and node rules cover every namespace but c-* and are
+#               not repeated here (https://docs.hardstaq.com/mainbus/alerts.html#catalog), nor is
+#               MainBusPlatformContainerOOMKilled, every mainbus-* one's.
+#               At least one alert that fires when the component is down:
+#               mainbus test fails on an empty list, except for the entries of
+#               NO_DOWN_ALERT in tests/render/validate.py (nothing runs, or
+#               a gap that says why). MainBusPlatformWorkloadDegraded,
+#               MainBusPlatformContainerNotReady and
+#               MainBusIngressBackendUnavailable cover every namespace but
+#               c-* and are listed where they apply.
+#   gap         required when metrics is empty, and wherever something is
+#               not covered: status and reason. Status is one of
+#                 partial     watched, except for what the reason names
+#                 indirect    no metrics of its own; watched through what
+#                             the reason names
+#                 none        not watched: the reason says what that means
+#                 none needed nothing runs that has a health of its own
+#
+# mainbus test (tests/render/validate.py, "Monitoring coverage") checks the
+# shape, the paths, the chart values, the alert names, and that every
+# PodMonitor and ServiceMonitor under platform/ is in an entry.
+components:
+  - name: backup
+    what: The backup gateway (rclone serve s3), the weekly etcd copy and the daily check of the bucket's Object Lock
+    dirs: [backup]
+    dashboards: [backup.json]
+    metrics:
+      # rclone's --metrics-addr :9250: transfer and error counters (platform/backup/README.md, "Metrics").
+      - monitor: platform/backup/monitoring/podmonitor.yaml
+    state: Deployment and CronJob
+    logs: pods
+    # MainBusBackupObjectLockMissing: the CronJob backup-object-lock on hcloud stage pre and prod
+    # (kube_cronjob_status_*), suspended and silent elsewhere.
+    # The customer backup gateway (platform/backup/customer, ADR-0045): MainBusCustomerBackupGatewayDown, and the
+    # customer data the two gateways carry: MainBusCustomerVolumeBackupTooOld (Longhorn, through the platform
+    # gateway), MainBusCustomerDatabaseArchiveFailing and MainBusCustomerDatabaseBackupTooOld (through the
+    # customer gateway).
+    alerts: [MainBusBackupGatewayDown, MainBusBackupObjectLockMissing, MainBusCustomerBackupGatewayDown,
+             MainBusCustomerVolumeBackupTooOld, MainBusCustomerDatabaseArchiveFailing,
+             MainBusCustomerDatabaseBackupTooOld, MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady]
+    gap:
+      status: partial
+      reason: >-
+        rclone_errors_total is scraped and drawn (backup.json) but no alert reads it: a failed backup alerts
+        only on the side that sent it (the platform database's WAL archiving) and as the chart's KubeJobFailed for
+        the etcd copy. Longhorn's backups are read from its Volume and Backup objects (kube-state-metrics custom
+        resource state, ADR-0045) without scraping Longhorn; only customer volumes alert on their age
+        (MainBusCustomerVolumeBackupTooOld). No alert covers the platform volumes' backups or a failed Longhorn
+        backup: check them by hand (https://docs.hardstaq.com/mainbus/backups.html). The customer backup gateway
+        serves no metrics.
+
+  - name: authentik
+    what: authentik, server and worker
+    dirs: [authentik]
+    dashboards: [authentik.json, authentik-load.json]
+    metrics:
+      - monitor: platform/authentik/monitoring/servicemonitors.yaml
+    state: Deployments authentik-server and authentik-worker
+    logs: pods
+    alerts:
+      - MainBusAuthentikDown
+      - MainBusAuthentikDegraded
+      - MainBusAuthentikInterrupted
+      - MainBusAuthentikSignInSlow
+      - MainBusAuthentikWorkerDown
+      - MainBusAuthentikInvariantChanged
+      - MainBusCoreChecksBlind
+      - MainBusPlatformWorkloadDegraded
+      - MainBusPlatformContainerNotReady
+      - MainBusIngressBackendUnavailable
+    gap:
+      status: partial
+      reason: >-
+        MainBusAuthentikSignInSlow reads Traefik's time per request, not a whole sign-in: a sign-in of about 10
+        requests is about 3 s or more when the share above 0.3 s passes 5%. The threshold is a starting value, an
+        estimate: compare it with the installation's own request times.
+
+  - name: barman-cloud
+    what: The Barman Cloud plugin of CloudNativePG (the platform database's archiving to the backup gateway)
+    dirs: [barman-cloud]
+    dashboards: [backup.json]
+    metrics: []
+    logs: pods
+    alerts: [MainBusDatabaseArchivingStalled, MainBusDatabaseArchiveFailing, MainBusPlatformWorkloadDegraded,
+             MainBusPlatformContainerNotReady]
+    gap:
+      status: indirect
+      reason: >-
+        The plugin's own process is not scraped. What it does shows in the platform database instances' metrics
+        (cnpg_pg_stat_archiver_*, platform/db/monitoring).
+
+  - name: cert-manager
+    what: cert-manager, which issues every platform certificate
+    dirs: [cert-manager]
+    dashboards: [cert-manager.json]
+    metrics:
+      - monitor: platform/cert-manager/monitoring/servicemonitor.yaml
+    logs: pods
+    alerts: [MainBusCertificateNotReady, MainBusCertificateExpiringSoon, MainBusPlatformWorkloadDegraded,
+             MainBusPlatformContainerNotReady]
+
+  - name: ci-runners
+    what: The CI runners - the spawner, the actions/cache server and each job's pod in mainbus-ci
+    dirs: [ci-runners]
+    metrics:
+      - monitor: platform/ci-runners/monitoring/podmonitor.yaml
+    state: Deployments runner-spawner and runner-cache, the Jobs of mainbus-ci
+    logs: pods
+    alerts: [MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady]
+    gap:
+      status: partial
+      reason: >-
+        The spawner's counters are scraped (passes, failed passes, jobs started, active, left for the cap,
+        organisations), with no dashboard and no alert on them. A failed job pod is the chart's KubeJobFailed.
+
+  - name: cluster-access
+    what: RBAC for authentik groups (ADR-0017); the API server side is Ansible's
+    dirs: [cluster-access]
+    metrics: []
+    logs: none
+    alerts: []
+    gap:
+      status: none needed
+      reason: >-
+        RBAC objects only, nothing runs. Sign-ins are the API server's (control-plane entry) and authentik's.
+
+  - name: cnpg
+    what: The CloudNativePG operator
+    dirs: [cnpg]
+    dashboards: [cnpg.json]
+    metrics:
+      - monitor: platform/cnpg/monitoring/podmonitor.yaml
+    logs: pods
+    alerts: [MainBusCNPGOperatorDown, MainBusDatabaseFailoverSlow, MainBusPlatformWorkloadDegraded,
+             MainBusPlatformContainerNotReady]
+
+  - name: customer-namespaces
+    what: The customer namespace policies (ValidatingAdmissionPolicies) and the customer repository's sync
+    dirs: [customer-namespaces]
+    dashboards: [customers.json]
+    metrics: []
+    state: ResourceQuotas, volumes and pods of c-* namespaces
+    logs: pods
+    # MainBusCustomerCertificateExpiringSoon: what Traefik serves for each customer Ingress host with TLS, read by
+    # Alloy's TLS probes (job certificates/ingress), whoever issued the certificate. The two *Overdue: every
+    # customer cert-manager Certificate, by its renewal time (cert-manager's metrics), its own Issuer's to the
+    # customer, mainbus-ca's to the operator.
+    # The customers' data (ADR-0045): their volumes' nightly backups, their databases' archive and base backups,
+    # their VolumeSnapshots, and the customer backup gateway they archive through (dashboard customer-backups.json
+    # in the monitoring entry).
+    alerts: [MainBusCustomerQuotaNearlyFull, MainBusCustomerVolumeFillingUp, MainBusCustomerPodCrashLooping,
+             MainBusCustomerCertificateExpiringSoon, MainBusCustomerCertificateRenewalOverdue,
+             MainBusPlatformCACustomerCertificateOverdue, MainBusCustomerVolumeBackupTooOld,
+             MainBusCustomerDatabaseArchiveFailing, MainBusCustomerDatabaseBackupTooOld,
+             MainBusCustomerVolumeSnapshotFailing, MainBusCustomerBackupGatewayDown]
+    gap:
+      status: indirect
+      reason: >-
+        The policies run in the API server (its metrics, control-plane entry); the sync is a Flux Kustomization,
+        whose state comes with Flux's (flux entry).
+
+  - name: forgejo
+    what: Forgejo (Git, tickets, the image registry)
+    dirs: [forgejo]
+    dashboards: [forgejo.json]
+    metrics:
+      # /metrics without a token: platform/forgejo/README.md, "Configuration choices", Metrics.
+      - monitor: platform/forgejo/monitoring/servicemonitor.yaml
+    state: Deployment forgejo
+    logs: pods
+    alerts: [MainBusForgejoDown, MainBusForgejoVolumeFillingUp, MainBusPlatformWorkloadDegraded,
+             MainBusPlatformContainerNotReady, MainBusIngressBackendUnavailable]
+
+  - name: vms
+    what: Virtual machines (KubeVirt and CDI)
+    dirs: [vms]
+    metrics:
+      - operator: >-
+          virt-operator writes kubevirt/prometheus-kubevirt-rules (ServiceMonitor and PrometheusRule) from the
+          KubeVirt resource's monitorNamespace, monitorAccount and serviceMonitorNamespace
+          (platform/vms/instance/kubevirt.yaml)
+      - operator: >-
+          cdi-operator writes cdi/service-monitor-cdi and cdi/prometheus-cdi-rules; Alloy reads its token through
+          platform/vms/instance/monitoring-scrape.yaml
+    logs: pods
+    alerts: [MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady]
+    upstream_alerts: >-
+      KubeVirt's and CDI's own rules (https://docs.hardstaq.com/mainbus/alerts.html#upstream-rules), routed to the
+      operator, outside MainBus's promtool tests.
+
+  - name: headlamp
+    what: The cluster UI
+    dirs: [headlamp]
+    dashboards: [headlamp.json]
+    metrics: []
+    state: Deployment headlamp, its Ingress's endpoints
+    logs: pods
+    alerts: [MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady, MainBusIngressBackendUnavailable]
+    gap:
+      status: indirect
+      reason: >-
+        Headlamp can serve metrics (HEADLAMP_CONFIG_METRICS_ENABLED) only on its main port, which the Ingress
+        publishes on the vpn entrypoint, so they stay off: switched on, they need a rule that keeps /metrics off
+        the Ingress. Its readiness, Traefik's metrics and its logs show its state.
+
+  - name: longhorn
+    what: Longhorn and its backups to the backup gateway
+    dirs: [longhorn]
+    dashboards: [longhorn.json]
+    metrics: []
+    state: >-
+      Each Longhorn Volume's robustness, state and last backup, and each Backup's state, size and time
+      (kube-state-metrics custom resource state)
+    logs: pods
+    alerts: [MainBusLonghornVolumeDegraded, MainBusLonghornVolumeFaulted, MainBusLonghornDiskFillingUp,
+             MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady]
+    gap:
+      status: indirect
+      reason: >-
+        The managers' metrics port (9500) is Longhorn's unauthenticated API, closed to Alloy by its NetworkPolicy,
+        and it stays closed (platform/longhorn/README.md, "Monitoring"). The managers' capacity and I/O metrics are
+        therefore not collected.
+
+  - name: mail-relay
+    what: Mail Relay (Postfix, ADR-0018)
+    dirs: [mail-relay]
+    dashboards: [mail-relay.json]
+    metrics: []
+    state: StatefulSet mail-relay
+    logs: pods
+    alerts: [MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady]
+    gap:
+      status: indirect
+      reason: >-
+        The chart's exporter is boky/postfix-exporter:latest with imagePullPolicy Always, unpinned, so it stays off
+        (platform/mail-relay/helmrelease.yaml), and ADR-0012 ("one agent per machine (Alloy) instead of separate
+        exporters") rules out one of its own. The relay's readiness and its logs show its state; no alert reads its
+        queue or its deliveries.
+
+  - name: mainbus-ca
+    what: The ClusterIssuer mainbus-ca
+    dirs: [mainbus-ca]
+    dashboards: [cert-manager.json]
+    metrics:
+      # The intermediate's expiry, in the chain every platform host serves: Alloy's TLS probes
+      # (job certificates/ingress, probe_ssl_earliest_cert_expiry;
+      # https://docs.hardstaq.com/mainbus/alerts.html#catalog).
+      - alloy: platform/monitoring-collector/config.alloy
+    logs: none
+    alerts: [MainBusCertificateNotReady, MainBusCertificateExpiringSoon, MainBusIngressCertificateExpiringSoon,
+             MainBusIngressCertificateExpiryImminent, MainBusPlatformCACustomerCertificateOverdue]
+    gap:
+      status: partial
+      reason: >-
+        Issuance is watched through cert-manager (its entry). The intermediate's expiry is read only through the
+        chains Traefik serves, not from the Secret cert-manager/mainbus-ca (reading it would add a reader of the
+        CA's key), so it shows only once closer than a leaf: alerts at 21 and 7 days, none earlier, and no panel of
+        its own on cert-manager.json. Record its end date if you need more notice.
+
+  - name: mainbus-ui
+    what: The MainBus UI
+    dirs: [mainbus-ui]
+    dashboards: [mainbus-ui.json]
+    metrics:
+      - monitor: platform/mainbus-ui/monitoring/podmonitor.yaml
+    state: Deployment mainbus-ui, its Ingress's endpoints
+    logs: pods
+    alerts: [MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady, MainBusIngressBackendUnavailable]
+    gap:
+      status: partial
+      reason: Scraped, with a dashboard (mainbus-ui.json); no alert reads its own metrics.
+
+  - name: namespaces
+    what: The platform's Namespaces
+    dirs: [namespaces]
+    metrics: []
+    logs: none
+    alerts: []
+    gap:
+      status: none needed
+      reason: Namespace objects only, nothing runs.
+
+  - name: monitoring
+    what: Prometheus, Alertmanager, Grafana, kube-state-metrics, the Prometheus Operator; MainBus's alert rules
+    dirs: [monitoring-metrics, monitoring-alerts]
+    # customer-backups.json: the customers' backups (ADR-0045), from kube-state-metrics' custom resource state.
+    dashboards: [prometheus.json, grafana.json, application-logs.json, customer-backups.json]
+    metrics:
+      - chart: {file: platform/monitoring-metrics/helmrelease.yaml, value: kube-state-metrics}
+    state: Deployments grafana and datasource-filter
+    logs: pods
+    alerts: [MainBusGrafanaDown, MainBusCoreChecksBlind, MainBusMetricsRetentionCutBySize,
+             MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady, MainBusIngressBackendUnavailable]
+    gap:
+      status: partial
+      reason: >-
+        The chart's own ServiceMonitors (Prometheus, Alertmanager, Grafana, the operator, kube-state-metrics) and
+        rules (PrometheusRuleFailures, AlertmanagerFailedToSendAlerts) cover them, but nothing outside the
+        installation sees Alertmanager stop: Watchdog has no receiver outside it (ADR-0020). Watch the
+        installation from outside with a monitor of your own.
+
+  - name: monitoring-collector
+    what: Grafana Alloy, the only collector
+    dirs: [monitoring-collector]
+    dashboards: [alloy.json]
+    metrics:
+      - chart: {file: platform/monitoring-collector/helmrelease.yaml, value: serviceMonitor.enabled}
+    logs: pods
+    # MainBusCertificateChecksBlind: its certificate probes (jobs certificates/rke2 and certificates/ingress)
+    # read nothing.
+    alerts: [MainBusCoreChecksBlind, MainBusCertificateChecksBlind, MainBusPlatformWorkloadDegraded,
+             MainBusPlatformContainerNotReady]
+
+  - name: monitoring-logs
+    what: Loki
+    dirs: [monitoring-logs]
+    dashboards: [loki.json]
+    metrics:
+      - chart: {file: platform/monitoring-logs/helmrelease.yaml, value: monitoring.serviceMonitor.enabled}
+    state: StatefulSet loki
+    logs: pods
+    alerts: [MainBusLogsStoreWriteFailing, MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady]
+    gap:
+      status: partial
+      reason: >-
+        Scraped, with a dashboard of our own (loki.json; the upstream mixin is jsonnet), and its writes to the
+        object store alerted on; no Loki rules (no rules sidecar), and the dashboard does not show the store's
+        requests.
+
+  - name: db
+    what: The platform database (CloudNativePG cluster platform)
+    dirs: [db]
+    dashboards: [db.json]
+    metrics:
+      - monitor: platform/db/monitoring/podmonitor.yaml
+      - monitor: platform/db/monitoring/podmonitor-pooler-authentik.yaml
+    state: >-
+      The Cluster's spec.instances, readyInstances and phase (kube-state-metrics custom resource state), the
+      instances' readiness, the -rw Service's ready endpoint, pods being deleted
+    logs: pods
+    alerts: [MainBusDatabaseNoPrimary, MainBusDatabasePrimaryReadOnly, MainBusDatabaseFailoverSlow,
+             MainBusDatabaseInstanceNotReady, MainBusDatabasePodStuckTerminating, MainBusDatabaseMetricsMissing,
+             MainBusDatabaseReplicationDegraded, MainBusDatabaseReplicationLagging, MainBusDatabaseArchivingStalled,
+             MainBusDatabaseArchiveFailing, MainBusDatabaseBackupTooOld, MainBusDatabaseWALVolumeFillingUp,
+             MainBusAuthentikPoolerQueueing, MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady]
+    gap:
+      status: partial
+      reason: >-
+        authentik's Pooler (PgBouncer) has its queue alert, but no alert watches backends against
+        max_connections or a role against its connectionLimit (cnpg_backends_total; platform/db/README.md,
+        "Connection budget"). The queue alert goes quiet if the exporter cannot read SHOW POOLS: the pool
+        series are dropped while the scrape stays up (cnpg_pgbouncer_up 0), and no alert watches that.
+
+  - name: traefik
+    what: RKE2's Traefik, and CoreDNS's answers for the platform names
+    dirs: [traefik]
+    dashboards: [traefik.json, coredns.json]
+    metrics:
+      - monitor: platform/traefik/monitoring/podmonitor.yaml
+      # The certificate chain it serves per Ingress host: Alloy's TLS probes through traefik-vpn (job
+      # certificates/ingress).
+      - alloy: platform/monitoring-collector/config.alloy
+    state: DaemonSet rke2-traefik
+    logs: pods
+    alerts: [MainBusIngressDown, MainBusIngressErrorsHigh, MainBusIngressNoAvailableServer,
+             MainBusIngressBackendUnavailable, MainBusIngressCertificateExpiringSoon,
+             MainBusIngressCertificateExpiryImminent, MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady]
+    gap:
+      status: partial
+      reason: >-
+        No alert on a customer certificate naming a platform host
+        (https://docs.hardstaq.com/mainbus/alerts.html#catalog). Router metrics are off (the chart's default; they
+        add series for every router), so MainBusIngressNoAvailableServer cannot name the host and the dashboards
+        see Traefik per service, not per route (Forgejo's registry is counted from Forgejo's logs instead).
+
+  - name: vaultwarden
+    what: Vaultwarden
+    dirs: [vaultwarden]
+    dashboards: [vaultwarden.json]
+    metrics: []
+    state: Deployment vaultwarden
+    logs: pods
+    alerts: [MainBusVaultwardenDown, MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady,
+             MainBusIngressBackendUnavailable]
+    gap:
+      status: indirect
+      reason: >-
+        Vaultwarden has no native metrics (none in 1.37.4's binary). Readiness is
+        watched (kube-state-metrics); its dashboard reads Traefik, cAdvisor and its logs. Anything more needs a
+        separate exporter.
+
+  - name: vpn-leavers
+    what: The hourly job that disables VPN peers of people who left authentik's VPN groups
+    dirs: [vpn-leavers]
+    dashboards: [wg-portal.json]
+    metrics: []
+    state: CronJob
+    logs: pods
+    alerts: []
+    gap:
+      status: indirect
+      reason: >-
+        A short job, nothing to scrape; a failed run is the chart's KubeJobFailed. No alert on a job that
+        stopped running (kube_cronjob_status_last_successful_time): its last run is on wg-portal.json.
+
+  - name: vpn-dns
+    what: The VPN clients' resolver (CoreDNS of its own)
+    dirs: [vpn-dns]
+    dashboards: [vpn-dns.json]
+    metrics:
+      - monitor: platform/vpn-dns/monitoring/servicemonitor.yaml
+    logs: pods
+    alerts: [MainBusVPNDNSDown, MainBusVPNDNSUpstreamFailing]
+
+  - name: wg-portal
+    what: The VPN (wg-portal, kernel WireGuard)
+    dirs: [wg-portal]
+    dashboards: [wg-portal.json]
+    metrics:
+      - monitor: platform/wg-portal/monitoring/podmonitor.yaml
+    state: Deployment wg-portal, its Ingress's endpoints
+    logs: pods
+    alerts:
+      - MainBusVPNDown
+      - MainBusVPNMetricsMissing
+      - MainBusVPNNoPeers
+      - MainBusVPNNoHandshakes
+      - MainBusPlatformWorkloadDegraded
+      - MainBusPlatformContainerNotReady
+      - MainBusIngressBackendUnavailable
+    gap:
+      status: partial
+      reason: >-
+        wg-portal's metrics (port 8787) name every peer and its owner's e-mail address. The PodMonitor drops those
+        labels before Prometheus stores them (Alloy applies a PodMonitor's metricRelabelings), but the port itself
+        is open to every platform pod and the nodes' host network (Alloy scrapes from there); the pod's firewall
+        closes it from the VPN's own interface. wg-portal exports no metric of the interface being up, nor of when
+        a peer expires (six gauges: wireguard_interface_{received,sent}_bytes_total and
+        wireguard_peer_{up,last_handshake_seconds,received_bytes_total,sent_bytes_total}), so "peers expire soon"
+        is not an alert. A wg0 that is missing or disabled in a ready pod is seen through the peers' absence
+        (MainBusVPNNoPeers); MainBusVPNDown reads the pod's readiness, which follows the web port.
+  # >>> Outside platform/ >>>
+  - name: nodes
+    what: The node VMs' hardware and OS
+    dirs: []
+    dashboards: [nodes.json]
+    metrics:
+      - alloy: platform/monitoring-collector/config.alloy
+    logs: journal
+    alerts: [MainBusNodeMaintenanceOverdue, MainBusNodeCordonedTooLong, MainBusNodeNotReady]
+    upstream_alerts: >-
+      The chart's node rules (NodeFilesystem*, NodeMemory*, on job node-exporter) and kubelet rules
+      (KubeNodeNotReady and KubeNodeUnreachable at 15 minutes, KubeNodeReadinessFlapping).
+
+  - name: vpn-address
+    what: >-
+      Hetzner Cloud only: keepalived on the servers and the reconcile that moves the VPN Floating IP
+      (ansible/roles/node_base, ADR-0038 "Addresses")
+    dirs: []
+    metrics:
+      - alloy: platform/monitoring-collector/config.alloy
+    logs: journal
+    alerts: [MainBusVPNAddressReconcileFailing, MainBusVPNAddressUnheld]
+
+  - name: control-plane
+    what: RKE2's kube-apiserver, etcd, scheduler, controller manager, kubelet, kube-proxy and CoreDNS
+    dirs: []
+    dashboards: [etcd.json]
+    metrics:
+      - chart: {file: platform/monitoring-metrics/helmrelease.yaml, value: kubeApiServer.serviceMonitor}
+      - chart: {file: platform/monitoring-metrics/helmrelease.yaml, value: kubeEtcd.serviceMonitor}
+      - chart: {file: platform/monitoring-metrics/helmrelease.yaml, value: kubelet.serviceMonitor}
+      - chart: {file: platform/monitoring-metrics/helmrelease.yaml, value: kubeControllerManager.serviceMonitor}
+      - chart: {file: platform/monitoring-metrics/helmrelease.yaml, value: kubeScheduler.serviceMonitor}
+      - chart: {file: platform/monitoring-metrics/helmrelease.yaml, value: kubeProxy.serviceMonitor}
+      - chart: {file: platform/monitoring-metrics/helmrelease.yaml, value: coreDns.serviceMonitor}
+      # RKE2's own certificates on every node (6443, 9345, 10250, 10257, 10259, 2379; not 2380, where etcd
+      # logs every handshake without a client certificate): Alloy's TLS probes on the node's loopback (job
+      # certificates/rke2).
+      - alloy: platform/monitoring-collector/config.alloy
+    logs: journal
+    alerts: [MainBusKubernetesAPIDown, MainBusRKE2CertificateExpiringSoon, MainBusPlatformContainerNotReady]
+    upstream_alerts: >-
+      The chart's etcd, apiserver, kubelet, scheduler, controller manager and kube-proxy rules,
+      KubeClientCertificateExpiration among them; its four kubelet certificate rules are disabled (RKE2 does not
+      use the kubelet's certificate manager, so they cannot fire).
+
+  - name: kube-vip
+    what: The control-plane VIP and the LoadBalancer addresses (static pod on each server)
+    dirs: []
+    metrics: []
+    state: Its static pods' containers
+    logs: pods
+    alerts: [MainBusPlatformContainerNotReady]
+    gap:
+      status: partial
+      reason: >-
+        kube-vip's metrics port 2112 is closed in the node firewall and nothing scrapes it. A VIP that is no
+        longer announced is not alerted: MainBusKubernetesAPIDown scrapes each node, not the VIP, and an
+        in-cluster probe of a LoadBalancer address is short-circuited by kube-proxy. Probe the VIP from outside
+        the cluster (ADR-0020).
+
+  - name: node-firewall
+    what: The nodes' nftables input firewall (ADR-0028)
+    dirs: []
+    metrics: []
+    logs: journal
+    alerts: []
+    gap:
+      status: none
+      reason: >-
+        Dropped packets are sampled to the kernel log (journal, mainbus-firewall), and counted in the last rule;
+        no metric or alert on either.
+
+  - name: cni
+    what: Canal (Flannel and Felix) and Multus, RKE2's
+    dirs: []
+    metrics: []
+    state: DaemonSets rke2-canal and rke2-multus
+    logs: pods
+    alerts: [MainBusPlatformWorkloadDegraded, MainBusPlatformContainerNotReady]
+    gap:
+      status: indirect
+      reason: >-
+        Felix's metrics port 9091 is closed in the node firewall and nothing scrapes it. The DaemonSets'
+        readiness shows its state.
+
+  - name: flux
+    what: Flux's controllers and every Kustomization's and HelmRelease's state
+    dirs: [flux]
+    dashboards: [flux.json]
+    metrics:
+      - monitor: platform/flux/monitoring/servicemonitor.yaml
+    logs: pods
+    alerts: [MainBusFluxNotReady, MainBusFluxSuspended, MainBusPlatformWorkloadDegraded,
+             MainBusPlatformContainerNotReady]
+
+  - name: backup-store
+    what: The backup store VM of a libvirt installation (Garage, the object store behind the backup gateway)
+    dirs: []
+    metrics: []
+    logs: none
+    alerts: []
+    gap:
+      status: none
+      reason: >-
+        The VM is not monitored: no Alloy on it (ADR-0012 puts Alloy on the nodes and the automation runner),
+        no disk metrics, Garage's own metrics not scraped. A full disk shows only as failed backups: check its free
+        space on the VM.
+  # <<< Outside platform/ <<<

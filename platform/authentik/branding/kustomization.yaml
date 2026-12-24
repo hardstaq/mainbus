@@ -1,0 +1,28 @@
+---
+# authentik's branding files (README.md in this directory): the MainBus logo
+# in two cuts, the favicon, the MainBus tile's icon and a flat carbon sign-in
+# background, served by authentik at /static/dist/assets/branding/ from a
+# ConfigMap mounted as a directory (platform/authentik/helmrelease.yaml,
+# global.volumes). A nested kustomization, listed as a resource of
+# ../kustomization.yaml, so that the blueprint check there (every file of
+# every generator is a YAML blueprint) does not read these files.
+#
+# A fixed name, since the HelmRelease refers to it. Flux's variable
+# substitution is switched off for this ConfigMap: the favicon is binary and
+# an SVG or PNG may hold a dollar sign by chance.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+configMapGenerator:
+  - name: authentik-branding
+    namespace: mainbus-authentik
+    files:
+      - logo-dark.svg
+      - logo-light.svg
+      - favicon.png
+      - mainbus-icon.svg
+      - background.svg
+    options:
+      annotations:
+        kustomize.toolkit.fluxcd.io/substitute: disabled
+generatorOptions:
+  disableNameSuffixHash: true

@@ -1,0 +1,18 @@
+---
+# Who administers the namespace: authentik groups customer-*, through the API
+# server's oidc: prefix, with Kubernetes' built-in admin role (KubeVirt's and
+# CDI's roles aggregate into it). One RoleBinding per group; customer-admins
+# in every namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: customer-admins
+  namespace: c-example
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: oidc:customer-admins
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: admin

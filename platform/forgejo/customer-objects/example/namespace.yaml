@@ -1,0 +1,15 @@
+---
+# A customer namespace, as the MainBus UI writes it
+# (platform/customer-namespaces/README.md, "What the UI writes"). Seeded on
+# lab installations only, as the example to test the path end to end.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: c-example
+  labels:
+    mainbus.hardstaq.com/layer: customer
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    # Removing the directory from Git never deletes the namespace.
+    kustomize.toolkit.fluxcd.io/prune: disabled

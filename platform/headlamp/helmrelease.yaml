@@ -1,0 +1,311 @@
+---
+# The cluster UI (ADR-0017): Headlamp, in the cluster, signed in through authentik
+# over OIDC. Keys are those of the headlamp chart 0.46.0 (Headlamp 0.46.0),
+# checked with helm template; flags against Headlamp 0.46.0's backend
+# (backend/pkg/config/config.go).
+#
+# Headlamp holds no rights of its own: it sends the signed-in user's ID token
+# to the API server, which trusts authentik (ansible/roles/cluster_access) and
+# authorises the user by RBAC on their authentik groups (platform/cluster-access).
+#
+# ${mainbus_domain} is substituted by Flux from the ConfigMap
+# mainbus-environment. The Secret headlamp-oidc is per environment, generated
+# by `mainbus secrets-init` (https://docs.hardstaq.com/mainbus/secrets.html) and applied by headlamp-secrets.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: headlamp
+  namespace: mainbus-headlamp
+spec:
+  interval: 30m
+  timeout: 5m
+  chart:
+    spec:
+      chart: headlamp
+      # Must match releases/<version>.yaml (cluster_ui.headlamp).
+      version: 0.46.0
+      sourceRef:
+        kind: HelmRepository
+        name: headlamp
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  values:
+    fullnameOverride: headlamp
+
+    # >>> Two replicas (ADR-0032, https://docs.hardstaq.com/mainbus/replication.html) >>>
+    # Stateless once signed in (the token is a cookie), but the pending OIDC
+    # login (state and PKCE verifier) is an in-memory map in each pod,
+    # filled by /oidc and read by /oidc-callback: the callback must reach the
+    # pod that started the login. Traefik's sticky cookie on the Service
+    # (service.annotations below) pins a browser to one pod. A PDB keeps one
+    # up; spreading one per node, of the same revision, cordoned and failed
+    # nodes left out (as authentik's, platform/authentik/helmrelease.yaml).
+    replicaCount: 2
+    podDisruptionBudget:
+      enabled: true
+      minAvailable: 1
+      maxUnavailable: null
+    # The chart fills in its selector labels.
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        nodeTaintsPolicy: Honor
+        matchLabelKeys: [pod-template-hash]
+    # Traefik's Kubernetes Ingress provider reads sticky sessions from
+    # annotations on the Service (traefik.ingress.kubernetes.io/service.sticky.cookie*).
+    # Secure and HttpOnly; SameSite lax, since authentik's redirect back to
+    # /oidc-callback is a top-level navigation.
+    service:
+      annotations:
+        traefik.ingress.kubernetes.io/service.sticky.cookie: "true"
+        traefik.ingress.kubernetes.io/service.sticky.cookie.name: headlamp_affinity
+        traefik.ingress.kubernetes.io/service.sticky.cookie.secure: "true"
+        traefik.ingress.kubernetes.io/service.sticky.cookie.httponly: "true"
+        traefik.ingress.kubernetes.io/service.sticky.cookie.samesite: lax
+    # <<< Two replicas <<<
+
+    # sha256 of branding/main.js followed by branding/package.json: the
+    # init container copies them when a pod starts, so a change to either
+    # changes the pod template and restarts the pods (mainbus test checks the
+    # value and prints the one it expects).
+    podAnnotations:
+      checksum/branding: 4ffa6ff42d515aa36373b578739b694ca73b1070ac6e2694b6a08416c473ed3c
+
+    # Headlamp 0.46.0, the chart's appVersion, pinned by digest as well
+    # (multi-arch index). The chart writes registry/repository:tag, so the
+    # digest rides on the tag. Must match releases/<version>.yaml
+    # (cluster_ui.headlamp.image).
+    image:
+      registry: ghcr.io
+      repository: headlamp-k8s/headlamp
+      tag: v0.46.0@sha256:8a0ef97527544baa2b35825940ddf4db6e2d09c30cd5aa31fd269ff604cc8b75
+
+    # >>> No rights of its own >>>
+    # The chart's default binds its service account to cluster-admin
+    # (clusterRoleBinding.create: true, clusterRoleName: cluster-admin). Off:
+    # the service account exists, bound to nothing. Its token stays mounted
+    # because Headlamp's in-cluster mode reads the API address and CA through
+    # client-go's InClusterConfig, which requires the token file; Headlamp
+    # never sends it (the in-cluster context has no credentials unless
+    # unsafeUseServiceAccountToken is set, kubeconfig.go in 0.46.0).
+    serviceAccount:
+      create: true
+    clusterRoleBinding:
+      create: false
+    automountServiceAccountToken: true
+    # <<< No rights of its own <<<
+
+    config:
+      inCluster: true
+      # The context name Headlamp shows: the environment's, so each
+      # installation's console names its own cluster. authentik's
+      # post-logout redirect URI carries its base64url, the Flux variable
+      # headlamp_context_b64 (blueprints/headlamp.yaml); mainbus test checks
+      # they match.
+      inClusterContextName: ${mainbus_environment}
+      unsafeUseServiceAccountToken: false
+      # Helm releases are managed by Flux, not from the UI.
+      enableHelm: false
+      oidc:
+        # The non-secret settings as plain values (the chart's "option 2");
+        # the client secret comes from the generated Secret (env, below).
+        secret:
+          create: false
+        clientID: headlamp
+        issuerURL: https://${authentik_host}/application/o/headlamp/
+        # Comma separated; Headlamp adds openid itself. profile carries the
+        # groups claim, offline_access a refresh token.
+        scopes: profile,email,offline_access
+        # Also the origin Headlamp returns to after signing out at authentik.
+        callbackURL: https://${headlamp_host}/oidc-callback
+        usePKCE: true
+      extraArgs:
+        # Headlamp calls authentik's discovery and token endpoints itself, through
+        # Traefik, whose certificate is from mainbus-ca: the ca.crt of
+        # Headlamp's own Ingress certificate, as for Grafana
+        # (platform/authentik/README.md, "Trust").
+        - -oidc-ca-file=/etc/headlamp/mainbus-ca/ca.crt
+        # The name Headlamp shows (the tab's title, "MainBus" for every
+        # installation), by its own flag. It is also the User-Agent of its
+        # requests to the API server. See "Branding" in README.md.
+        - -app-name=MainBus
+
+    # The chart sees an env entry named OIDC_CLIENT_SECRET and adds
+    # -oidc-client-secret=$(OIDC_CLIENT_SECRET) to the arguments itself.
+    env:
+      - name: OIDC_CLIENT_SECRET
+        valueFrom:
+          secretKeyRef:
+            name: headlamp-oidc
+            key: OIDC_CLIENT_SECRET
+
+    # >>> Flux plugin, from its published image (the chart documents an init
+    # container that copies a plugin image's /plugins into the plugins
+    # directory). Pinned by digest; must match releases/<version>.yaml
+    # (cluster_ui.headlamp.plugins.flux). >>>
+    initContainers:
+      - name: plugin-flux
+        # yamllint disable-line rule:line-length
+        image: ghcr.io/headlamp-k8s/headlamp-plugin-flux:v0.7.0@sha256:636c7a5ae0d4eb196c192f8f1cde06f20f1f5ebdf1863f6e57d22444d8b8360c
+        command: ["/bin/sh", "-c", "cp -r /plugins/. /headlamp/plugins/"]
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 100
+          runAsGroup: 101
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests:
+            cpu: ${sizing_headlamp_plugin_flux_requests_cpu:=10m}
+            memory: ${sizing_headlamp_plugin_flux_requests_memory:=16Mi}
+          limits:
+            memory: ${sizing_headlamp_plugin_flux_limits_memory:=32Mi}
+        volumeMounts:
+          - name: plugins
+            mountPath: /headlamp/plugins
+      # <<< Flux plugin <<<
+      # >>> KubeVirt plugin: the community plugin
+      # stianfro-headlamp-kubevirt 0.1.0, the cluster UI for KubeVirt's VMs
+      # (README.md, "KubeVirt plugin"). It runs in the browser and calls the API through
+      # Headlamp with the signed-in user's token, like every plugin: it adds
+      # no rights. Its image (busybox with /plugins/kubevirt) is copied in
+      # the same way as the Flux plugin's. Pinned by digest; must match
+      # releases/<version>.yaml (cluster_ui.headlamp.plugins.kubevirt). >>>
+      - name: plugin-kubevirt
+        # yamllint disable-line rule:line-length
+        image: ghcr.io/stianfro/headlamp-plugin-kubevirt:37ea74111a39964d78896e2f80901523580fb7f4@sha256:b8b15fb695054bea940278452d99d8b14f434ba8677b4bc815f23919ab78d1c3
+        command: ["/bin/sh", "-c", "cp -r /plugins/. /headlamp/plugins/"]
+        securityContext:
+          # The image's files are root's, world-readable (0644): any user
+          # can copy them.
+          runAsNonRoot: true
+          runAsUser: 100
+          runAsGroup: 101
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests:
+            cpu: ${sizing_headlamp_plugin_kubevirt_requests_cpu:=10m}
+            memory: ${sizing_headlamp_plugin_kubevirt_requests_memory:=16Mi}
+          limits:
+            memory: ${sizing_headlamp_plugin_kubevirt_limits_memory:=32Mi}
+        volumeMounts:
+          - name: plugins
+            mountPath: /headlamp/plugins
+      # <<< KubeVirt plugin <<<
+      # >>> MainBus branding plugin (README.md, "Branding"): main.js and
+      # package.json from the ConfigMap headlamp-branding (platform/headlamp/branding),
+      # copied into the plugins directory. It runs the Flux plugin's image
+      # again, only for its shell and cp: no new image. The ConfigMap is
+      # mounted whole, as a directory (a subPath mount leaves an empty file
+      # behind in the volume), and optional: without it nothing is copied and
+      # the console starts unbranded. cp -L, because a mounted ConfigMap's
+      # files are symlinks; main.js first, package.json last. >>>
+      - name: plugin-branding
+        # yamllint disable-line rule:line-length
+        image: ghcr.io/headlamp-k8s/headlamp-plugin-flux:v0.7.0@sha256:636c7a5ae0d4eb196c192f8f1cde06f20f1f5ebdf1863f6e57d22444d8b8360c
+        command:
+          - /bin/sh
+          - -c
+          # yamllint disable-line rule:line-length
+          - "if [ -f /branding/main.js ] && [ -f /branding/package.json ]; then mkdir -p /headlamp/plugins/mainbus-branding && cp -L /branding/main.js /branding/package.json /headlamp/plugins/mainbus-branding/; fi"
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 100
+          runAsGroup: 101
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests:
+            cpu: ${sizing_headlamp_plugin_branding_requests_cpu:=10m}
+            memory: ${sizing_headlamp_plugin_branding_requests_memory:=16Mi}
+          limits:
+            memory: ${sizing_headlamp_plugin_branding_limits_memory:=32Mi}
+        volumeMounts:
+          - name: plugins
+            mountPath: /headlamp/plugins
+          - name: mainbus-branding
+            mountPath: /branding
+            readOnly: true
+      # <<< MainBus branding plugin <<<
+
+    volumes:
+      - name: plugins
+        emptyDir: {}
+      # The branding plugin's files (see plugin-branding above). Optional: a
+      # missing ConfigMap must never keep the console from starting.
+      - name: mainbus-branding
+        configMap:
+          name: headlamp-branding
+          optional: true
+      # cert-manager's CA issuer puts the issuing CA into every certificate
+      # Secret as ca.crt: Headlamp's own headlamp-tls carries mainbus-ca.
+      - name: mainbus-ca
+        secret:
+          secretName: headlamp-tls
+          defaultMode: 292  # 0444
+          items:
+            - key: ca.crt
+              path: ca.crt
+    volumeMounts:
+      - name: plugins
+        mountPath: /headlamp/plugins
+        readOnly: true
+      - name: mainbus-ca
+        mountPath: /etc/headlamp/mainbus-ca
+        readOnly: true
+
+    # Hardened: the image's user (100:101), nothing else. With a read-only
+    # root file system the chart adds an emptyDir at /tmp.
+    podSecurityContext:
+      seccompProfile:
+        type: RuntimeDefault
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 100
+      runAsGroup: 101
+      privileged: false
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+      seccompProfile:
+        type: RuntimeDefault
+
+    resources:
+      requests:
+        cpu: ${sizing_headlamp_headlamp_requests_cpu:=50m}
+        memory: ${sizing_headlamp_headlamp_requests_memory:=128Mi}
+      limits:
+        memory: ${sizing_headlamp_headlamp_limits_memory:=256Mi}
+
+    ingress:
+      enabled: true
+      ingressClassName: traefik
+      # No cert-manager.io/cluster-issuer annotation: headlamp-tls is declared
+      # in certificate/ and applied before this release (headlamp-certificate),
+      # because the pod mounts its ca.crt.
+      annotations:
+        # exposure.headlamp in environment.yml (ADR-0026): vpn, or
+        # websecure,vpn.
+        traefik.ingress.kubernetes.io/router.entrypoints: ${headlamp_entrypoints}
+      hosts:
+        - host: ${headlamp_host}
+          paths:
+            - path: /
+              type: Prefix
+      tls:
+        - secretName: headlamp-tls
+          hosts:
+            - ${headlamp_host}

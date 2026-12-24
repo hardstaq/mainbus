@@ -1,0 +1,41 @@
+---
+# One case of vms_off_run.yml: the stub cluster's state, the flux role's
+# tasks/vms-off.yml (or case.tasks) run once against it, and what it left: whether it failed
+# and with what, the stub's calls and its state after.
+- name: "Write the stub cluster, case {{ case.name }}"
+  ansible.builtin.copy:
+    content: "{{ base_state | combine(case.state) | to_json }}"
+    dest: "{{ stub_dir }}/state"
+    mode: "0644"
+
+- name: "No calls yet, case {{ case.name }}"
+  ansible.builtin.copy:
+    content: ""
+    dest: "{{ stub_dir }}/calls"
+    mode: "0644"
+
+- name: "Forget the last failure, case {{ case.name }}"
+  ansible.builtin.set_fact:
+    vms_off_failed: ""
+
+- name: "Run vms-off.yml, case {{ case.name }}"
+  block:
+    - name: "The flux role's vms-off.yml, case {{ case.name }}"
+      ansible.builtin.include_role:
+        name: flux
+        tasks_from: "{{ case.tasks | default('vms-off') }}"
+  rescue:
+    - name: "Keep the failure, case {{ case.name }}"
+      ansible.builtin.set_fact:
+        vms_off_failed: "{{ ansible_failed_task.name }}: {{ ansible_failed_result.msg | default('') }}"
+
+- name: "Read the calls and the state, case {{ case.name }}"
+  ansible.builtin.slurp:
+    src: "{{ stub_dir }}/{{ item }}"
+  loop: [calls, state]
+  register: vms_off_files
+
+- name: "Keep them, case {{ case.name }}"
+  ansible.builtin.set_fact:
+    vms_off_calls: "{{ vms_off_files.results[0].content | b64decode | trim | split('\n') }}"
+    vms_off_state: "{{ vms_off_files.results[1].content | b64decode | from_json }}"

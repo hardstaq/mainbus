@@ -1,0 +1,31 @@
+---
+# Monitoring logs (ADR-0012): Loki, its chunks and index in the environment's
+# object store (platform/monitoring-logs/README.md). Its key, the Secret
+# logs-store, comes from monitoring-secrets (clusters/<env>/secrets/monitoring).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: monitoring-logs
+  namespace: flux-system
+spec:
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/monitoring-logs
+  prune: true
+  wait: true
+  timeout: 15m
+  dependsOn:
+    - name: longhorn
+    # The ServiceMonitor CRD (the mainbus-monitoring namespace is platform/namespaces/mainbus-monitoring.yaml).
+    - name: monitoring-metrics
+    # The object store's key for Loki, logs-store (clusters/<env>/secrets/monitoring),
+    # health-checked there.
+    - name: monitoring-secrets
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

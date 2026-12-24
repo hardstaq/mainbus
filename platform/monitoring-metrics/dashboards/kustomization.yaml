@@ -1,0 +1,80 @@
+---
+# The MainBus dashboards in Grafana (README.md, "Dashboards"): one JSON file
+# each, one ConfigMap each (a ConfigMap holds at most 1 MiB). Grafana's
+# sidecar loads every ConfigMap labelled grafana_dashboard in mainbus-monitoring,
+# into the folder named by grafana_folder. The vendored files are written by
+# scripts/grafana-dashboards.py; mainbus-ui.json is our own, authentik-load.json
+# too, written by scripts/dashboard-authentik-load.py, and the component
+# dashboards (forgejo.json to customers.json below) by
+# scripts/dashboard-components.py; application-logs.json, the logs for people
+# who do not write LogQL, by scripts/dashboard-application-logs.py.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: mainbus-monitoring
+generatorOptions:
+  # Stable names: nothing mounts them, and the sidecar follows a rename
+  # only by deleting and re-creating the dashboard.
+  disableNameSuffixHash: true
+  labels:
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: MainBus
+    # Grafana's own $variables are no Flux variables.
+    kustomize.toolkit.fluxcd.io/substitute: disabled
+configMapGenerator:
+  - name: dashboard-nodes
+    files: [nodes.json]
+  - name: dashboard-etcd
+    files: [etcd.json]
+  - name: dashboard-authentik
+    files: [authentik.json]
+  - name: dashboard-authentik-load
+    files: [authentik-load.json]
+  - name: dashboard-db
+    files: [db.json]
+  - name: dashboard-mainbus-ui
+    files: [mainbus-ui.json]
+  - name: dashboard-forgejo
+    files: [forgejo.json]
+  - name: dashboard-traefik
+    files: [traefik.json]
+  - name: dashboard-coredns
+    files: [coredns.json]
+  - name: dashboard-vpn-dns
+    files: [vpn-dns.json]
+  - name: dashboard-longhorn
+    files: [longhorn.json]
+  - name: dashboard-backup
+    files: [backup.json]
+  - name: dashboard-vaultwarden
+    files: [vaultwarden.json]
+  - name: dashboard-wg-portal
+    files: [wg-portal.json]
+  - name: dashboard-cert-manager
+    files: [cert-manager.json]
+  - name: dashboard-flux
+    files: [flux.json]
+  - name: dashboard-cnpg
+    files: [cnpg.json]
+  - name: dashboard-loki
+    files: [loki.json]
+  - name: dashboard-alloy
+    files: [alloy.json]
+  - name: dashboard-prometheus
+    files: [prometheus.json]
+  - name: dashboard-grafana
+    files: [grafana.json]
+  - name: dashboard-mail-relay
+    files: [mail-relay.json]
+  - name: dashboard-headlamp
+    files: [headlamp.json]
+  - name: dashboard-customers
+    files: [customers.json]
+  # >>> groups 1B: grafana-network >>>
+  - name: dashboard-application-logs
+    files: [application-logs.json]
+  # <<< groups 1B: grafana-network <<<
+  # The customers' backups (ADR-0045), written by
+  # scripts/dashboard-customer-backups.py.
+  - name: dashboard-customer-backups
+    files: [customer-backups.json]

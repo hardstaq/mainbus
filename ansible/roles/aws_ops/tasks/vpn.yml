@@ -1,0 +1,26 @@
+---
+# Who holds the VPN address now (aws_ops_vpn): the VPN's Elastic IP and the
+# nodes' interfaces, read with the failover key.
+- name: Look up the VPN's Elastic IP
+  mainbus_aws:
+    kind: cluster_failover
+    service: ec2
+    action: DescribeAddresses
+    params:
+      AllocationId: ["{{ aws_ops_vpn_allocation }}"]
+  register: aws_ops_vpn_address
+
+- name: Look up the nodes' network interfaces
+  mainbus_aws:
+    kind: cluster_failover
+    service: ec2
+    action: DescribeNetworkInterfaces
+    params:
+      NetworkInterfaceId: "{{ aws_ops_node_eni_list | select | list }}"
+  register: aws_ops_vpn_interfaces
+
+- name: Who holds it
+  ansible.builtin.set_fact:
+    aws_ops_vpn: >-
+      {{ aws_ops_vpn_address.result | aws_ops_vpn(aws_ops_vpn_interfaces.result, aws_ops_vpn_allocation,
+                                                  aws_ops_vpn_ip, aws_ops_node_enis) }}

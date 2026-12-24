@@ -1,0 +1,34 @@
+---
+# The environment's root CA, kept outside the cluster (ADR-0030,
+# platform/mainbus-ca/README.md). scripts/mainbus-ca.sh creates it once:
+# mainbus-ca.crt in clear, its key only as mainbus-ca.key.age, encrypted to
+# the age key; the key in clear never touches the disk. Later runs check that
+# the two belong together, and stop if the certificate is missing next to
+# the key. The intermediate the cluster signs with is the mainbus_ca role's.
+- name: Create or check the root CA
+  ansible.builtin.command:
+    argv: ["{{ mainbus_ca_script }}", root, "{{ mainbus_environment }}"]
+  environment: "{{ mainbus_ca_script_env }}"
+  register: env_secrets_ca_root
+  changed_when: env_secrets_ca_root.stdout == 'created'
+
+- name: Ask for the root CA to be backed up
+  ansible.builtin.debug:
+    msg:
+      - "New root CA for {{ mainbus_environment }}: {{ mainbus_ca_root_crt }}"
+      - "BACK UP {{ mainbus_ca_root_key }} together with {{ mainbus_age_key }}, outside this machine."
+      - "Every client trusts this root; without its key the next one means trusting a new CA everywhere."
+      - "Trust it on this workstation once the cluster is up: mainbus trust-ca -e {{ mainbus_environment }}"
+  when: env_secrets_ca_root.stdout | default('') == 'created'
+
+# A root made by an older version has no name constraints and is kept,
+# never replaced silently; said on every run until the operator replaces it
+# (ADR-0030, "Name constraints").
+- name: Say that the root CA has no name constraints
+  ansible.builtin.debug:
+    msg:
+      - "The root CA of {{ mainbus_environment }} ({{ mainbus_ca_root_crt }}) has no name constraints:"
+      - "its key could sign a certificate for any name, and every client that trusts it would accept it."
+      - "The intermediates mainbus up signs for the cluster are constrained to {{ mainbus_domain }}; the root is not."
+      - "Replace it at the next fresh install or domain change, as ADR-0030 says (\"Name constraints\")."
+  when: env_secrets_ca_root.stdout | default('') == 'unchanged, no name constraints'

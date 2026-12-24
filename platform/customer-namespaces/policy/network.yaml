@@ -1,0 +1,148 @@
+---
+# The network boundary of the customer layer (ADR-0024;
+# ../README.md "Network boundary"). Pods in customer
+# namespaces may reach pods in any customer namespace, the internet and the
+# nodes (the Kubernetes API among them, which has its own RBAC), but no pod
+# or Service of the platform: every namespace without the customer label,
+# except CoreDNS, Traefik and the Exceptions below.
+# The platform still reaches customer pods (scraping, Traefik, KubeVirt's
+# components): this judges only the customer pods' egress.
+#
+# A ClusterNetworkPolicy (network-policy-api v0.2.0, the CRD rke2-canal
+# installs), which Calico's calico-node reads directly as a policy of its
+# tier kube-admin (libcalico-go k8s/conversion/clusternetworkpolicy.go); no
+# calico-apiserver needed. That tier runs before Kubernetes NetworkPolicies
+# (tier default) and needs its Tier object (../tiers). Customers have no
+# RBAC on it (cluster-scoped, not in admin).
+#
+# Rules run in order, the first match decides. No rule accepts: Pass hands
+# the packet to the Kubernetes NetworkPolicies, so whatever the customer
+# writes in its own namespaces (an egress default deny, DNS included) still
+# applies, and nothing the customer writes can open the platform, which
+# Deny settles before them. A packet no rule matches is passed as well (the
+# tier's default action). Calico judges a Service's traffic after kube-proxy
+# picked the pod, so a platform Service is closed like its pods.
+#
+# mainbus test-customer-network probes this boundary on an installation
+# (../README.md, "Network boundary").
+apiVersion: policy.networking.k8s.io/v1alpha2
+kind: ClusterNetworkPolicy
+metadata:
+  name: mainbus-customer-boundary
+spec:
+  tier: Admin
+  # The lowest numbers run first. The other Admin policy, the SMTP egress
+  # block (platform/mail-relay/egress, 200), has the platform's namespaces
+  # as its subject, never a customer's.
+  priority: 100
+  subject:
+    namespaces:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+  egress:
+    # Cluster DNS (RKE2's CoreDNS, kube-system, k8s-app=kube-dns).
+    - name: cluster-dns
+      action: Pass
+      to:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+      protocols:
+        - udp:
+            destinationPort:
+              number: 53
+        - tcp:
+            destinationPort:
+              number: 53
+    # Traefik's public entrypoints, as any client on the internet reaches
+    # them: a customer application calling another one by its public name
+    # (the ingress address, which kube-proxy sends to a Traefik pod). The vpn
+    # entrypoint is an exception of its own, below.
+    - name: public-ingress
+      action: Pass
+      to:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: rke2-traefik
+                app.kubernetes.io/instance: rke2-traefik-kube-system
+      protocols:
+        - destinationNamedPort: web
+        - destinationNamedPort: websecure
+    # >>> Exceptions: platform services customers may reach >>>
+    # Each one is a reviewed change: a Pass rule here, before the Deny,
+    # naming the pods and ports, with the reason and the decision
+    # (../README.md, "Exceptions"). mainbus test keeps the list to what that
+    # README names.
+    #
+    # Traefik's vpn entrypoint (container port vpn, 8444; Service
+    # kube-system/traefik-vpn, 443). Reason: a customer application signing
+    # in with authentik over OIDC calls it as https://auth.<domain>
+    # (discovery, token, keys, userinfo), and CoreDNS answers the platform
+    # names with traefik-vpn's address.
+    # Accepted with it: every host on that entrypoint (Forgejo, Grafana,
+    # Headlamp, Vaultwarden, wg-portal, the MainBus UI, and the customers'
+    # int.<domain> applications) is reachable from customer pods at L4,
+    # each still behind its own sign-in, the local break-glass logins
+    # (Grafana, Forgejo's mainbus-admin, wg-portal, Vaultwarden's /admin)
+    # among them, with their password alone (../README.md, "Exceptions").
+    # Pass hands the packet to the customer's own egress NetworkPolicies;
+    # Traefik's NetworkPolicy (platform/traefik/networkpolicy.yaml), which
+    # admits customer namespaces on that port, then decides at the Traefik
+    # pod.
+    - name: vpn-entrypoint
+      action: Pass
+      to:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: rke2-traefik
+                app.kubernetes.io/instance: rke2-traefik-kube-system
+      protocols:
+        - destinationNamedPort: vpn
+    # The customer backup gateway (platform/backup/customer, Service
+    # mainbus-backup/customer-backup-gateway, container port s3, 8080).
+    # Reason: a customer database archives its WAL and base backups through
+    # it (ADR-0045).
+    # Accepted with it: its own key, one per installation, which reaches the
+    # store's customer/ subtree only (every customer namespace's archive,
+    # read, write and delete); the process behind the port holds the
+    # store's whole-bucket key and the crypt keys, so a flaw in rclone's S3
+    # server would reach the platform's backups too (ADR-0045, question
+    # 15); the platform's gateway (label
+    # app.kubernetes.io/name: backup-gateway), its key and its db/, longhorn/
+    # and etcd/ stay closed. No NetworkPolicy selects the pods of
+    # mainbus-backup, so after the Pass the packet is admitted.
+    - name: customer-backup-gateway
+      action: Pass
+      to:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mainbus-backup
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: customer-backup-gateway
+      protocols:
+        - destinationNamedPort: s3
+    # <<< Exceptions <<<
+    # Everything else of the platform: every namespace that is not a
+    # customer's (a namespace without the label included).
+    - name: platform
+      action: Deny
+      to:
+        - namespaces:
+            matchExpressions:
+              - key: mainbus.hardstaq.com/layer
+                operator: NotIn
+                values: [customer]

@@ -1,0 +1,44 @@
+---
+# Vaultwarden (ADR-0007): Vaultwarden. Needs its Secrets (the client secret
+# of its sign-in among them), its database (db is Ready once the Database
+# exists, which needs the role from db-secrets), its volume, its Ingress
+# certificate (vaultwarden-certificate: the pod mounts its ca.crt, which is
+# also how it trusts authentik). Not authentik itself, on purpose (below).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: vaultwarden
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: vaultwarden-secrets
+    - name: db
+    - name: longhorn
+    - name: mainbus-ca
+    - name: vaultwarden-certificate
+    # No dependsOn authentik, unlike Forgejo's: Vaultwarden fetches
+    # authentik's discovery document at every sign-in, never at start
+    # (SSO_CLIENT_CACHE_EXPIRATION is 0; observed on the pinned image), so it
+    # starts and serves the admin panel while authentik is down, and the
+    # first sign-ins simply fail until authentik answers. A dependency would
+    # also stop Flux applying a change to this Kustomization while authentik
+    # is not Ready, which is exactly when the break-glass change (SSO_ONLY
+    # false, platform/vaultwarden/README.md, "Break-glass") has to go through.
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/vaultwarden
+  prune: true
+  # Ready once the Deployment's pod passes /alive, which needs the database.
+  wait: true
+  # The first start pulls the image and runs the migrations (startupProbe:
+  # up to 5 minutes).
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

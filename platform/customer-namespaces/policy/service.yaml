@@ -1,0 +1,59 @@
+---
+# A customer Service sets no externalIPs (../README.md
+# "What the policies enforce"). kube-proxy DNATs traffic for a Service's
+# externalIPs on every node, whatever namespace the Service is in, so a
+# customer Service listing a platform address (traefik-vpn's ClusterIP, the
+# API's address, a node's) would capture that traffic cluster wide
+# (CVE-2020-8554, https://github.com/kubernetes/kubernetes/issues/97076).
+#
+# A policy on customer namespaces, not the upstream DenyServiceExternalIPs
+# admission plugin: that one is cluster wide, and on Hetzner Cloud the
+# platform's own wg-portal Service lists the VPN Floating IP in externalIPs
+# (platform/wg-portal/hcloud, ADR-0038). No other platform Service sets them
+# (mainbus test checks).
+#
+# The other half of the CVE, status.loadBalancer.ingress, needs no rule
+# here: it is written through services/status, which the admin role
+# customers hold cannot write (mainbus test-customer-policy checks kind's
+# built-in roles, mainbus smoke the installation's, with the roles its charts
+# aggregate), and no customer Service is a LoadBalancer.
+#
+# LoadBalancer and NodePort Services are refused here too, not only by the
+# quota (services.loadbalancers and services.nodeports 0, quota.yaml): the
+# quota stops them only while customer-quota exists, and
+# mainbus-customer-requires-quota judges Pods and PVCs, not Services.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-services
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [services]
+  validations:
+    - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
+      message: >-
+        A customer Service sets no spec.externalIPs: the addresses are the
+        platform's (CVE-2020-8554). Customer applications are reached through
+        Ingresses.
+    - expression: "!has(object.spec.type) || object.spec.type in ['ClusterIP', 'ExternalName']"
+      message: >-
+        A customer Service is of type ClusterIP or ExternalName: LoadBalancer
+        addresses and node ports are the platform's. Customer applications
+        are reached through Ingresses.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-services
+spec:
+  policyName: mainbus-customer-services
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer

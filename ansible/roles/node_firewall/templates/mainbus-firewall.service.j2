@@ -1,0 +1,31 @@
+# Managed by MainBus (node_firewall, ADR-0028). Changes here are overwritten.
+#
+# Loads the host firewall at boot, before the network is up and before RKE2.
+# It replaces only table inet mainbus (the file says so); it never flushes
+# the ruleset, unlike nftables.service, which would remove kube-proxy's and
+# Calico's rules on a reload. No ExecStop: stopping this unit opens nothing.
+#
+# After soft-reboot-cleanup.service: aaa_base ships it enabled, and it runs
+# `nft flush ruleset` on every boot, not only after a soft reboot. Loaded
+# before it, the table is gone a second later.
+# It is ordered Before=network-pre.target too, so the network still comes
+# up after both. It runs after basic.target; nothing orders sysinit.target
+# after this unit, so there is no cycle.
+[Unit]
+Description=MainBus host firewall (table inet mainbus)
+DefaultDependencies=no
+After=soft-reboot-cleanup.service
+Wants=network-pre.target
+Before=network-pre.target rke2-server.service
+Before=shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists={{ node_firewall_file }}
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={{ node_firewall_nft }} -f {{ node_firewall_file }}
+ExecReload={{ node_firewall_nft }} -f {{ node_firewall_file }}
+
+[Install]
+WantedBy=sysinit.target

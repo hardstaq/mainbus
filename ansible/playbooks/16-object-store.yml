@@ -1,0 +1,12 @@
+---
+# The buckets on Hetzner Object Storage (roles/object_store, https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets):
+# Loki's bucket created in the cluster project with
+# logs-store when it does not exist, and on stage pre and prod the backup
+# bucket's default retention kept at Compliance
+# mainbus_backup_object_lock_days. The backup bucket itself is never
+# created (ADR-0038). On the workstation, before Flux starts Loki on it.
+- name: The buckets
+  hosts: hypervisor
+  gather_facts: false
+  roles:
+    - object_store

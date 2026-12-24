@@ -1,0 +1,20 @@
+---
+# Whether each write of `run` came after one of the writes that must
+# precede it: order_pairs is a list of [[one of these first], then this].
+# Sets order_bad, the pairs whose second write is missing, or came before
+# every one of the first, or none of the first was made.
+- name: The order of {{ order_name }}
+  ansible.builtin.set_fact:
+    order_bad: >-
+      {%- set index = {} -%}
+      {%- for w in run.writes -%}
+        {%- if w not in index -%}{%- set _ = index.update({w: loop.index0}) -%}{%- endif -%}
+      {%- endfor -%}
+      {%- set bad = [] -%}
+      {%- for pair in order_pairs -%}
+        {%- set firsts = pair[0] | select('in', index) | map('extract', index) | list -%}
+        {%- if pair[1] not in index or not firsts or firsts | min > index[pair[1]] -%}
+          {%- set _ = bad.append(pair) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ bad }}

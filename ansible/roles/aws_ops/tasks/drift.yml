@@ -1,0 +1,99 @@
+---
+# mainbus drift on aws (https://docs.hardstaq.com/mainbus/aws.html#status-drift-and-failover), with the
+# cluster_read key: mainbus reserve's plan (a change set of the rendered
+# template, never executed), CloudFormation's drift detection (a resource
+# changed by hand behind the stack's back), the instances against the
+# inventory, and provider.yml against the stack's Outputs. Every difference
+# is listed and the run fails; none, it says no drift. Changes nothing but
+# the change set it deletes again.
+- name: What mainbus reserve would change
+  ansible.builtin.include_role:
+    name: aws_reserve
+  vars:
+    aws_reserve_mode: plan
+
+- name: Drift behind the stack's back, the instances, every call on the region
+  module_defaults:
+    mainbus_aws:
+      kind: cluster_read
+      region: "{{ mainbus_aws_region }}"
+      endpoint_override: "{{ mainbus_aws_endpoint_override }}"
+  block:
+    - name: Ask CloudFormation to detect drift
+      mainbus_aws:
+        kind: cluster_read
+        service: cloudformation
+        action: DetectStackDrift
+        params:
+          StackName: "{{ mainbus_aws_stack }}"
+      register: aws_ops_detect
+      when: aws_reserve_plan.exists | bool
+
+    - name: Wait for the detection
+      mainbus_aws:
+        kind: cluster_read
+        service: cloudformation
+        action: DescribeStackDriftDetectionStatus
+        params:
+          StackDriftDetectionId: "{{ aws_ops_detect.result.StackDriftDetectionId }}"
+      register: aws_ops_detection
+      until: aws_ops_detection.result.DetectionStatus | default('') != 'DETECTION_IN_PROGRESS'
+      retries: "{{ aws_ops_poll_retries }}"
+      delay: "{{ aws_ops_poll_delay }}"
+      when: aws_reserve_plan.exists | bool
+
+    - name: Read the resources that drifted
+      mainbus_aws:
+        kind: cluster_read
+        service: cloudformation
+        action: DescribeStackResourceDrifts
+        params:
+          StackName: "{{ mainbus_aws_stack }}"
+          StackResourceDriftStatusFilters: [MODIFIED, DELETED]
+        paginate: true
+      register: aws_ops_resource_drifts
+      when:
+        - aws_reserve_plan.exists | bool
+        - aws_ops_detection.result.StackDriftStatus | default('') == 'DRIFTED'
+
+    - name: Look up the stack's Outputs
+      mainbus_aws:
+        kind: cluster_read
+        service: cloudformation
+        action: DescribeStacks
+        params:
+          StackName: "{{ mainbus_aws_stack }}"
+      register: aws_ops_stack
+      when: aws_reserve_plan.exists | bool
+
+    - name: Look up the environment's instances
+      mainbus_aws:
+        kind: cluster_read
+        service: ec2
+        action: DescribeInstances
+        params:
+          Filter: "{{ aws_ops_tag_filter }}"
+        paginate: true
+      register: aws_ops_instances
+
+- name: Every difference
+  ansible.builtin.set_fact:
+    aws_ops_differences: >-
+      {{ aws_reserve_plan
+         | aws_ops_drift(aws_ops_detection.result | default({}), aws_ops_resource_drifts.result | default({}),
+                         aws_ops_instances.result | aws_ops_instances(aws_ops_env), aws_ops_nodes,
+                         mainbus_aws.instance_type, aws_ops_node_enis)
+         + ((aws_ops_stack.result.Stacks | first | aws_reserve_provider(aws_ops_nodes)
+             | aws_ops_provider_diff(aws_ops_inventory_doc)) if aws_reserve_plan.exists | bool else []) }}
+
+- name: Stop when anything differs
+  ansible.builtin.assert:
+    that: aws_ops_differences | length == 0
+    fail_msg: "Drift in {{ aws_ops_env }}, {{ aws_ops_differences | length }}: {{ aws_ops_differences | join(' | ') }}"
+    quiet: true
+
+- name: No drift
+  ansible.builtin.debug:
+    msg: >-
+      no drift: the stack {{ mainbus_aws_stack }} is as rendered and as CloudFormation left it, every node has its
+      running instance, and provider.yml is the stack's.

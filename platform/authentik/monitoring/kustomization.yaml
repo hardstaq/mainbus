@@ -1,0 +1,9 @@
+---
+# Alloy scrapes authentik (README.md, "Order"). Its own Flux Kustomization,
+# authentik-monitoring, applies this after the monitoring stack has
+# installed the ServiceMonitor CRD, so authentik, and everything that signs
+# in through it, never waits for the monitoring stack.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - servicemonitors.yaml

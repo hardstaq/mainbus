@@ -1,0 +1,234 @@
+---
+# Offline checks of node_base on an aws node (ADR-0046, "VPN address"),
+# with examples/environments/aws-sample's inventory: the disks by label and
+# their aws fixes, the packages (no jq), the interface keepalived speaks on
+# (the one holding mainbus_node_ip; the Elastic IP is on none), the
+# refusals before any change, and the files the role writes, rendered as
+# for mainbus-node-2: the reconcile's configuration (the contract's keys,
+# no token, EC2 over https in the region, provider.yml's allocation), the
+# floating private address on lo, keepalived's peers, and tasks/aws.yml's
+# shape (no token file, the aws script at hcloud's path). Run by mainbus
+# test (SUITE=node_base); needs no node and no AWS.
+- name: Judgements of node_base on aws
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/node_base/defaults/main.yml
+    - ../../ansible/roles/node_base/vars/main.yml
+  vars:
+    node: mainbus-node-2
+    gib: 1073741824
+    label_there: {stat: {exists: true, islnk: true, lnk_source: /dev/nvme2n1}}
+    templates: "{{ playbook_dir }}/../../ansible/roles/node_base/templates"
+    # Facts of an EC2 instance: one ENA interface with the primary private
+    # address (the Elastic IP, ansible_host, is translated by AWS and on no
+    # interface), lo with the VPN's floating address, and what RKE2 adds.
+    nic: {device: ens5, type: ether, pciid: "0000:00:05.0", macaddress: "0e:00:00:00:00:12",
+          ipv4: {address: 10.0.1.12, netmask: 255.255.255.0}}
+    ec2_facts:
+      interfaces: [lo, ens5, flannel.1, cali1234abcd]
+      lo: {device: lo, type: loopback, ipv4: {address: 127.0.0.1}, ipv4_secondaries: [{address: 10.0.1.10}]}
+      ens5: "{{ nic }}"
+      flannel_1: {device: flannel.1, type: ether, ipv4: {address: 10.42.1.0}}
+      cali1234abcd: {device: cali1234abcd, type: ether, macaddress: "ee:ee:ee:ee:ee:ee"}
+    aws_tasks: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/node_base/tasks/aws.yml')
+                   | from_yaml }}"
+    main_tasks: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/node_base/tasks/main.yml')
+                    | from_yaml }}"
+    contract_keys: [MAINBUS_AWS_REGION, MAINBUS_EC2_ENDPOINT, MAINBUS_IMDS_ENDPOINT, MAINBUS_VPN_ALLOCATION_ID,
+                    MAINBUS_VPN_ADDRESS, MAINBUS_ETCD_HEALTH_URL, MAINBUS_ETCD_HEALTH, MAINBUS_TEXTFILE,
+                    MAINBUS_RUN_DIR, MAINBUS_KEEPALIVED_UNIT]
+  tasks:
+    # Above the role's files (vars_files win over play vars).
+    - name: Judge as one of the servers
+      ansible.builtin.set_fact:
+        node_base_node: "{{ node }}"
+        mainbus_node_ip: "{{ hostvars[node].mainbus_node_ip }}"
+        ansible_host: "{{ hostvars[node].ansible_host }}"
+
+    - name: The provider is aws, the disks by label, keepalived and curl without jq
+      ansible.builtin.assert:
+        that:
+          - mainbus_provider == 'aws'
+          - node_base_data_disk == '/dev/disk/by-label/longhorn'
+          - node_base_images_disk == '/dev/disk/by-label/rke2-images'
+          - node_base_install_packages == node_base_packages + ['keepalived', 'curl']
+          - mainbus_vpn_address_keepalived | bool
+          - mainbus_addresses.vpn == '10.0.1.10'
+          - mainbus_aws_vpn_allocation_id == 'eipalloc-0a1b2c3d4e5f60031'
+          - node_base_aws_ec2_endpoint == 'https://ec2.eu-central-1.amazonaws.com'
+        fail_msg: >-
+          {{ mainbus_provider }} {{ node_base_data_disk }} {{ node_base_images_disk }}
+          {{ node_base_install_packages }} {{ mainbus_addresses }} {{ mainbus_aws_vpn_allocation_id }}
+        quiet: true
+
+    - name: Both volumes labelled, before RKE2, is a new node, with no root size check
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'new'
+          - node_base_images_refusals == []
+          - node_base_data_disk_refusals == []
+          - node_base_root_problems == []
+        fail_msg: "{{ node_base_images_state }} {{ node_base_images_refusals }} {{ node_base_root_problems }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: "{{ label_there }}"
+        node_base_data_disk_stat: "{{ label_there }}"
+        node_base_rke2_images_entries: {skipped: true}
+        ansible_facts:
+          mounts: [{mount: /, device: /dev/nvme0n1p3, fstype: btrfs, size_total: "{{ 40 * gib }}",
+                    size_available: "{{ 35 * gib }}"}]
+
+    - name: Missing volumes are refused with the aws fix, never hcloud's rebuild
+      ansible.builtin.assert:
+        that:
+          - node_base_images_refusals | length == 1
+          - node_base_images_refusals[0] is search('images volume with an XFS filesystem labelled rke2-images')
+          - node_base_images_refusals[0] is search('run mainbus up again, ADR-0046')
+          - node_base_images_refusals[0] is not search('rebuild|Volume|serial')
+          - node_base_data_disk_refusals | length == 1
+          - node_base_data_disk_refusals[0] is search('data volume with an ext4 filesystem labelled longhorn')
+          - node_base_data_disk_refusals[0] is not search('rebuild|Volume')
+        fail_msg: "{{ node_base_images_refusals }} {{ node_base_data_disk_refusals }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: {stat: {exists: false}}
+        node_base_data_disk_stat: {stat: {exists: false}}
+        node_base_rke2_images_entries: {skipped: true}
+
+    # >>> keepalived and the refusals >>>
+    - name: Keepalived speaks on the interface holding the node's address, to the other servers
+      ansible.builtin.assert:
+        that:
+          - node_base_keepalived_interface == 'ens5'
+          - node_base_aws_problems == []
+          - node_base_vrrp_priority | int == 199
+          - node_base_vrrp_peers == ['10.0.1.11', '10.0.1.13']
+          - node_base_etcd_health_url == 'http://10.0.1.12:2381/health'
+        fail_msg: "{{ node_base_keepalived_interface }} {{ node_base_aws_problems }} {{ node_base_vrrp_peers }}"
+        quiet: true
+      vars:
+        ansible_facts: "{{ ec2_facts }}"
+
+    - name: No interface with the node's address, no allocation, or a node's address as the VPN's, is refused
+      ansible.builtin.assert:
+        that:
+          - node_base_aws_problems | length == 1
+          - node_base_aws_problems[0] is search(item.expect)
+        fail_msg: "{{ item.name }}: {{ node_base_aws_problems }}"
+        quiet: true
+      loop:
+        - name: no interface
+          facts: {interfaces: [lo], lo: {device: lo, ipv4: {address: 127.0.0.1}}}
+          alloc: {vpn_allocation_id: eipalloc-0a1b2c3d4e5f60031}
+          vpn: 10.0.1.10
+          expect: no single network interface holds 10\.0\.1\.12
+        - name: no allocation
+          facts: "{{ ec2_facts }}"
+          alloc: {}
+          vpn: 10.0.1.10
+          expect: names no Elastic IP allocation for the VPN.*mainbus reserve -e aws-sample
+        - name: the VPN's address is a node's
+          facts: "{{ ec2_facts }}"
+          alloc: {vpn_allocation_id: eipalloc-0a1b2c3d4e5f60031}
+          vpn: 10.0.1.13
+          expect: the VPN address 10\.0\.1\.13 .* is a node's own address
+      loop_control:
+        label: "{{ item.name }}"
+      vars:
+        ansible_facts: "{{ item.facts }}"
+        mainbus_provider_aws: "{{ item.alloc }}"
+        mainbus_addresses: {ingress: 198.51.100.10, vpn: "{{ item.vpn }}"}
+
+    # >>> The files, as tasks/aws.yml writes them for mainbus-node-2 >>>
+    - name: Render the reconcile's configuration, the addresses unit, the unit, the timer and keepalived.conf
+      ansible.builtin.set_fact:
+        rendered: >-
+          {{ rendered | default({})
+             | combine({item: lookup('ansible.builtin.template', templates ~ '/' ~ item ~ '.j2')}) }}
+      loop: [mainbus-vpn-address-aws.conf, mainbus-addresses.service, mainbus-vpn-address.service,
+             mainbus-vpn-address.timer, keepalived.conf]
+      vars:
+        ansible_facts: "{{ ec2_facts }}"
+
+    - name: The reconcile's configuration has the contract's keys, provider.yml's allocation, and no secret
+      ansible.builtin.assert:
+        that:
+          - conf.keys() | list == contract_keys
+          - conf.MAINBUS_AWS_REGION == 'eu-central-1'
+          - conf.MAINBUS_EC2_ENDPOINT == 'https://ec2.eu-central-1.amazonaws.com'
+          - conf.MAINBUS_IMDS_ENDPOINT == 'http://169.254.169.254'
+          - conf.MAINBUS_VPN_ALLOCATION_ID == 'eipalloc-0a1b2c3d4e5f60031'
+          - conf.MAINBUS_VPN_ADDRESS == '10.0.1.10'
+          - conf.MAINBUS_ETCD_HEALTH_URL == 'http://10.0.1.12:2381/health'
+          - conf.MAINBUS_ETCD_HEALTH == '/etc/mainbus/keepalived/etcd-health'
+          - conf.MAINBUS_TEXTFILE == '/run/mainbus-vpn-address.prom'
+          - conf.MAINBUS_RUN_DIR == '/run/mainbus'
+          - conf.MAINBUS_KEEPALIVED_UNIT == 'keepalived.service'
+          - rendered['mainbus-vpn-address-aws.conf'] is not search('TOKEN|SECRET|ACCESS_KEY|AKIA|ASIA')
+        fail_msg: "{{ conf | to_json }}"
+        quiet: true
+      vars:
+        conf: >-
+          {{ dict(rendered['mainbus-vpn-address-aws.conf'].splitlines() | reject('match', '^(#|$)')
+                  | map('split', '=', 1) | list) }}
+
+    - name: The floating private address goes on lo before RKE2, the reconcile runs every 15 s
+      ansible.builtin.assert:
+        that:
+          - addresses is search('\nExecStart=/usr/sbin/ip address replace 10\.0\.1\.10/32 dev lo\n')
+          - addresses is search('\nBefore=rke2-server\.service keepalived\.service\n')
+          - addresses is not search('\nExecStop')
+          - addresses is not search('Hetzner')
+          - service is search('\nExecStart=/usr/bin/bash /etc/mainbus/vpn-address /etc/mainbus/vpn-address\.conf\n')
+          - >-
+            service is search('\nDescription=MainBus: AWS associates the VPN Elastic IP with')
+          - timer is search('\nOnUnitActiveSec=15s\n') and timer is search('\nOnActiveSec=15s\n')
+          - (service ~ timer) is not search('Hetzner|Floating')
+        fail_msg: "{{ addresses }} {{ service }} {{ timer }}"
+        quiet: true
+      vars:
+        addresses: "{{ rendered['mainbus-addresses.service'] }}"
+        service: "{{ rendered['mainbus-vpn-address.service'] }}"
+        timer: "{{ rendered['mainbus-vpn-address.timer'] }}"
+
+    - name: Keepalived on ens5, unicast to the other two, no virtual address, nopreempt, the etcd check
+      ansible.builtin.assert:
+        that:
+          - lines is contains('interface ens5')
+          - lines is contains('unicast_src_ip 10.0.1.12')
+          - ka is search('unicast_peer \{\n\s+10\.0\.1\.11\n\s+10\.0\.1\.13\n\s+\}')
+          - lines is contains('no_virtual_ipaddress') and lines is contains('nopreempt')
+          - lines is contains('state BACKUP') and lines is contains('check_unicast_src')
+          - lines is contains('priority 199')
+          - ka is search('script "/etc/mainbus/keepalived/etcd-health http://10\.0\.1\.12:2381/health"')
+          - ka is not search('virtual_ipaddress \{')
+        fail_msg: "{{ ka }}"
+        quiet: true
+      vars:
+        ka: "{{ rendered['keepalived.conf'] }}"
+        lines: "{{ ka.splitlines() | map('regex_replace', '#.*$', '') | map('trim') | select | list }}"
+
+    # >>> tasks/aws.yml >>>
+    - name: The aws tasks run only on aws, refuse first, and write no token
+      ansible.builtin.assert:
+        that:
+          - include.when == "mainbus_provider == 'aws'"
+          - names[0] == 'Check what the VPN address needs on aws'
+          - aws_text is not search('token_file|FAILOVER_TOKEN|MAINBUS_AWS_|no_log|lookup')
+          - servers_block.when == "inventory_hostname in groups['rke2_servers']"
+          - install['ansible.builtin.copy'].src == 'mainbus-vpn-address-aws.sh'
+          - install['ansible.builtin.copy'].dest is search('node_base_mainbus_dir }}/vpn-address$')
+          - conf_task['ansible.builtin.template'].src == 'mainbus-vpn-address-aws.conf.j2'
+          - block_names.index('Install the reconcile') < block_names.index('Enable and start keepalived')
+          - block_names.index('Configure the reconcile') < block_names.index('Enable and start the reconcile\'s timer')
+        fail_msg: "{{ names }} {{ block_names }}"
+        quiet: true
+      vars:
+        include: "{{ main_tasks | selectattr('name', 'equalto', \"The provider's part on aws\") | first }}"
+        names: "{{ aws_tasks | map(attribute='name') | list }}"
+        aws_text: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/node_base/tasks/aws.yml') }}"
+        servers_block: "{{ aws_tasks | selectattr('block', 'defined') | first }}"
+        block_names: "{{ servers_block.block | map(attribute='name') | list }}"
+        install: "{{ servers_block.block | selectattr('name', 'equalto', 'Install the reconcile') | first }}"
+        conf_task: "{{ servers_block.block | selectattr('name', 'equalto', 'Configure the reconcile') | first }}"

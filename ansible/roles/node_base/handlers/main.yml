@@ -1,0 +1,11 @@
+---
+- name: Restart multipathd
+  ansible.builtin.systemd_service:
+    name: multipathd.service
+    state: restarted
+
+# For the rke2-server drop-in; at the end of node_base's play, before any
+# play starts RKE2.
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true

@@ -1,0 +1,78 @@
+---
+# Who reads Secrets (platform/mainbus-ca/README.md): what kube-prometheus-stack
+# grants cluster-wide, narrowed to the one namespace that needs it. The
+# HelmRelease's values and postRenderers turn the chart's own rules off.
+#
+# Grafana's dashboard and datasource sidecars: ConfigMaps in mainbus-monitoring,
+# no Secrets. Bound by the chart's RoleBinding grafana (rbac.useExistingRole).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: grafana-sidecar
+  namespace: mainbus-monitoring
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch]
+---
+# The customer dashboards' sidecar (helmrelease.yaml, "Customer dashboards";
+# ADR-0036): ConfigMaps labelled mainbus.hardstaq.com/dashboard in any
+# namespace, since customer namespaces come and go. RBAC cannot narrow a
+# list by label, so Grafana's service account (shared by its containers)
+# may read every ConfigMap in the cluster: the platform's (configuration
+# such as the environment's Flux variables, dashboards, CoreDNS) and the
+# customer's own, whatever they put in them. No Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: grafana-customer-dashboards
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: grafana-customer-dashboards
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: grafana-customer-dashboards
+subjects:
+  - kind: ServiceAccount
+    name: grafana
+    namespace: mainbus-monitoring
+---
+# The Prometheus Operator writes the generated configuration of Prometheus
+# and Alertmanager into Secrets, watches the ones they mount, and runs both
+# as StatefulSets, all in mainbus-monitoring (prometheus-operator v0.94.1: those
+# informers follow the *InstanceNamespaces values). The verbs are those the
+# chart's ClusterRole had on Secrets and StatefulSets. Bound to the same
+# service account as the chart's ClusterRole monitoring-operator.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: monitoring-operator
+  namespace: mainbus-monitoring
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch, create, update, delete]
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: monitoring-operator
+  namespace: mainbus-monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: monitoring-operator
+subjects:
+  - kind: ServiceAccount
+    name: monitoring-operator
+    namespace: mainbus-monitoring

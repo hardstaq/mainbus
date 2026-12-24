@@ -1,0 +1,23 @@
+---
+# On the first server: no etcd runs on any other server (etcd_stop ended
+# them). An old etcd there would take the restored member back into the old
+# cluster (tasks/etcd_stop.yml, https://docs.hardstaq.com/mainbus/drills.html). Before the cluster reset
+# and again before the first server starts. release_drill_etcd_peers_why:
+# when.
+
+- name: Look for etcd on the other servers {{ release_drill_etcd_peers_why }}
+  ansible.builtin.command:
+    cmd: pgrep -a -x etcd
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['rke2_servers'][1:] }}"
+  register: release_drill_etcd_peers_cmd
+  changed_when: false
+  failed_when: false
+
+- name: Check that no etcd runs on the other servers {{ release_drill_etcd_peers_why }}
+  ansible.builtin.assert:
+    that: release_drill_etcd_peers_problems | length == 0
+    fail_msg: >-
+      {{ release_drill_etcd_peers_problems | join('; ') }} ({{ release_drill_etcd_peers_why }}). Every
+      server is stopped; see https://docs.hardstaq.com/mainbus/drills.html#when-the-etcd-drill-stops.
+    quiet: true

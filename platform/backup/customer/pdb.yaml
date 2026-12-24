@@ -1,0 +1,16 @@
+---
+# The customer gateway runs two replicas (deployment.yaml, ADR-0032): a
+# drain keeps one serving.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: customer-backup-gateway
+  namespace: mainbus-backup
+  labels:
+    app.kubernetes.io/name: customer-backup-gateway
+    app.kubernetes.io/part-of: backup
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: customer-backup-gateway

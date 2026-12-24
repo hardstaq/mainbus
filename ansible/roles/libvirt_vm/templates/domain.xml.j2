@@ -1,0 +1,85 @@
+<domain type='kvm'>
+  <name>{{ libvirt_vm_node }}</name>
+  <metadata>
+    <mainbus:node xmlns:mainbus='{{ mainbus_vm_namespace }}'>
+      <mainbus:environment>{{ mainbus_environment }}</mainbus:environment>
+      <mainbus:release>{{ mainbus_release }}</mainbus:release>
+    </mainbus:node>
+  </metadata>
+  <memory unit='MiB'>{{ mainbus_node_memory_mib }}</memory>
+  <currentMemory unit='MiB'>{{ mainbus_node_memory_mib }}</currentMemory>
+  <vcpu placement='static'>{{ mainbus_node_vcpus }}</vcpu>
+  <!-- First-boot configuration for Leap Micro, handed to Combustion through
+       QEMU fw_cfg: no ISO or config drive needed. libvirt (12.7) hands the
+       text to QEMU as -fw_cfg name=...,string=<text>, XML-escaped (a quote
+       arrives in the guest as &quot;) and with commas not escaped (QEMU
+       splits the option at the first one). So the entry is a small wrapper
+       free of those characters, carrying the real script in base64
+       (combustion-fwcfg.sh.j2); tests/render/validate.py enforces it. -->
+  <sysinfo type='fwcfg'>
+    <entry name='opt/org.opensuse.combustion/script'>{{ libvirt_vm_combustion | e }}</entry>
+  </sysinfo>
+  <os>
+    <type arch='x86_64' machine='q35'>hvm</type>
+    <boot dev='hd'/>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+  </features>
+  <!-- host-passthrough exposes AMD-V/VT-x to the guest, which KubeVirt needs. -->
+  <cpu mode='host-passthrough' check='none' migratable='on'/>
+  <clock offset='utc'/>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <devices>
+    <disk type='volume' device='disk'>
+      <driver name='qemu' type='qcow2' discard='unmap'/>
+      <source pool='{{ mainbus_pool.name }}' volume='{{ libvirt_vm_node }}-root.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <disk type='volume' device='disk'>
+      <driver name='qemu' type='qcow2' discard='unmap'/>
+      <source pool='{{ mainbus_pool.name }}' volume='{{ libvirt_vm_node }}-data.qcow2'/>
+      <target dev='vdb' bus='virtio'/>
+    </disk>
+    <!-- Container images (RKE2's containerd), off the root disk with etcd.
+         The serial names it in the guest: /dev/disk/by-id/virtio-<serial>,
+         whatever order the kernel finds the disks in (node_base). -->
+    <disk type='volume' device='disk'>
+      <driver name='qemu' type='qcow2' discard='unmap'/>
+      <source pool='{{ mainbus_pool.name }}' volume='{{ libvirt_vm_node }}-images.qcow2'/>
+      <target dev='vdc' bus='virtio'/>
+      <serial>{{ mainbus_node_images_disk_serial }}</serial>
+    </disk>
+    <interface type='network'>
+      <source network='{{ mainbus_network.name }}'/>
+      <mac address='{{ hostvars[libvirt_vm_node].mainbus_node_mac }}'/>
+      <model type='virtio'/>
+    </interface>
+    <serial type='pty'>
+      <target port='0'/>
+    </serial>
+    <console type='pty'>
+      <target type='serial' port='0'/>
+    </console>
+    <graphics type='vnc' listen='127.0.0.1' autoport='yes'/>
+    <!-- The node's own way back from a hang (https://docs.hardstaq.com/mainbus/maintenance.html#a-node-cut-off-from-the-network):
+         the q35 chipset's iTCO watchdog, which
+         libvirt adds to every q35 domain by itself, written out so that its
+         action is ours and mainbus test can see it. The guest's iTCO_wdt drives
+         it; nothing arms it unless the environment's node_recovery is on
+         (node_base: systemd's RuntimeWatchdogSec), and then a guest that
+         stops feeding it is reset. Not an i6300esb next to it: systemd arms
+         one device, /dev/watchdog0, and two would leave which one to the
+         order the drivers load in. A domain keeps the devices it was defined
+         with: a running VM has libvirt's implicit itco with action reset
+         already, this reaches it only through mainbus rebuild. -->
+    <watchdog model='itco' action='reset'/>
+    <rng model='virtio'>
+      <backend model='random'>/dev/urandom</backend>
+    </rng>
+    <memballoon model='virtio'/>
+  </devices>
+</domain>

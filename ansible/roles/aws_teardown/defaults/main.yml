@@ -1,0 +1,19 @@
+---
+# mainbus down and mainbus purge on aws (ADR-0046;
+# https://docs.hardstaq.com/mainbus/aws.html#mainbus-down-and-mainbus-purge).
+# The tests (tests/aws_teardown) set the endpoint and
+# the waits.
+
+# purge: down, then mainbus reserve's stack (its absent), every AMI and
+# snapshot of the environment (the node image, a seed left behind) and
+# .secrets (the age key and the root CA kept, as on libvirt and hcloud).
+aws_teardown_purge: "{{ mainbus_purge | default(false) | bool }}"
+
+# Set by bin/mainbus only after the typed code was typed back, or with
+# --force: without it the role calls nothing, so a bare ansible-playbook
+# aws-down.yml never lifts a protection or terminates anything.
+aws_teardown_confirmed: "{{ mainbus_down_confirmed | default(false) | bool }}"
+
+# The instances terminating: up to 20 minutes.
+aws_teardown_poll_retries: 120
+aws_teardown_poll_delay: 10

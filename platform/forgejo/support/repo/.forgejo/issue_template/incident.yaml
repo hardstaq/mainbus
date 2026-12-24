@@ -1,0 +1,56 @@
+---
+# Issue form (Forgejo 15): something is broken. The labels are applied for
+# every reporter, member or not; the operator sets the priority label at
+# triage, the dropdown below is the reporter's view.
+name: Incident
+about: Something is broken or does not work as it should.
+labels:
+  - type/incident
+  - status/new
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Every user of this installation can read this ticket. Do not put
+        passwords, tokens, keys or other secrets in it.
+  - type: dropdown
+    id: impact
+    attributes:
+      label: How bad is it?
+      options:
+        - "p1: the platform or a core service is down for everyone"
+        - "p2: a service is down or badly degraded for some users, no workaround"
+        - "p3: something does not work as expected, a workaround exists"
+        - "p4: a minor issue with no impact on work"
+    validations:
+      required: true
+  - type: input
+    id: service
+    attributes:
+      label: Which service or application?
+      placeholder: For example Forgejo, Grafana, a namespace or an application name
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you saw (error messages, links), and who is affected.
+    validations:
+      required: true
+  - type: input
+    id: since
+    attributes:
+      label: Since when?
+      placeholder: For example today 09:40, or since the last update
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect instead?
+  - type: checkboxes
+    id: no-secrets
+    attributes:
+      label: Before you submit
+      options:
+        - label: This ticket contains no passwords, tokens, keys or other secrets.
+          required: true

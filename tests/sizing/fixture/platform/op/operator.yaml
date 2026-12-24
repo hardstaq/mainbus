@@ -1,0 +1,18 @@
+---
+# A vendored operator, kept as published: sized by resources-patch.yaml
+# (as virt-operator and cdi-operator).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: op-operator
+  namespace: fixture
+spec:
+  template:
+    spec:
+      containers:
+        - name: first
+        - name: operator
+          resources:
+            requests:
+              cpu: 10m
+              memory: 150Mi

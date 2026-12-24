@@ -1,0 +1,13 @@
+---
+# The node's host firewall (ADR-0028, https://docs.hardstaq.com/mainbus/node-firewall.html). Run from
+# playbooks/25-firewall.yml and the first play of 50-maintain.yml, one node
+# at a time. firewall.enabled in environment.yml (true when absent) chooses
+# between the two task files.
+
+- name: Apply the firewall
+  ansible.builtin.include_tasks: enabled.yml
+  when: node_firewall_enabled | bool
+
+- name: Remove the firewall
+  ansible.builtin.include_tasks: disabled.yml
+  when: not (node_firewall_enabled | bool)

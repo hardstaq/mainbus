@@ -1,0 +1,77 @@
+---
+# tasks/old_certificate.yml: what to do while the old in-cluster root's
+# Certificate still exists (ADR-0030, "Migration").
+mainbus_ca_old_certificate_message: >-
+  The Certificate cert-manager/mainbus-ca (the old in-cluster root)
+  still exists, so cert-manager would overwrite the intermediate. Push
+  the change that removed it from platform/mainbus-ca, wait for
+  `kubectl -n flux-system get kustomization mainbus-ca` to be Ready at
+  that revision (Flux prunes the Certificate and keeps the Secret), then
+  run mainbus up again (ADR-0030, "Migration"). Nothing was changed.
+
+# The Secret cert-manager/mainbus-ca as read from the cluster, public keys
+# only: "<name>|<tls.crt base64>|<ca.crt base64>", empty when it does not
+# exist (tasks/main.yml).
+mainbus_ca_fields: "{{ (mainbus_ca_secret.stdout | default('')).split('|') }}"
+mainbus_ca_exists: "{{ mainbus_ca_fields[0] | length > 0 }}"
+# What scripts/mainbus-ca.sh check reads.
+mainbus_ca_check_input: "{{ mainbus_ca_fields[1] | default('') }} {{ mainbus_ca_fields[2] | default('') }}"
+
+# The intermediate and the root now in place (tasks/reissue.yml), as PEM
+# without line breaks, so they compare whatever the line length. A line
+# break, from a double-quoted YAML string: Jinja would take '\n' in a
+# folded scalar as a backslash and an n.
+mainbus_ca_newline: "\n"
+mainbus_ca_now_fields: "{{ (mainbus_ca_now.stdout | default('')).split('|') }}"
+mainbus_ca_intermediate_flat: >-
+  {{ (mainbus_ca_now_fields[1] | default('') | b64decode).split('-----END CERTIFICATE-----')[0]
+     | replace(mainbus_ca_newline, '') | trim }}
+mainbus_ca_root_flat: >-
+  {{ mainbus_ca_now_fields[2] | default('') | b64decode | replace(mainbus_ca_newline, '') | trim }}
+
+# Every Certificate, and every TLS Secret as "<namespace>/<name>|<tls.crt
+# base64>|<ca.crt base64>" (never tls.key).
+mainbus_ca_certificates: >-
+  {{ ((mainbus_ca_certificates_cmd.stdout if mainbus_ca_certificates_cmd.rc | default(1) == 0
+       and mainbus_ca_certificates_cmd.stdout | default('') | length > 0 else '{"items": []}')
+      | from_json)['items'] }}
+mainbus_ca_ours: >-
+  {{ mainbus_ca_certificates | selectattr('spec.issuerRef.kind', 'defined')
+     | selectattr('spec.issuerRef.kind', 'equalto', 'ClusterIssuer')
+     | selectattr('spec.issuerRef.name', 'equalto', 'mainbus-ca') | list }}
+
+# The certificates issued by mainbus-ca that do not carry the intermediate
+# and root now in place, as "<namespace>/<certificate>/<secret>/<why>":
+# root when their ca.crt is another root (the migration from the in-cluster
+# CA, ADR-0030), intermediate when only the intermediate is older (a
+# renewal). A certificate without its Secret yet is cert-manager's to issue.
+mainbus_ca_stale_text: >-
+  {%- for c in mainbus_ca_ours -%}
+  {%- for line in mainbus_ca_tls_secrets.stdout_lines | default([])
+      if line.split('|')[0] == c.metadata.namespace ~ '/' ~ c.spec.secretName -%}
+  {%- set f = line.split('|') -%}
+  {%- set tls = f[1] | default('') | b64decode | replace(mainbus_ca_newline, '') -%}
+  {%- set ca = f[2] | default('') | b64decode | replace(mainbus_ca_newline, '') | trim -%}
+  {%- if ca != mainbus_ca_root_flat or mainbus_ca_intermediate_flat not in tls -%}
+  {{ c.metadata.namespace }}/{{ c.metadata.name }}/{{ c.spec.secretName
+  }}/{{ 'root' if ca != mainbus_ca_root_flat else 'intermediate' }};
+  {%- endif -%}
+  {%- endfor -%}
+  {%- endfor -%}
+mainbus_ca_stale: "{{ mainbus_ca_stale_text | default('', true) | split(';') | map('trim') | select | list }}"
+mainbus_ca_stale_names: "{{ mainbus_ca_stale | map('regex_replace', '^([^/]+/[^/]+)/.*$', '\\1') | list }}"
+
+# The running pods that mount a re-issued Secret whose root changed: they
+# read ca.crt once at start (Go's system roots, Grafana's tls_client_ca,
+# Headlamp's -oidc-ca-file), so they trust the old root until restarted.
+# Only pods a controller recreates. Lines "<ns>|<pod>|<phase>|<owner kind>|
+# <secret> <secret> ...".
+mainbus_ca_restart_text: >-
+  {%- for line in mainbus_ca_pods.stdout_lines | default([]) -%}
+  {%- set f = line.split('|') -%}
+  {%- if f | length == 5 and f[2] in ['Running', 'Pending'] and f[3] | length > 0
+        and f[4].split() | map('regex_replace', '^', f[0] ~ '/') | intersect(mainbus_ca_root_secrets) | length > 0 -%}
+  {{ f[0] }}/{{ f[1] }};
+  {%- endif -%}
+  {%- endfor -%}
+mainbus_ca_restart: "{{ mainbus_ca_restart_text | default('', true) | split(';') | map('trim') | select | list }}"

@@ -1,0 +1,21 @@
+---
+# The app for Traefik (ingress.yaml), and the ops port for monitoring
+# (monitoring/podmonitor.yaml reads the pod directly). The Ingress routes
+# only http.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mainbus-ui
+  namespace: mainbus-ui
+  labels:
+    app.kubernetes.io/name: mainbus-ui
+    app.kubernetes.io/part-of: mainbus-ui
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: mainbus-ui
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

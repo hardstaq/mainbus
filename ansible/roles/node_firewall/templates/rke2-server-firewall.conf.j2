@@ -1,0 +1,17 @@
+# Managed by MainBus (node_firewall, ADR-0028). Changes here are overwritten.
+#
+# RKE2 (etcd, the API server, the kubelet) never listens on a node without
+# its firewall: it starts after mainbus-firewall.service, loads the table
+# itself when it is missing, and does not start at all if it still is.
+# Wants, not Requires: restarting the firewall must not restart RKE2.
+#
+# The load here does not depend on boot ordering: a node can
+# boot with mainbus-firewall.service finished and no table a few seconds
+# later, and RKE2 then loops on the check (https://docs.hardstaq.com/mainbus/node-firewall.html).
+[Unit]
+Wants=mainbus-firewall.service
+After=mainbus-firewall.service
+
+[Service]
+ExecStartPre=/bin/sh -c '{{ node_firewall_nft }} -t list table inet mainbus >/dev/null 2>&1 || { echo "mainbus-firewall: table inet mainbus missing, loading {{ node_firewall_file }}" >&2; {{ node_firewall_nft }} -f {{ node_firewall_file }}; }'
+ExecStartPre={{ node_firewall_nft }} -t list table inet mainbus

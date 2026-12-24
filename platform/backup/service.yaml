@@ -1,0 +1,30 @@
+---
+# The gateway's S3 endpoint: http://backup-gateway.mainbus-backup.svc:8080
+# for Longhorn and the Barman Cloud plugin. RKE2 uploads etcd snapshots from
+# the nodes' host network, where cluster DNS does not resolve, so the address
+# is pinned (mainbus_backup_gateway_ip in ansible/inventory/group_vars/
+# all.yml, Flux variable backup_gateway_ip): .45 of the cluster's service
+# CIDR, among the first 256 addresses the API server keeps for static
+# assignment, next to traefik-vpn's .44. mainbus test checks the Service,
+# group_vars and the etcd Secret agree.
+apiVersion: v1
+kind: Service
+metadata:
+  name: backup-gateway
+  namespace: mainbus-backup
+  labels:
+    app.kubernetes.io/name: backup-gateway
+spec:
+  type: ClusterIP
+  clusterIP: ${backup_gateway_ip}
+  selector:
+    app.kubernetes.io/name: backup-gateway
+  # Two replicas (deployment.yaml): a multipart upload's parts must reach
+  # the replica that started it, so each client address stays on one
+  # replica (kube-proxy, 3 h by default, longer than any upload here).
+  sessionAffinity: ClientIP
+  ports:
+    - name: s3
+      port: 8080
+      targetPort: s3
+      protocol: TCP

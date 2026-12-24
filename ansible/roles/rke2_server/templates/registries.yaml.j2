@@ -1,0 +1,28 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# The installation's own registry: Forgejo's, at git.<domain>, where `mainbus
+# up` pushes MainBus's own image (ADR-0029, platform/mainbus-ui/README.md
+# "Image"). The node resolves the name to traefik-vpn through /etc/hosts
+# (cluster_access), as the API server does for authentik.
+#
+# - auth: the registry account mainbus-images (generated,
+#   clusters/<env>/secrets/customer-objects/forgejo-images.sops.yaml). The
+#   package is private, like its organisation mainbus-operator; the node
+#   pulls as this account, so the workloads need no imagePullSecrets. Sent
+#   directly as basic authentication, which Forgejo's registry accepts.
+# - tls.ca_file: mainbus-ca, which signs Forgejo's certificate. Written by
+#   cluster_access once the CA exists (after Flux); containerd reads it at
+#   each pull from this host (hosts.toml), so a file that appears after
+#   RKE2's start needs no restart, and pulls from any other registry never
+#   read it.
+#
+# RKE2 renders this into containerd's configuration when it starts. On a
+# running server the rke2_server role restarts RKE2 when this file changed
+# or containerd's hosts.toml for the registry is missing (tasks/main.yml).
+configs:
+  {{ mainbus_own_image_registry | to_json }}:
+    auth:
+      username: {{ rke2_server_registry_account.username | to_json }}
+      password: {{ rke2_server_registry_account.password | to_json }}
+    tls:
+      ca_file: {{ mainbus_registry_ca_file }}

@@ -1,0 +1,52 @@
+---
+# What mainbus reserve builds on aws, from environment.yml's aws and firewall
+# sections and the inventory's nodes (ADR-0046, "Stable objects"). The
+# template and its judgements are the role's filters
+# (filter_plugins/aws_reserve.py), which tests/aws_reserve checks offline.
+aws_reserve_env: "{{ mainbus_environment }}"
+aws_reserve_stack: "{{ mainbus_aws_stack }}"
+aws_reserve_nodes: "{{ groups['mainbus_nodes'] | default([]) }}"
+# The key of each mode: plan is mainbus drift's, with the Read key, which can
+# make a change set but never execute one.
+aws_reserve_kind: "{{ 'cluster_read' if aws_reserve_mode == 'plan' else 'cluster_write' }}"
+
+aws_reserve_template: >-
+  {{ mainbus_env | default({}) | aws_reserve_template(aws_reserve_env, mainbus_node_ips, aws_reserve_health) }}
+# Minified JSON: what CreateStack and CreateChangeSet send, under
+# CloudFormation's 51,200 bytes of an inline template.
+aws_reserve_body: "{{ aws_reserve_template | aws_reserve_template_body }}"
+aws_reserve_body_max: 51200
+aws_reserve_guarded: "{{ aws_reserve_nodes | aws_reserve_guarded }}"
+aws_reserve_policy: "{{ aws_reserve_nodes | aws_reserve_stack_policy }}"
+# The idempotency token of this template's create and delete
+# (ClientRequestToken: a retry of the same call is not a second operation).
+aws_reserve_token: mainbus-{{ aws_reserve_env }}-{{ (aws_reserve_body | hash('sha1'))[:16] }}
+# The stack's own tags, which CloudFormation also puts on every resource it
+# creates that takes tags.
+aws_reserve_stack_tags: "{{ mainbus_aws_tags }}"
+
+# Judged before any call, each with its fix. The environment as mainbus up
+# judges it (mainbus_aws_problems), but for the addresses this run is about
+# to make: provider.yml need not exist yet, so documentation addresses stand
+# in for it (and the VPN's endpoint for the VPN's address, whose agreement
+# mainbus up judges once the file exists).
+aws_reserve_problems: >-
+  {{ (['mainbus reserve on aws needs an environment with an aws section, and ' ~ mainbus_env_file ~ ' is on '
+       ~ (mainbus_provider or 'no single provider') ~ ' (ADR-0046).'] if mainbus_provider != 'aws' else [])
+     + ([mainbus_env_file ~ ' lacks ' ~ aws_reserve_missing | join(', ')
+         ~ ' (examples/environments/aws-sample has each).'] if aws_reserve_missing else [])
+     + ((mainbus_env | mainbus_aws_problems(mainbus_env_file, mainbus_node_ips, aws_reserve_stand_in,
+                                            aws_reserve_stand_in_hosts, aws_reserve_env))
+        if mainbus_provider == 'aws' and not aws_reserve_missing else [])
+     + (aws_reserve_nodes | aws_reserve_problems)
+     + (['firewall.operator_sources in ' ~ mainbus_env_file ~ ' is empty: the security groups would let no one'
+         ~ ' reach SSH or the API. Set it ([0.0.0.0/0], or single /32 addresses; ADR-0046, "Firewall").']
+        if mainbus_provider == 'aws' and not (mainbus_env.firewall.operator_sources | default([])) else []) }}
+aws_reserve_missing: >-
+  {{ mainbus_env | default({}) | aws_reserve_missing(mainbus_env_required_aws_keys)
+     if mainbus_provider == 'aws' else [] }}
+aws_reserve_stand_in:
+  loadbalancer: 192.0.2.1
+  vpn: "{{ (mainbus_env.vpn.endpoint | default('192.0.2.2:51821') | string).rsplit(':', 1)[0] }}"
+aws_reserve_stand_in_hosts: >-
+  {{ dict(aws_reserve_nodes | zip(aws_reserve_nodes | map('regex_replace', '^.*$', '192.0.2.3'))) }}

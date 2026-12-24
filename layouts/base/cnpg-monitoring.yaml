@@ -1,0 +1,29 @@
+---
+# Monitoring scrapes the CloudNativePG operator (platform/cnpg/monitoring): the
+# PodMonitor, after monitoring-metrics has installed its CRD and cnpg its
+# namespace. Its own Kustomization so that cnpg, which the platform database
+# and everything on it wait for, never waits for monitoring. Nothing depends on
+# it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: cnpg-monitoring
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cnpg
+    - name: monitoring-metrics
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/cnpg/monitoring
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

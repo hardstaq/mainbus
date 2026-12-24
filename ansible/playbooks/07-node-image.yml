@@ -1,0 +1,16 @@
+---
+# `mainbus node-image -e <env>` (ADR-0038, "Servers, image and first boot";
+# https://docs.hardstaq.com/mainbus/hcloud.html#mainbus-node-image): the nodes' OS snapshot, after
+# 05-reserve.yml, built on a temporary server in the rescue system from the
+# raw image the release file pins, labelled so mainbus up finds it. Run by
+# bin/mainbus, which holds the environment's lock and hands the cluster
+# project's Write token to this process only, as HCLOUD_TOKEN.
+- name: Hetzner Cloud, the nodes' OS snapshot
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  roles:
+    - hcloud_image

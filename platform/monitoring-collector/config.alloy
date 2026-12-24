@@ -1,0 +1,1596 @@
+// Grafana Alloy, the only collector of the monitoring stack (ADR-0012). One instance per
+// node (DaemonSet). Instances form a cluster so that cluster-wide scrape
+// targets are split between them instead of scraped three times; node-local
+// sources (node metrics, pod log files, the journal) stay on their own node.
+
+logging {
+	level  = "info"
+	format = "logfmt"
+}
+
+// ---------------------------------------------------------------- metrics
+
+// One endpoint per Prometheus replica (prometheusSpec.replicas in
+// platform/monitoring-metrics/helmrelease.yaml, ADR-0032): each replica
+// holds every series, so each gets every sample. Through the Service they
+// would be split between the two. The pods' own names, through the
+// operator's headless Service prometheus-operated. Each endpoint has its own
+// queue over the one WAL: a replica that is down misses nothing that is
+// still in the WAL when it is back (Alloy keeps up to 8 h unsent), except
+// what is older than its head accepts (out_of_order_time_window 0). make
+// test checks there is one endpoint per replica.
+prometheus.remote_write "monitoring" {
+	endpoint {
+		name = "prometheus-0"
+		url  = "http://prometheus-monitoring-prometheus-0.prometheus-operated.mainbus-monitoring.svc:9090/api/v1/write"
+	}
+
+	endpoint {
+		name = "prometheus-1"
+		url  = "http://prometheus-monitoring-prometheus-1.prometheus-operated.mainbus-monitoring.svc:9090/api/v1/write"
+	}
+}
+
+// Every ServiceMonitor and PodMonitor in the cluster, the standard way
+// components declare their metrics. Prometheus itself scrapes none of them.
+prometheus.operator.servicemonitors "all" {
+	forward_to = [prometheus.remote_write.monitoring.receiver]
+
+	clustering {
+		enabled = true
+	}
+
+	scrape {
+		default_scrape_interval = "30s"
+	}
+}
+
+prometheus.operator.podmonitors "all" {
+	forward_to = [prometheus.remote_write.monitoring.receiver]
+
+	clustering {
+		enabled = true
+	}
+
+	scrape {
+		default_scrape_interval = "30s"
+	}
+}
+
+// Node metrics, in place of a node-exporter DaemonSet. The host's /proc,
+// /sys and / are mounted under /host (see the HelmRelease).
+prometheus.exporter.unix "node" {
+	procfs_path    = "/host/proc"
+	sysfs_path     = "/host/sys"
+	rootfs_path    = "/host/root"
+	udev_data_path = "/host/root/run/udev/data"
+
+	// Metrics the nodes write themselves, as *.prom files: on Hetzner Cloud
+	// the VPN address's reconcile (mainbus_vpn_address_held and
+	// mainbus_vpn_address_reconcile_ok, ansible/roles/node_base, ADR-0038
+	// "Addresses"). The host's /run, not a directory of its own: every node
+	// has it, so a node that writes nothing (libvirt) shows no series and no
+	// textfile error (node_textfile_scrape_error), where a missing
+	// directory would be one on every scrape.
+	textfile {
+		directory = "/host/root/run"
+	}
+}
+
+// Labelled as node-exporter would be, so the rules and dashboards of
+// kube-prometheus-stack apply unchanged: job, instance = node name, and the
+// namespace and pod they join with kube_pod_info to find the node.
+discovery.relabel "node" {
+	targets = prometheus.exporter.unix.node.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "node-exporter"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = sys.env("HOSTNAME")
+	}
+
+	rule {
+		target_label = "namespace"
+		replacement  = sys.env("POD_NAMESPACE")
+	}
+
+	rule {
+		target_label = "pod"
+		replacement  = sys.env("POD_NAME")
+	}
+}
+
+prometheus.scrape "node" {
+	targets         = discovery.relabel.node.output
+	forward_to      = [prometheus.remote_write.monitoring.receiver]
+	scrape_interval = "30s"
+}
+
+// ----------------------------------------------------------- certificates
+
+// Certificate expiry dates, read by a TLS handshake (README.md,
+// "Certificates"; https://docs.hardstaq.com/mainbus/alerts.html, MainBus*CertificateExpiringSoon). The
+// blackbox exporter built into Alloy, one TCP probe per target: it completes
+// the handshake, records probe_ssl_earliest_cert_expiry, the earliest
+// notAfter of every certificate the server sent, and closes. The chain is
+// not verified (insecure_skip_verify): the dates are wanted, and RKE2's CAs,
+// the platform CA and a customer's own CA are not in Alloy's trust store.
+// No client certificate is sent: over TLS 1.3 the client's side of the
+// handshake ends before a server that wants one (etcd) can refuse it.
+
+// RKE2's own certificates on this node, through its loopback (hostNetwork):
+// every port that serves one, as `rke2 certificate check` lists them, but
+// etcd's peer port 2380. Every MainBus node is a server, so each answers on
+// each node. The client certificates (the kubelet's, the controllers') and
+// etcd's peer certificate are made with these and renewed with them, and
+// those presented to the API server are also in the chart's
+// KubeClientCertificateExpiration. 2380 is left out: etcd logs a warning
+// ("rejected connection on peer endpoint") for every handshake without a
+// client certificate, 720 a day per node at this interval, which would bury
+// a real rejection on the peer port; 2379 logs none.
+prometheus.exporter.blackbox "rke2" {
+	config = "{modules: {tls_chain: {prober: tcp, timeout: 5s, tcp: {tls: true, tls_config: {insecure_skip_verify: true}}}}}"
+
+	target {
+		name    = "kube-apiserver"
+		address = "127.0.0.1:6443"
+		module  = "tls_chain"
+		labels  = {component = "kube-apiserver"}
+	}
+
+	target {
+		name    = "supervisor"
+		address = "127.0.0.1:9345"
+		module  = "tls_chain"
+		labels  = {component = "supervisor"}
+	}
+
+	target {
+		name    = "kubelet"
+		address = "127.0.0.1:10250"
+		module  = "tls_chain"
+		labels  = {component = "kubelet"}
+	}
+
+	target {
+		name    = "kube-controller-manager"
+		address = "127.0.0.1:10257"
+		module  = "tls_chain"
+		labels  = {component = "kube-controller-manager"}
+	}
+
+	target {
+		name    = "kube-scheduler"
+		address = "127.0.0.1:10259"
+		module  = "tls_chain"
+		labels  = {component = "kube-scheduler"}
+	}
+
+	target {
+		name    = "etcd"
+		address = "127.0.0.1:2379"
+		module  = "tls_chain"
+		labels  = {component = "etcd"}
+	}
+}
+
+// job and instance (the node) as the rules read them. Each instance probes
+// its own node only: no clustering.
+discovery.relabel "rke2_certificates" {
+	targets = prometheus.exporter.blackbox.rke2.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "certificates/rke2"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = sys.env("HOSTNAME")
+	}
+}
+
+// Every 2 minutes: a date that moves once a year needs no more, and the
+// alerts wait an hour.
+prometheus.scrape "rke2_certificates" {
+	targets         = discovery.relabel.rke2_certificates.output
+	forward_to      = [prometheus.relabel.certificates.receiver]
+	scrape_interval = "2m"
+}
+
+// Every Ingress host with TLS, as Traefik serves it. One target per host and
+// namespace (the paths of a rule and the Ingresses that repeat a host
+// collapse into one, the scrape drops identical targets), probed through
+// traefik-vpn with the host as the TLS name (the `hostname` parameter below):
+// the certificate this installation serves for that name, from its own
+// certificate store, whatever the host's public DNS says and whichever
+// entrypoint its router is on (both share one store, platform/traefik). The
+// Service's internalTrafficPolicy Local sends the probe to the Traefik pod of
+// the node that probes. A host without TLS gets Traefik's default
+// certificate, and a wildcard is no TLS name: both are left out.
+discovery.kubernetes "ingresses" {
+	role = "ingress"
+}
+
+discovery.relabel "ingress_hosts" {
+	targets = discovery.kubernetes.ingresses.targets
+
+	rule {
+		source_labels = ["__meta_kubernetes_ingress_scheme"]
+		regex         = "https"
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_ingress_host"]
+		regex         = `[a-z0-9]([a-z0-9.-]*[a-z0-9])?`
+		action        = "keep"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_ingress_host"]
+		target_label  = "name"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_ingress_host"]
+		target_label  = "host"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_namespace"]
+		target_label  = "namespace"
+	}
+
+	rule {
+		target_label = "address"
+		replacement  = "traefik-vpn.kube-system.svc:443"
+	}
+
+	rule {
+		target_label = "module"
+		replacement  = "tls_chain"
+	}
+}
+
+prometheus.exporter.blackbox "ingress" {
+	config  = "{modules: {tls_chain: {prober: tcp, timeout: 5s, tcp: {tls: true, tls_config: {insecure_skip_verify: true}}}}}"
+	targets = discovery.relabel.ingress_hosts.output
+}
+
+// The host becomes the probe's TLS name: the scrape sends __param_hostname
+// as the URL parameter `hostname`, which the blackbox exporter sets as the
+// tcp prober's server name.
+discovery.relabel "ingress_certificates" {
+	targets = prometheus.exporter.blackbox.ingress.targets
+
+	rule {
+		source_labels = ["host"]
+		target_label  = "__param_hostname"
+	}
+
+	rule {
+		target_label = "job"
+		replacement  = "certificates/ingress"
+	}
+
+	rule {
+		source_labels = ["host"]
+		target_label  = "instance"
+	}
+}
+
+// Split between the instances like the ServiceMonitors: each host is probed
+// once in the cluster, not once per node.
+prometheus.scrape "ingress_certificates" {
+	targets         = discovery.relabel.ingress_certificates.output
+	forward_to      = [prometheus.relabel.certificates.receiver]
+	scrape_interval = "2m"
+
+	clustering {
+		enabled = true
+	}
+}
+
+// Only what the rules read, of both scrapes: a probe gives about 15 series
+// (DNS, IP, duration, TLS version, the chain's info and its unverified last
+// date, the scrape's own), and the number of Ingress hosts is the customers'
+// to choose. up stays, for a scrape that fails as a whole.
+prometheus.relabel "certificates" {
+	forward_to = [prometheus.remote_write.monitoring.receiver]
+
+	rule {
+		source_labels = ["__name__"]
+		regex         = "up|probe_success|probe_ssl_earliest_cert_expiry"
+		action        = "keep"
+	}
+}
+
+// ------------------------------------------------------------------- logs
+
+loki.write "monitoring" {
+	endpoint {
+		url = "http://loki.mainbus-monitoring.svc:3100/loki/api/v1/push"
+	}
+}
+
+// Pod logs, read from the node's files: only the pods on this node.
+discovery.kubernetes "pods" {
+	role = "pod"
+
+	selectors {
+		role  = "pod"
+		field = "spec.nodeName=" + sys.env("HOSTNAME")
+	}
+}
+
+// Stream labels stay few and low-cardinality (ADR-0012): namespace,
+// container, app and node. The pod name changes with every rollout, so it
+// becomes structured metadata below instead of a label.
+discovery.relabel "pod_logs" {
+	targets = discovery.kubernetes.pods.targets
+
+	rule {
+		source_labels = ["__meta_kubernetes_namespace"]
+		target_label  = "namespace"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_container_name"]
+		target_label  = "container"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name", "__meta_kubernetes_pod_label_app"]
+		separator     = ";"
+		regex         = "^;*([^;]+)(;.*)?$"
+		target_label  = "app"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_node_name"]
+		target_label  = "node"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_name"]
+		target_label  = "pod"
+	}
+
+	rule {
+		target_label = "job"
+		replacement  = "kubernetes-pods"
+	}
+
+	rule {
+		source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+		separator     = "/"
+		target_label  = "__path__"
+		replacement   = "/var/log/pods/*$1/*.log"
+	}
+}
+
+local.file_match "pod_logs" {
+	path_targets = discovery.relabel.pod_logs.output
+}
+
+loki.source.file "pod_logs" {
+	targets    = local.file_match.pod_logs.targets
+	forward_to = [loki.process.pod_logs.receiver]
+}
+
+loki.process "pod_logs" {
+	forward_to = [loki.process.redact.receiver]
+
+	// containerd writes the CRI log format.
+	stage.cri { }
+
+	// Moves the pod label into structured metadata (and off the stream).
+	stage.structured_metadata {
+		values = {
+			pod = "",
+		}
+	}
+
+	stage.label_drop {
+		values = ["filename"]
+	}
+}
+
+loki.process "redact" {
+	forward_to = [loki.write.monitoring.receiver]
+
+	// -------------------------------------------------------------------
+	// Redaction: a credential that reaches a log line is replaced by the
+	// text <redacted> before the line leaves the node. The LINE stays (an
+	// operator needs it in an incident); only the VALUE goes. Every line
+	// of every pod and of the journal passes through here, the only way to
+	// Loki (tests/render/validate.py refuses a path around it); what Loki
+	// never receives nobody can read in Grafana, Explore included. What
+	// this does and does not cover, and how to add a rule: README.md.
+	//
+	// How a rule is written (tests/collector proves each one on real
+	// Alloy):
+	// - stage.match with a selector and a LITERAL guard (|= "text"). The
+	//   guard is one substring test per line, the only cost of a line that
+	//   has no secret; the regex runs only on a line that passed it. No
+	//   alternation guard (|~): measured four times slower. No rule on a
+	//   label alone: every line would pay for the regex.
+	// - stage.replace, whose expression has exactly ONE capturing group, the
+	//   value; the key and the delimiter before it are in (?:...) and stay.
+	//   A stage.replace replaces every match and every group: with no
+	//   group it does nothing, silently. Written as a backtick string so no
+	//   backslash is doubled. RE2: no lookahead, no backreference (Alloy
+	//   refuses such an expression when it loads).
+	// - the replacement is always "<redacted>": no hash, a hash of a short
+	//   value is guessable and nothing needs to compare values across
+	//   lines.
+	// - first the specific rules (S1 to S9: one component's shape, in its
+	//   namespace; the e-mail body and the typed names first, so the
+	//   generic rules do not half-redact them), then the generic ones (R1
+	//   to R13: any pod and the journal), then the one drop.
+	// -------------------------------------------------------------------
+
+	// rule: authentik_email_body
+	// S1. authentik logs the whole body of every e-mail it sends (event
+	// "Created Event", action email_sent, the context's body): the
+	// recovery e-mail's HTML with the link and its flow token. The body is
+	// replaced as a whole, not only the link: a body has no use in a log,
+	// and the link may be in a form no expression foresees. The second
+	// expression is the same field inside a JSON string that is itself in
+	// JSON (quotes escaped twice).
+	stage.match {
+		selector = `{namespace="mainbus-authentik"} |= "email_sent"`
+
+		stage.replace {
+			expression = `(?:"body":\s*")((?:[^"\\]|\\.)*)(?:")`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?:\\"body\\":\s*\\")((?:\\\\\\"|[^\\]|\\[^"])*)(?:\\")`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: authentik_identifier
+	// S2. What a person types in the identification box is a username or a
+	// password (people type one in the other's box). authentik logs it in
+	// login_failed events (context username, user.username, user.email), in
+	// invalid_identifier and in the reputation policy's "Updated score"
+	// (for_user). Those fields are blanked, whatever they hold; the request
+	// id and the flow slug in the line still find the event. One guard per
+	// event, the same expressions: a field in JSON, in JSON inside JSON and
+	// in logfmt.
+	stage.match {
+		selector = `{namespace="mainbus-authentik"} |= "login_failed"`
+
+		stage.replace {
+			expression = `(?:"(?:username|email|for_user|identifier)":\s*")((?:[^"\\]|\\.)*)(?:")`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?:\\"(?:username|email|for_user|identifier)\\":\s*\\")((?:\\\\\\"|[^\\]|\\[^"])*)(?:\\")`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?:\b(?:username|email|for_user|identifier)="?)([^\s"\\]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{namespace="mainbus-authentik"} |= "invalid_identifier"`
+
+		stage.replace {
+			expression = `(?:"(?:username|email|for_user|identifier)":\s*")((?:[^"\\]|\\.)*)(?:")`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?:\\"(?:username|email|for_user|identifier)\\":\s*\\")((?:\\\\\\"|[^\\]|\\[^"])*)(?:\\")`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?:\b(?:username|email|for_user|identifier)="?)([^\s"\\]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{namespace="mainbus-authentik"} |= "Updated score"`
+
+		stage.replace {
+			expression = `(?:"(?:username|email|for_user|identifier)":\s*")((?:[^"\\]|\\.)*)(?:")`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?:\\"(?:username|email|for_user|identifier)\\":\s*\\")((?:\\\\\\"|[^\\]|\\[^"])*)(?:\\")`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?:\b(?:username|email|for_user|identifier)="?)([^\s"\\]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: forgejo_failed_login
+	// S3. Forgejo logs the name typed on a failed sign-in twice, "for NAME
+	// from IP" and "[uid: 0, name: NAME]". A person who typed the password
+	// in the name box leaves it in the log. Lazy matches: a name may have
+	// spaces, the text after it is fixed.
+	stage.match {
+		selector = `{namespace="mainbus-forgejo"} |= "Failed authentication attempt"`
+
+		stage.replace {
+			expression = `(?:Failed authentication attempt for )(.+?)(?: from [0-9A-Fa-f.:\[\]]+)`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?:\[uid: [0-9]+, name: )(.*?)(?:\])`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: loki_query_text
+	// S4. Loki logs the text of every query (caller=metrics.go, query="..."):
+	// whatever a person pasted into a search box, a token included. The
+	// text is blanked; query_hash, the duration and the rest stay. The
+	// second expression is the same text in the request URI that Loki
+	// (caller=logging.go) writes at warn for a query that fails, a 504
+	// after query_timeout: ?query=%7Bjob%3D%22x%22%7D+%7C%3D+%22TEXT%22,
+	// percent encoded up to the next &.
+	stage.match {
+		selector = `{namespace="mainbus-monitoring", container="loki"} |= "query="`
+
+		stage.replace {
+			expression = `(?:\bquery=")((?:[^"\\]|\\.)*)(?:")`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?:[?&]query=)([^&\s"]*)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: vaultwarden_sso_state
+	// S5. Vaultwarden's sign-in through authentik logs the OIDC state it
+	// cannot decode, and a Bitwarden Send's secret is in the path of its
+	// request (/api/sends/access/ID, /api/sends/ID/access/file/FILEID).
+	// The code and the state of the callback in the query string are R1's.
+	stage.match {
+		selector = `{namespace="mainbus-vaultwarden"} |= "Failed to decode"`
+
+		stage.replace {
+			expression = `(?:Failed to decode )(\S+)(?: using base64)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: vaultwarden_send
+	stage.match {
+		selector = `{namespace="mainbus-vaultwarden"} |= "/api/sends/"`
+
+		stage.replace {
+			expression = `(?:/api/sends/(?:access/)?)([A-Za-z0-9_-]{8,})`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?:/file/)([A-Za-z0-9_-]{8,})`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: postgres_values
+	// S6. A PostgreSQL error record (CloudNativePG writes one JSON object per
+	// record, the fields of the CSV log) carries the values of the failing
+	// statement: "query" the INSERT or UPDATE with its literal values
+	// (authentik's Django binds on the client), "detail" the DETAIL of a
+	// unique violation, Key (key)=(VALUE) already exists, or Failing row
+	// contains (...), "internal_query" the statement of a function and
+	// "context" the data row of a COPY. The platform database holds the
+	// databases of authentik, Forgejo, Grafana, Vaultwarden and wg-portal,
+	// and every row of them is a credential or personal data: session keys,
+	// recovery codes, TOTP keys, private keys, password hashes and salts,
+	// the OIDC client secret in Forgejo's login_source. So the rule does not
+	// look at the table, which a list would always lag behind an upgrade: the
+	// four fields are blanked in every record of the namespace, one guard per
+	// field. The message (the constraint's name), the SQLSTATE, table and
+	// column names and the rest of the record stay. The last expression is
+	// the message that quotes a value (invalid input syntax for type uuid:
+	// "VALUE"): the quoted value only.
+	stage.match {
+		selector = `{namespace="mainbus-db"} |= "detail"`
+
+		stage.replace {
+			expression = `(?:"(?:query|detail|internal_query|context)":\s*")((?:[^"\\]|\\.)+)(?:")`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{namespace="mainbus-db"} |= "query"`
+
+		stage.replace {
+			expression = `(?:"(?:query|detail|internal_query|context)":\s*")((?:[^"\\]|\\.)+)(?:")`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{namespace="mainbus-db"} |= "context"`
+
+		stage.replace {
+			expression = `(?:"(?:query|detail|internal_query|context)":\s*")((?:[^"\\]|\\.)+)(?:")`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{namespace="mainbus-db"} |= "invalid input"`
+
+		stage.replace {
+			expression = `(?:"message":\s*"invalid input (?:syntax|value) for [^"\\:]{1,80}: \\")((?:[^"\\]|\\[^"])*)(?:\\")`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: authentik_token_warnings
+	// S7. authentik's warnings about a token it refuses name the token
+	// itself (token=..., "token": "..."). One guard per message. And the
+	// key of its recovery link, in the path.
+	stage.match {
+		selector = `{namespace="mainbus-authentik"} |= "Refresh token is revoked"`
+
+		stage.replace {
+			expression = `(?:\btoken|\baccess_token|\bcode)(?:": "|=)([^\s",]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{namespace="mainbus-authentik"} |= "Revoked token was used"`
+
+		stage.replace {
+			expression = `(?:\btoken|\baccess_token|\bcode)(?:": "|=)([^\s",]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{namespace="mainbus-authentik"} |= "Code does not exist"`
+
+		stage.replace {
+			expression = `(?:\btoken|\baccess_token|\bcode)(?:": "|=)([^\s",]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// The break-glass path (platform/authentik/README.md, ak
+	// create_recovery_key): /recovery/use-token/KEY/ is logged by the
+	// request log. The key is deleted on first use and the line is written
+	// after the answer, but the link is in a log until it is used.
+	stage.match {
+		selector = `{namespace="mainbus-authentik"} |= "/recovery/use-token/"`
+
+		stage.replace {
+			expression = `(?:/recovery/use-token/)([^/\s"?]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: authentik_path_token
+	// S8. A token as a path segment of a request line. authentik's own routes
+	// with one (read in its source, version/2026.8.4): /recovery/use-token/KEY/
+	// (S7), the RAC connection token in /if/rac/TOKEN/ and /ws/rac/TOKEN/, and
+	// then a bounded rule for the routes nobody has listed: a segment of 32 or
+	// more letters and digits between slashes, in the line of a request (the
+	// guard "method": the access log's JSON, the Rust server's spans and the
+	// console renderer all have it). authentik's keys are letters and digits
+	// only (generate_id, 60 of them by default), so a hyphen or an underscore
+	// never belongs to one, and no route has such a segment: slugs and UUIDs
+	// have hyphens, the static files have dots, an id is a number or a UUID.
+	// A tenant that sets default_token_length below 32 is not covered by the
+	// bounded expression, only by the named routes.
+	stage.match {
+		selector = `{namespace="mainbus-authentik"} |= "/rac/"`
+
+		stage.replace {
+			expression = `(?:/(?:if|ws)/rac/)([^/\s"?\\]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{namespace="mainbus-authentik"} |= "method"`
+
+		stage.replace {
+			expression = `(?:/)([A-Za-z0-9]{32,})(?:[/?"\s\\]|$)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: forgejo_invite_path
+	// S9. The only route of Forgejo that carries a credential in its path is
+	// the invitation of a person to an organisation's team, /org/invite/TOKEN
+	// (routers/web/web.go, v15.0.10: the one {token} route). No bounded rule
+	// for long segments here: a commit's SHA (40 or 64 hexadecimal
+	// characters), an LFS object's id, an avatar's hash and a package blob
+	// are ordinary segments of Forgejo's paths, and an operator needs them.
+	stage.match {
+		selector = `{namespace="mainbus-forgejo"} |= "/org/invite/"`
+
+		stage.replace {
+			expression = `(?:/org/invite/)([^/\s"?\\]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: query_param
+	// R1. A credential in a query string or in a form, the shape of the
+	// authentik recovery link (?flow_token=...): the name is one of the
+	// listed ones or contains token, secret, password, api key, signature
+	// or credential (id_token_hint too), the value stops at the next
+	// parameter. The separator may be ? & ; or any of their encodings:
+	// %3F %26 (a query nested in a query: ?query=flow_token%3D...%26next
+	// %3D...), encoded twice or three times (%2526, %25253D), \u0026 and
+	// &amp; (JSON and HTML), or a query= or query%3D (the flow executor in
+	// a next=), or the field "query_string": "code=...". The guards sig% and
+	// key% are for the names behind an encoded separator (sig%3D, key%3D).
+	// A name may carry the encodings of its own punctuation that servers
+	// decode (Django and Go decode names as well as values): _ - . as %5F %2D
+	// %2E, in either case of the hex digits and double or triple encoded; the
+	// guard api%5 is for api%5Fkey, whose other guards need a literal. Not
+	// covered: a letter of the name written as %XX (%74oken), which no
+	// literal guard can see. A value stops at & and at a percent
+	// escape of & " ' and % (the class lists %XX but %22 %25 %26 %27).
+	// The guards are the literals the names contain; a line passing two
+	// is scanned twice, the expression is idempotent (<redacted> starts
+	// with a character outside the value). "code", "state", "key", "sid",
+	// "session", "nonce", "otp" and "invite" over-redact an innocent
+	// ?state=Running: accepted, a lost detail and never a lost line.
+	// Case: the guards are case sensitive, the expression is not, and no
+	// capital guards: a query parameter's name is read case sensitively by
+	// every component of the platform (Django's QueryDict, Go's url.Values,
+	// Rust's Rocket), so ?FLOW_TOKEN= opens nothing. R2 and R3 have capital
+	// guards, because their names (a header, a key a component chooses) are
+	// not read that way. A name ending in token and the like is read by R2
+	// as well, in a query string too; R1 also takes the names that merely
+	// contain the word (secretvalue=).
+	stage.match {
+		selector = `{job=~".+"} |= "oken"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "ecret"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "assw"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "pwd"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "apikey"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "api_key"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "api%5"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "ignature"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "redential"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "code"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "state"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "nonce"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "sig="`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "otp"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "invite"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "ession"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "sid"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "assertion"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "key="`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "sig%"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "key%"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "SAMLResponse"`
+
+		stage.replace {
+			expression = `(?i)(?:[?&;]|%(?:25)*(?:26|3[Ff])|\\u0026|&amp;|\bquery=|query%(?:25)*3[Dd]|"query(?:_string)?":\s*")(?:(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*(?:token|secret|passw(?:or)?d|pwd|api(?:_|%(?:25)*5[Ff])?key|signature|credential)(?:[A-Za-z0-9_.-]|%(?:25)*(?:5[Ff]|2[DdEe]))*|code|state|nonce|code(?:_|%(?:25)*5[Ff])(?:challenge|verifier)|key|sig|sid|session|sessionid|invite|otp|assertion|samlresponse)(?:=|%(?:25)*3[Dd])((?:[A-Za-z0-9._~+/=-]|%(?:[013-9A-Fa-f][0-9A-Fa-f]|2[0134]|2[89A-Fa-f]))+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: structured
+	// R2. A named credential in JSON or in logfmt: "access_token": "V",
+	// \"client_secret\":\"V\" (escaped), password=V, 'itoken': 'V' (a Python
+	// repr: the closing quote is not part of the value). At least six
+	// characters: null and true are not values. The bare name token has a
+	// stage of its own that wants 16: "token": "V" is a credential, a
+	// short token is rarely. session_id is not in the list: a
+	// database's session id is not a credential. The name is any name that
+	// ENDS in token, secret, password, passwd or api key (api_token,
+	// session_token, db_password, webhook_secret, X-Api-Key, with any prefix
+	// of letters, digits, _ . -), or one of the bare names password,
+	// passwd, api key, private key, secret key; secretName and token_ttl do
+	// not end that way and stay. The bare name secret has a stage of its own
+	// in the ecret and ECRET matches ("secret": "V" or secret=V; not
+	// "secret: V", which is how Kubernetes words "failed to get secret:
+	// secrets x not found", and not a value that starts with { or [, a
+	// volume's secret: {secretName: x}). The names are also read camel
+	// cased (accessToken, clientSecret, apiKey) and in capitals ("FLOW_TOKEN",
+	// PASSWORD=): a JSON key or a header is whatever the component chose, so
+	// the guards have their capital forms too (OKEN, ECRET, ASSW, RIVATE,
+	// and for the api key the guards pikey, pi_key, pi-key (api and Api),
+	// APIKEY, API_KEY, API-KEY, piKey, PIKey, pi_Key, PI_Key, pi-Key, PI-Key).
+	// Not covered: another mixed case of api key (APIkey, aPiKey) and a mixed
+	// case token or secret (ToKeN) with no guard of the lines above in it.
+	// The value has four shapes, one group each in one expression (only the
+	// alternative that matches has a group that matched): a value that starts
+	// with \" (JSON escaped once) is taken to the closing \", one that starts
+	// with " to the closing ", one that starts with ' to the closing ', each
+	// honouring the backslash escapes of its form (\" and \\ inside "..."; in
+	// the once escaped form \\\" and \\\\ and \\n), so that a passphrase with
+	// spaces or a , ; } & inside is blanked whole and the fields after it
+	// stay. Otherwise the unquoted value, which stops at white space, a comma,
+	// a semicolon, &, } or a quote. A quoted value with no closing quote (a
+	// cut off line) falls back to the unquoted one. Not covered: JSON inside a
+	// string inside a string (README, what a regex cannot catch, item 12).
+	stage.match {
+		selector = `{job=~".+"} |= "oken"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)token\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){16,})\\"|"((?:[^"\\]|\\.){16,})"|'((?:[^'\\]|\\.){16,})'|\\?["']?([^\s"\\,;&}]{15,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "ecret"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']secret\\?["']\s*:|\bsecret\s*=)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}{\[]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "assw"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "pikey"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "pi_key"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "rivate_key"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "rivateKey"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "rivatekey"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "OKEN"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "ECRET"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']secret\\?["']\s*:|\bsecret\s*=)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}{\[]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "ASSW"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "APIKEY"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "API_KEY"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "piKey"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "PIKey"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "pi_Key"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "PI_Key"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "pi-key"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "pi-Key"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "PI-Key"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "API-KEY"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "RIVATE"`
+
+		stage.replace {
+			expression = `(?i)(?:\\?["']|\b)(?:[a-z0-9_.-]+(?:token|secret|passw(?:or)?d|api[_-]?key)|password|passwd|api[_-]?key|private_?key|secret_?key)\\?["']?\s*(?:=|:)\s*(?:\\"((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\]){6,})\\"|"((?:[^"\\]|\\.){6,})"|'((?:[^'\\]|\\.){6,})'|\\?["']?([^\s"\\,;&}]{5,}[^\s"'\\,;&}]))`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: bearer_basic
+	// R3. An Authorization header: Bearer or Basic and the credential, or
+	// the header whose value has another scheme or none (in JSON too).
+	// The name is followed by quotes, a colon, an equals sign or spaces and
+	// nothing else, so rbac.authorization.k8s.io/v1 is not a header. Header
+	// names and auth schemes are case insensitive (RFC 9110), so the guards
+	// have the capital forms: EARER (BEARER), UTHORIZATION and "BASIC ". A
+	// bare lower case "basic " has none: prose (basic authentication) would
+	// pay for it, and the header form is caught by the name.
+	stage.match {
+		selector = `{job=~".+"} |= "earer"`
+
+		stage.replace {
+			expression = `(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "Basic "`
+
+		stage.replace {
+			expression = `(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "uthorization"`
+
+		stage.replace {
+			expression = `(?i)\bauthorization["':= ]{1,6}(?:(?:bearer|basic|token|digest|negotiate)\s+)?([A-Za-z0-9_~+/=-][A-Za-z0-9._~+/=-]{7,})`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "EARER"`
+
+		stage.replace {
+			expression = `(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "BASIC "`
+
+		stage.replace {
+			expression = `(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "UTHORIZATION"`
+
+		stage.replace {
+			expression = `(?i)\bauthorization["':= ]{1,6}(?:(?:bearer|basic|token|digest|negotiate)\s+)?([A-Za-z0-9_~+/=-][A-Za-z0-9._~+/=-]{7,})`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: jwt
+	// R4. A JSON Web Token (header.payload.signature), wherever it is. An
+	// expired one too: nobody needs its payload in a log.
+	stage.match {
+		selector = `{job=~".+"} |= "eyJ"`
+
+		stage.replace {
+			expression = `(eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: cookie
+	// R5. The cookies the platform sets: authentik's session and CSRF,
+	// Grafana's, Forgejo's, Headlamp's, the MainBus UI's, and sid, in a
+	// Cookie or Set-Cookie header that a component logs.
+	stage.match {
+		selector = `{job=~".+"} |= "session"`
+
+		stage.replace {
+			expression = `(?i)\b(?:authentik_session|authentik_csrf|sessionid|session|grafana_session|i_like_gitea|gitea_incredible|gitea_awesome|_csrf|headlamp-auth[A-Za-z0-9_.-]*|mainbus_ui[A-Za-z_]*|sid)=([^;\s"\\,]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "csrf"`
+
+		stage.replace {
+			expression = `(?i)\b(?:authentik_session|authentik_csrf|sessionid|session|grafana_session|i_like_gitea|gitea_incredible|gitea_awesome|_csrf|headlamp-auth[A-Za-z0-9_.-]*|mainbus_ui[A-Za-z_]*|sid)=([^;\s"\\,]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "gitea"`
+
+		stage.replace {
+			expression = `(?i)\b(?:authentik_session|authentik_csrf|sessionid|session|grafana_session|i_like_gitea|gitea_incredible|gitea_awesome|_csrf|headlamp-auth[A-Za-z0-9_.-]*|mainbus_ui[A-Za-z_]*|sid)=([^;\s"\\,]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "headlamp-auth"`
+
+		stage.replace {
+			expression = `(?i)\b(?:authentik_session|authentik_csrf|sessionid|session|grafana_session|i_like_gitea|gitea_incredible|gitea_awesome|_csrf|headlamp-auth[A-Za-z0-9_.-]*|mainbus_ui[A-Za-z_]*|sid)=([^;\s"\\,]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "mainbus_ui"`
+
+		stage.replace {
+			expression = `(?i)\b(?:authentik_session|authentik_csrf|sessionid|session|grafana_session|i_like_gitea|gitea_incredible|gitea_awesome|_csrf|headlamp-auth[A-Za-z0-9_.-]*|mainbus_ui[A-Za-z_]*|sid)=([^;\s"\\,]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "sid="`
+
+		stage.replace {
+			expression = `(?i)\b(?:authentik_session|authentik_csrf|sessionid|session|grafana_session|i_like_gitea|gitea_incredible|gitea_awesome|_csrf|headlamp-auth[A-Za-z0-9_.-]*|mainbus_ui[A-Za-z_]*|sid)=([^;\s"\\,]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: url_userinfo
+	// R6. A password in a URL (https://user:PASSWORD@host/), as a git source
+	// or a webhook is configured and logged; and the same URL percent
+	// encoded as a whole inside a parameter (redirect_to=https%3A%2F%2Fgit%3A
+	// PASSWORD%40host), once or twice (%2540), whose guards are %40 and
+	// %2540. The password of the encoded form is letters, digits and
+	// punctuation, or an escape of one more level (%25XX); the path or the
+	// port of a URL with an @ later in it (%3A8443%2F%40user) is not one. The
+	// user of the encoded form may hold an escape of its own (an e-mail
+	// address: alice%2540example.test, alice%252Bbob). A token as the whole
+	// userinfo with no colon (https://TOKEN@github.com/org/repo.git, which
+	// GitHub and Forgejo accept) has a stage of its own, raw and encoded: 20
+	// or more of A-Z a-z 0-9 . _ ~ - before the @, so git@ and alice@ stay and
+	// a user name of 20 characters or more is redacted too (accepted).
+	stage.match {
+		selector = `{job=~".+"} |= "@"`
+
+		stage.replace {
+			expression = `[a-zA-Z][a-zA-Z0-9+.-]*:\\?/\\?/[^/\s:@"'\\]+:([^/\s@"'\\]+)@`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `[a-zA-Z][a-zA-Z0-9+.-]*:\\?/\\?/([A-Za-z0-9._~-]{20,})@`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "%40"`
+
+		stage.replace {
+			expression = `[a-zA-Z][a-zA-Z0-9+.-]*%(?:25)?3[Aa]%(?:25)?2[Ff]%(?:25)?2[Ff](?:[A-Za-z0-9._~!$*+,;=-]|%(?:25)+[0-9A-Fa-f]{2})+%(?:25)?3[Aa]((?:[A-Za-z0-9._~!$*+,;=-]|%(?:25){1,2}[0-9A-Fa-f]{2})+)%(?:25)?40`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `[a-zA-Z][a-zA-Z0-9+.-]*%(?:25)?3[Aa]%(?:25)?2[Ff]%(?:25)?2[Ff]([A-Za-z0-9._~-]{20,})%(?:25)?40`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "%2540"`
+
+		stage.replace {
+			expression = `[a-zA-Z][a-zA-Z0-9+.-]*%(?:25)?3[Aa]%(?:25)?2[Ff]%(?:25)?2[Ff](?:[A-Za-z0-9._~!$*+,;=-]|%(?:25)+[0-9A-Fa-f]{2})+%(?:25)?3[Aa]((?:[A-Za-z0-9._~!$*+,;=-]|%(?:25){1,2}[0-9A-Fa-f]{2})+)%(?:25)?40`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `[a-zA-Z][a-zA-Z0-9+.-]*%(?:25)?3[Aa]%(?:25)?2[Ff]%(?:25)?2[Ff]([A-Za-z0-9._~-]{20,})%(?:25)?40`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: discord
+	// R7. A Discord webhook's secret, the last part of its URL.
+	stage.match {
+		selector = `{job=~".+"} |= "discord"`
+
+		stage.replace {
+			expression = `discord(?:app)?\.com/api/webhooks/[0-9]+/([A-Za-z0-9_-]+)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: age_sops
+	// R8. An age secret key, classic (AGE-SECRET-KEY-1...) or post-quantum
+	// (AGE-SECRET-KEY-PQ-1..., age-keygen's default since age 1.4.0), and a
+	// SOPS-encrypted value (ENC[AES256_GCM,...]).
+	stage.match {
+		selector = `{job=~".+"} |= "AGE-SECRET-KEY-"`
+
+		stage.replace {
+			expression = `(AGE-SECRET-KEY-(?:PQ-)?1[A-Z0-9]+|ENC\[AES256_GCM,[^\]]*\])`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "ENC[AES256_GCM"`
+
+		stage.replace {
+			expression = `(AGE-SECRET-KEY-(?:PQ-)?1[A-Z0-9]+|ENC\[AES256_GCM,[^\]]*\])`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: wg_private
+	// R9. A WireGuard private or preshared key (44 base64 characters) after its
+	// name. A public key has no such name and stays.
+	stage.match {
+		selector = `{job=~".+"} |= "rivate"`
+
+		stage.replace {
+			expression = `(?i)(?:private|preshared)[_ -]?key\W{1,4}([A-Za-z0-9+/]{43}=)`
+			replace    = "<redacted>"
+		}
+	}
+
+	stage.match {
+		selector = `{job=~".+"} |= "reshared"`
+
+		stage.replace {
+			expression = `(?i)(?:private|preshared)[_ -]?key\W{1,4}([A-Za-z0-9+/]{43}=)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: sigv4
+	// R10. An AWS signature version 4 (64 hexadecimal characters).
+	stage.match {
+		selector = `{job=~".+"} |= "Signature="`
+
+		stage.replace {
+			expression = `(?i)Signature=([0-9a-f]{64})`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: pem
+	// R11. The header line of a PEM private key. The lines of the body reach
+	// the collector one by one, each alone (README.md, what a regex cannot
+	// catch): only the header is marked.
+	stage.match {
+		selector = `{job=~".+"} |= "PRIVATE KEY-----"`
+
+		stage.replace {
+			expression = `(-----BEGIN [A-Z ]*PRIVATE KEY-----)`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: explore_state
+	// R12. Grafana's Explore and the Logs Drilldown app keep their whole state
+	// in the URL: panes= (Grafana 13.2.4, public/app/features/explore/hooks/
+	// useStateSync), left= and right= (the old schema), the queries with the
+	// text a person typed, a pasted token included, and Logs Drilldown
+	// (grafana-lokiexplore-app, preinstalled) its line filters, field and
+	// metadata filters, label search and line format in var-lineFilterV2=,
+	// var-filters=, var-fields=, var-all-fields=, var-jsonFields= and more,
+	// with new names in every release. Named parameters were chased for four
+	// review rounds and each round found another name, so this rule goes by
+	// the path: for a URL whose path is /explore (and /explore/...), the
+	// Logs Drilldown app /a/grafana-lokiexplore-app (and below) or any
+	// /a/<plugin>/explore, the whole query string after the ? is blanked, the
+	// path stays. Nobody needs the query text of an Explore request in a
+	// request log, and the data source and the time range are not worth the
+	// risk. Grafana logs the URL the page came from (referer=), Traefik the
+	// request's, and a login redirect carries the whole URL again
+	// (redirect_to=%2Fexplore%3Fpanes%3D...). The path is read raw or percent
+	// encoded (%2F, double encoded too), and so is the ?.
+	// Two stages, because the end of the query string differs. A raw ? ends
+	// at the end of the URL: a space, a quote, or a backslash that is not the
+	// \u0026 or \/ of a JSON string (the & of the query string is part of
+	// it). A percent encoded ? (%3F) means the URL sits in a parameter of
+	// another URL, whose next separator is a raw & (the separators of the
+	// inner URL are %26). The guard is the word explore. The path is read
+	// wherever it stands: Forgejo's /explore/repos?q= loses its search text
+	// too (accepted_over_redaction), and a dashboard URL
+	// (/d/<uid>/<slug>?var-...) is left alone unless its slug is exactly
+	// explore. The named-parameter stage of the earlier rounds is gone: every
+	// name it knew sits in a query string that is blanked as a whole.
+	stage.match {
+		selector = `{job=~".+"} |= "explore"`
+
+		stage.replace {
+			expression = `(?:/|%(?:25)*2[Ff])(?:explore|a(?:/|%(?:25)*2[Ff])(?:grafana-lokiexplore-app|[A-Za-z0-9_-]+(?:/|%(?:25)*2[Ff])explore))(?:(?:/|%(?:25)*2[Ff])[A-Za-z0-9_.~%-]*?)*?\?((?:[^\s"\\]|\\+u[0-9A-Fa-f]{4}|\\+/)*[^\s"'\\])`
+			replace    = "<redacted>"
+		}
+
+		stage.replace {
+			expression = `(?:/|%(?:25)*2[Ff])(?:explore|a(?:/|%(?:25)*2[Ff])(?:grafana-lokiexplore-app|[A-Za-z0-9_-]+(?:/|%(?:25)*2[Ff])explore))(?:(?:/|%(?:25)*2[Ff])[A-Za-z0-9_.~%-]*?)*?%(?:25)*3[Ff]([^&\s"\\]*[^&\s"'\\])`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: pg_key_detail
+	// R13. The detail of a PostgreSQL integrity error, wherever a client
+	// copies it: DETAIL:  Key (session_key)=(VALUE) already exists. S6 blanks
+	// the field in the database's own records; authentik's (psycopg) and
+	// Forgejo's logs carry the same sentence in their own error text. The
+	// value between =( and the closing sentence goes, the column names, the
+	// table and the constraint in the line stay. A collision on a random key
+	// is practically impossible, so this is rare, and cheap: the guard is
+	// "Key (", which an ordinary line does not carry.
+	stage.match {
+		selector = `{job=~".+"} |= "Key ("`
+
+		stage.replace {
+			expression = `(?:Key \([^)]*\)=\()(.*?)(?:\) (?:already exists|is not present|is still referenced))`
+			replace    = "<redacted>"
+		}
+	}
+
+	// rule: drop_loki_noise
+	// The only drops, for noise and not for a secret (lines are redacted,
+	// never dropped): while the delete API is off (limits_config
+	// deletion_mode: disabled) Loki 3.7.8 writes two lines for every
+	// sub-query of every search: an error "error loading cache generation
+	// numbers" and its warn twin, the gRPC answer GetCacheGenNumbers
+	// "deletion is not available for this tenant" (measured on the lab, the
+	// same count for both: 6091 each in 15 minutes of testing). Lines that
+	// tell nobody anything and would bury loki.json's error panels. The
+	// twin is matched by its method and its text together, so that another
+	// refusal (a person calling the delete API) stays. They come last:
+	// whatever is dropped has been through every rule.
+	stage.match {
+		selector            = `{namespace="mainbus-monitoring", container="loki"} |= "error loading cache generation numbers"`
+		action              = "drop"
+		drop_counter_reason = "loki_cache_generation_noise"
+	}
+
+	stage.match {
+		selector            = `{namespace="mainbus-monitoring", container="loki"} |= "GetCacheGenNumbers" |= "deletion is not available for this tenant"`
+		action              = "drop"
+		drop_counter_reason = "loki_cache_generation_noise"
+	}
+}
+
+// The node's systemd journal: rke2-server, containerd units, kernel, sshd.
+loki.relabel "journal" {
+	forward_to = []
+
+	rule {
+		source_labels = ["__journal__systemd_unit"]
+		target_label  = "unit"
+	}
+
+	rule {
+		source_labels = ["__journal_priority_keyword"]
+		target_label  = "level"
+	}
+}
+
+loki.source.journal "node" {
+	path          = "/var/log/journal"
+	max_age       = "12h"
+	relabel_rules = loki.relabel.journal.rules
+	forward_to    = [loki.process.redact.receiver]
+	labels        = {
+		job  = "node/journal",
+		node = sys.env("HOSTNAME"),
+	}
+}

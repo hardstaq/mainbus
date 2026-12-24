@@ -1,0 +1,15 @@
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: db
+  namespace: flux-system
+spec:
+  path: ./platform/db
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

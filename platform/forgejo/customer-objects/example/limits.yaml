@@ -1,0 +1,16 @@
+---
+# Each container's default requests and memory limit
+# (environment.yml customer_namespaces.container).
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: customer-limits
+  namespace: c-example
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: "${customer_container_cpu}"
+        memory: "${customer_container_memory}"
+      default:
+        memory: "${customer_container_memory}"

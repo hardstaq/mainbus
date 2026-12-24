@@ -1,0 +1,78 @@
+---
+# The UI's pod (README.md). In: the app only from Traefik; the ops port
+# (health, metrics) from any source, because Alloy scrapes from the
+# nodes' host network, whose addresses are per environment; it serves only
+# counters and "ok". Out: CoreDNS, Traefik for authentik (auth.<domain>
+# resolves to traefik-vpn), Forgejo's HTTP port for the customer repository,
+# and the API server for Flux's status. Nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-ui-isolation
+  namespace: mainbus-ui
+  labels:
+    app.kubernetes.io/name: mainbus-ui
+    app.kubernetes.io/part-of: mainbus-ui
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mainbus-ui
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rke2-traefik
+      ports:
+        - protocol: TCP
+          port: 8080
+    - ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Traefik, through traefik-vpn: authentik's discovery and token endpoints.
+    # Any port of Traefik's pods: the policy sees the pod's port after
+    # kube-proxy, and Traefik admits this pod on its vpn entrypoint only.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rke2-traefik
+    # Forgejo's pods, its HTTP port: the customer repository's API
+    # (forgejo-http.mainbus-forgejo.svc:3000, the port after kube-proxy).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-forgejo
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: forgejo
+      ports:
+        - protocol: TCP
+          port: 3000
+    # The API server (kubernetes.default: Flux's status, Longhorn's backups
+    # and the backups pages' calls with the person's token). It runs on the
+    # nodes' host network, whose addresses are per environment, so the rule
+    # names its port only; the policy sees 6443 after kube-proxy. Anything
+    # else listening on 6443 is reachable too, and the API server checks the
+    # token (the account's two read-only grants, rbac.yaml).
+    - ports:
+        - protocol: TCP
+          port: 6443

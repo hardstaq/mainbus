@@ -1,0 +1,31 @@
+---
+# authentik (ADR-0008): authentik. Needs its Secrets, its database (db is
+# Ready once the Database exists, which needs the role from
+# db-secrets) and the CA for the Ingress certificate. Not the
+# monitoring stack: its ServiceMonitors are authentik-monitoring's.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: authentik
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: authentik-secrets
+    - name: db
+    - name: mainbus-ca
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/authentik
+  prune: true
+  wait: true
+  # The HelmRelease's own timeout (10m) plus pulling the chart.
+  timeout: 15m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

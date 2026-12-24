@@ -1,0 +1,154 @@
+---
+# The actions/cache server (README.md, "Cache"):
+# forgejo-runner cache-server, one pod, on a Longhorn volume without
+# backups (a cache is rebuilt, never restored). Every job's runner reaches
+# it through its own cache proxy, which signs each request with the
+# shared secret (runner-cache, ci-runners-secrets) and the repository's
+# name; the server keeps each repository's entries apart. Shared by every
+# organisation mainbus-ci serves.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: runner-cache
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/name: runner-cache
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: longhorn-nobackup
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: runner-cache
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/name: runner-cache
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  # One pod on a ReadWriteOnce volume: Recreate, so the new pod never waits
+  # for the old one's volume. While it restarts, actions/cache misses and
+  # jobs go on without it.
+  replicas: 1
+  revisionHistoryLimit: 3
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: runner-cache
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: runner-cache
+        app.kubernetes.io/part-of: ci-runners
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: mainbus-customer
+      securityContext:
+        runAsNonRoot: true
+        # The runner image's own user.
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cache-server
+          # The job image (platform/ci-runners/job-image): Forgejo Runner
+          # v13.3.0, whose cache-server subcommand this is. The entrypoint
+          # passes its arguments to forgejo-runner.
+          image: ${ci_job_image}
+          args:
+            - cache-server
+            - --config=/etc/runner-cache/config.yaml
+          ports:
+            - name: cache
+              containerPort: 4000
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # Estimated at design (10m and 64 MiB idle, README.md, "Footprint"); an upload
+          # of a large cache entry streams to the volume.
+          resources:
+            requests:
+              cpu: ${sizing_ci_runners_cache_server_requests_cpu:=10m}
+              memory: ${sizing_ci_runners_cache_server_requests_memory:=64Mi}
+              ephemeral-storage: 16Mi
+            limits:
+              memory: ${sizing_ci_runners_cache_server_limits_memory:=256Mi}
+              ephemeral-storage: 256Mi
+          readinessProbe:
+            tcpSocket:
+              port: cache
+            periodSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /cache
+            - name: config
+              mountPath: /etc/runner-cache
+              readOnly: true
+            - name: secret
+              mountPath: /run/runner-cache
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: runner-cache
+        - name: config
+          configMap:
+            name: runner-cache-config
+        - name: secret
+          secret:
+            secretName: runner-cache
+            defaultMode: 288  # 0440
+            items:
+              - key: secret
+                path: secret
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+# The cache server's own configuration: where it keeps the entries, its
+# port, the shared secret's file.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: runner-cache-config
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+data:
+  config.yaml: |
+    log:
+      level: info
+    cache:
+      dir: /cache
+      port: 4000
+      secret_url: file:/run/runner-cache/secret
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: runner-cache
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/name: runner-cache
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  selector:
+    app.kubernetes.io/name: runner-cache
+  ports:
+    - name: cache
+      port: 4000
+      targetPort: cache
+      protocol: TCP

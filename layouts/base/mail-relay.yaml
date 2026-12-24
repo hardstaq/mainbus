@@ -1,0 +1,37 @@
+---
+# Mail Relay (ADR-0018): Postfix relaying to the environment's upstream.
+# Needs its credential (mail-relay-secrets), its queue volume (longhorn) and
+# its namespace.
+#
+# Nothing depends on this Kustomization, on purpose: mail is not needed to
+# run. Forgejo, authentik, Vaultwarden, Grafana and Alertmanager start
+# without the relay, and while it is missing or down their mail fails or is
+# retried by them (platform/mail-relay/README.md, "When the relay or the
+# upstream is down"). Once the relay has accepted a mail, its queue keeps it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: mail-relay
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: mail-relay-secrets
+    - name: longhorn
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/mail-relay
+  prune: true
+  # Ready once the StatefulSet's pod passes the chart's probes (startup:
+  # Postfix's master running; readiness: an EHLO on 587).
+  wait: true
+  # The HelmRelease's own timeout (5m) plus pulling the chart and the image.
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

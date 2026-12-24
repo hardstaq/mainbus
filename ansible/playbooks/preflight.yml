@@ -1,0 +1,13 @@
+---
+# The preflight (roles/preflight,
+# https://docs.hardstaq.com/mainbus/local-environment.html#preflight):
+# read-only checks of everything the run needs, before anything changes,
+# every problem in one message with its fix. Imported first by up.yml,
+# rebuild.yml, 50-maintain.yml and start.yml, each with the groups of checks
+# it needs (preflight_checks).
+- name: Preflight
+  hosts: hypervisor
+  gather_facts: false
+  any_errors_fatal: true
+  roles:
+    - preflight

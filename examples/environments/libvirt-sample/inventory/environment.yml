@@ -1,0 +1,544 @@
+---
+# The libvirt sample (examples/README.md): the local lab's shape, three RKE2
+# nodes as VMs on a workstation, with fake values. Never deployed: mainbus test
+# renders and checks it, and a new libvirt environment starts as a copy of
+# this file. Its names carry mbsample (network, bridge, pools, VM prefix)
+# and its addresses are 10.78.0.0/24, so nothing in it can name a real
+# environment's objects.
+#
+# This is the environment's one configuration file (https://docs.hardstaq.com/mainbus/environments.html).
+# Every value that differs between environments is written here once, as
+# plain data: no Jinja, nothing derived. The shared code reads it: the Ansible
+# roles through ansible/inventory/group_vars (which derives everything else),
+# and Flux through the ConfigMap flux-system/mainbus-environment that the
+# flux role publishes from it. mainbus test fails if one of its addresses or its
+# domain is written anywhere in platform/, clusters/<env>/ or ansible/roles/.
+#
+# It is an Ansible YAML inventory: mainbus_env under all.vars, then the hosts.
+# The environment's name is the directory's (environments/<name>), not a
+# value here.
+all:
+  vars:
+    mainbus_env:
+      # The MainBus release this environment runs (releases/<release>.yaml).
+      release: v0.2.0
+
+      # What kind of installation this is (ADR-0027), and so what tools
+      # outside MainBus may do on it:
+      #   lab   a test installation of the operator's, like this one.
+      #         Simulated users and load tests may create test users in
+      #         authentik and put load on it.
+      #   pre   a test installation before production (a customer's or the
+      #         operator's). Simulated users and load tests may act on it as
+      #         on lab.
+      #   prod  a production installation, a customer's or the operator's
+      #         own. Simulated users and load tests never act on it, nor does
+      #         any other tool that creates users or load.
+      # A missing key is prod, so a forgotten one fails safe. Reaches Flux as
+      # ${mainbus_stage}, in the ConfigMap flux-system/mainbus-environment,
+      # where such a tool reads it; mainbus test checks it is one of the three.
+      stage: lab
+
+      # The operator (ADR-0024): the authentik user names whose privileged
+      # mainbus-* groups reach the tools (the groups claim,
+      # platform/authentik/blueprints/claims.yaml) and whose changes to
+      # authentik's operator objects raise no alert (authentik-alerts.yaml). akadmin
+      # is always one of them, so it is not listed. Nothing creates these
+      # users: create the operator's account by hand before the first
+      # customer admin (https://docs.hardstaq.com/mainbus/environments.html#using-an-environment-from-the-workstation),
+      # or a customer admin could take a free listed name. Matching
+      # is exact, case included. Reaches Flux as ${operator_usernames},
+      # comma separated; a change needs `mainbus up` to refresh the ConfigMap
+      # mainbus-environment. mainbus test checks each name is lowercase,
+      # without commas or spaces, and written nowhere in the shared code.
+      operator:
+        usernames:
+          - sample-operator
+
+      # DNS domain. The API is api.<domain>, every web service
+      # <service>.<domain> (https://docs.hardstaq.com/mainbus/naming.html#hostnames).
+      domain: libvirt-sample.mainbus.test
+
+      # The nodes' network. Chosen to avoid RKE2's default pod and service
+      # ranges (10.42.0.0/16, 10.43.0.0/16) and the ranges
+      # home and office networks often use.
+      network:
+        cidr: 10.78.0.0/24
+        gateway: 10.78.0.1
+        # Pod traffic between nodes over WireGuard instead of plain VXLAN
+        # (https://docs.hardstaq.com/mainbus/node-firewall.html#pod-traffic-encryption). Off
+        # by default; it costs CPU and throughput. Set it before the
+        # cluster's first start: on a running cluster the preflight refuses
+        # the change, which partitions the pod network while it rolls out.
+        encrypt_pod_traffic: false
+        # The cluster's own networks (ADR-0026;
+        # https://docs.hardstaq.com/mainbus/environments.html#cluster-networks): Services and
+        # pods, apart from the nodes' networks. Optional: absent, as here,
+        # RKE2's defaults (service_cidr 10.43.0.0/16, pod_cidr 10.42.0.0/16),
+        # which local has always run on. Environments may share them: the
+        # operator has one tunnel up at a time (mainbus vpn-up), so set them
+        # only where a customer's own networks collide with the defaults.
+        # Fixed at the cluster's first start: mainbus up refuses a change on a
+        # server that has its ranges. The pinned ClusterIPs are derived from
+        # service_cidr: CoreDNS .10, traefik-vpn .44, the backup gateway .45.
+        # Each reaches Flux as service_cidr, traefik_vpn_ip and
+        # backup_gateway_ip.
+
+      # Control-plane virtual IP, held by kube-vip on whichever server leads.
+      api_vip: 10.78.0.10
+
+      # Services of type LoadBalancer, announced by the same kube-vip. There
+      # is no allocator: each Service names its address with the annotation
+      # kube-vip.io/loadbalancerIPs (platform/traefik/README.md). Every
+      # address below reaches Flux as <name>_ip (ingress_ip, vpn_ip);
+      # mainbus test checks each is in the pool, in the network and unique.
+      # Persistent volumes. ADR-0015's default is 3 replicas; the local lab uses
+      # 2 to cut write amplification on the workstation's single NVMe, which
+      # all three nodes share (etcd fsync latency was 10 to 20 times over
+      # guidance with 3). Reaches Longhorn as ${storage_replicas}.
+      storage:
+        replicas: 2
+
+      # Virtual machines (KubeVirt; platform/vms). Replicas of
+      # each of KubeVirt's control-plane deployments (virt-api,
+      # virt-controller, virt-exportproxy; the KubeVirt resource's
+      # infra.replicas). KubeVirt's default is 2; the lab runs 1 to save about
+      # 925 MiB of memory requests. Reaches Flux as
+      # ${virtualization_infra_replicas}.
+      virtualization:
+        infra_replicas: 1
+
+      # Prometheus's metrics (platform/monitoring-metrics, README.md
+      # "Retention"): how long they are kept, in whole days, and its
+      # volume, in GiB. The size limit at which Prometheus deletes the
+      # oldest data is derived: 80% of the volume
+      # (ansible/inventory/group_vars/all.yml). Recommended: prod 14d,
+      # pre 7d, lab 3d; mainbus test refuses less than 7d on stage prod or with
+      # no stage, so a copy of this file set to prod cannot keep 3d. Size the
+      # volume from the measured ingest rate, never from a guess. A bigger
+      # volume on a running installation follows the resize steps in the
+      # README; a volume never shrinks. Each reaches Flux as
+      # prometheus_retention, prometheus_volume (<n>Gi) and
+      # prometheus_retention_size (<n>GB); a change needs `mainbus up` to
+      # refresh the ConfigMap mainbus-environment. The lab: 3 days on 10 GiB.
+      metrics:
+        retention: 3d
+        volume_gib: 10
+
+      # Forgejo's limits (platform/forgejo/README.md, "Limits"): what one
+      # owner (a user or an organisation) may keep, and the volume they all
+      # share. Whole numbers.
+      #   volume_gib        the data volume forgejo-data, in GiB: every
+      #                     repository, LFS object, package, attachment and
+      #                     Actions artifact, MainBus's own image included.
+      #                     It grows online; it never shrinks.
+      #   quota_gib         the quota of each owner, in GiB (Forgejo's
+      #                     [quota.default] TOTAL): everything it keeps.
+      #                     The operator's organisations and accounts are in
+      #                     the quota group mainbus-unlimited instead.
+      #   lfs_max_file_mib  the largest LFS object accepted, in MiB.
+      # mainbus test, the preflight and the flux role refuse values where one
+      # owner at its quota, plus one LFS object, plus the operator's own data
+      # would set off MainBusForgejoVolumeFillingUp (under 20% free). Each
+      # reaches Flux as forgejo_volume (<n>Gi), forgejo_quota_total
+      # (<n>GiB) and forgejo_lfs_max_file_size (bytes); a change needs `mainbus
+      # up` to refresh the ConfigMap mainbus-environment. Here: 10 GiB,
+      # 2 GiB per repository owner and 512 MiB per LFS object. Production:
+      # size it from what the customer's repositories need.
+      forgejo:
+        volume_gib: 10
+        quota_gib: 2
+        lfs_max_file_mib: 512
+
+      # Loki's logs (platform/monitoring-logs): how long they are kept, in
+      # whole days, its volume, in GiB (longhorn-nobackup: the WAL, the
+      # index being written and its cache), and its bucket in the backup
+      # store's object store, where the chunks and the index go (here
+      # Garage on the backup store VM, which mainbus up creates it on).
+      # At least 7d on stage prod or with no stage. A volume never
+      # shrinks. The bucket is mainbus<env>logs without the hyphens,
+      # never the backup bucket (https://docs.hardstaq.com/mainbus/naming.html#the-logs-bucket). Each
+      # reaches Flux as loki_retention (in hours, <n * 24>h), loki_volume
+      # (<n>Gi) and logs_bucket; a change needs `mainbus up` to refresh the
+      # ConfigMap mainbus-environment. The lab: 7 days on 10 GiB.
+      logs:
+        retention: 7d
+        volume_gib: 10
+        bucket: mainbuslibvirtsamplelogs
+
+      # The platform database (platform/db, ADR-0010): each instance's data
+      # and WAL volumes, in GiB, and its memory, in MiB (request and limit;
+      # shared_buffers is derived, a quarter of it). Whole numbers. Volumes
+      # grow online and never shrink. Each reaches Flux as db_volume
+      # (<n>Gi), db_wal_volume (<n>Gi), db_memory (<n>Gi when a whole number
+      # of GiB, else <n>Mi), db_shared_buffers (<n / 4>MB) and
+      # db_effective_cache_size (<n / 2>MB); a change needs `mainbus up` to
+      # refresh the ConfigMap mainbus-environment. The lab: 5 GiB, 2 GiB,
+      # 1024 MiB, which holds the lab's load but not every connection busy
+      # at once; a customer installation takes 3072 (platform/db/README.md,
+      # "Sizing").
+      db:
+        volume_gib: 5
+        wal_gib: 2
+        memory_mib: 1024
+
+      # Vaultwarden's data volume vaultwarden-data, in GiB (attachments,
+      # Sends, its signing key; the vault is in the database). Grows online,
+      # never shrinks. Reaches Flux as vaultwarden_volume (<n>Gi). The lab:
+      # 1 GiB.
+      vaultwarden:
+        volume_gib: 1
+
+      # How long each backup is kept (ADR-0031, https://docs.hardstaq.com/mainbus/backups.html). Whole
+      # numbers.
+      #   db_days            the platform database's point in time recovery,
+      #                      in days (Barman's retentionPolicy).
+      #   volumes.daily      Longhorn's daily backups kept per volume.
+      #   volumes.weekly     Longhorn's weekly backups kept per volume.
+      #   volumes.concurrency  volumes backed up at a time: 2 here, since
+      #                      the lab's nodes share one disk.
+      #   etcd.daily         RKE2's daily etcd snapshots kept on each node;
+      #                      the store keeps as many of each server's.
+      #   etcd.weekly        the weekly copies kept (the CronJob etcd-weekly).
+      # mainbus test, the preflight and the flux role refuse less than 7 days,
+      # 7 daily and 4 weekly on stage prod or with no stage, and on hcloud
+      # less than the bucket's 14 days of Object Lock. Each reaches Flux or
+      # RKE2 as https://docs.hardstaq.com/mainbus/environments.html#the-backups-section, says; a change
+      # needs `mainbus up`. The etcd count in the store is also in the Secret
+      # rke2-etcd-snapshot-s3, written once: see that section to change it.
+      # The lab: 7 days, 7 and 4, 2 at a time, 7 and 4.
+      backups:
+        db_days: 7
+        volumes:
+          daily: 7
+          weekly: 4
+          concurrency: 2
+        etcd:
+          daily: 7
+          weekly: 4
+
+      # Customer namespaces (ADR-0024, platform/customer-namespaces): what
+      # one c-<name> namespace may use. Kubernetes quantities, as strings.
+      #   quota      what a new namespace gets: the MainBus UI writes it into
+      #              the namespace's ResourceQuota customer-quota.
+      #   max_quota  the plan's ceiling per namespace: the most self service
+      #              may set; a ValidatingAdmissionPolicy refuses more. Above
+      #              it, the request goes to the operator, who raises it here.
+      #   container  each container's default request (LimitRange
+      #              customer-limits); memory is also its default limit.
+      # cpu and memory are requests (memory also the limits' total), storage
+      # every PersistentVolumeClaim's request together, VM disks included.
+      # Each value reaches Flux as customer_<section>_<key>
+      # (customer_quota_cpu, customer_max_quota_storage,
+      # customer_container_memory); a change needs `mainbus up` to refresh the
+      # ConfigMap mainbus-environment. Sized for the 36 GiB lab.
+      customer_namespaces:
+        quota:
+          cpu: "2"
+          memory: 4Gi
+          storage: 20Gi
+        max_quota:
+          cpu: "4"
+          memory: 8Gi
+          storage: 50Gi
+        container:
+          cpu: 50m
+          memory: 128Mi
+
+      # What each node's kubelet keeps off its pods for the node itself, and
+      # when it evicts pods for memory (https://docs.hardstaq.com/mainbus/environments.html#the-kubelet-section):
+      # without it a customer pod within its quota can take a node
+      # NotReady. Required, sized to the nodes:
+      # no default in the shared code. Kubernetes quantities: CPU in
+      # millicores (200m), memory in Mi or Gi.
+      #   system_reserved  the operating system (systemd, sshd, iscsid, ...).
+      #   kube_reserved    rke2-server's unit: the RKE2 supervisor, the
+      #                    kubelet, containerd and the containers' shims
+      #                    (etcd and the API server are pods, with their own
+      #                    requests).
+      #   eviction         memory.available at which the kubelet evicts:
+      #                    hard_memory at once, soft_memory after it held
+      #                    for soft_grace_seconds, each evicted pod given up
+      #                    to max_pod_grace_seconds to stop.
+      # Allocatable is the capacity less both reservations (CPU) and less
+      # both and hard_memory (memory); the pods' cgroup is limited to the
+      # capacity less both. Read by Ansible only (rke2_server); a change
+      # reaches the nodes with mainbus up, which restarts RKE2 one node at a
+      # time once that node's pods fit the new Allocatable. The lab's: 100m
+      # and 512Mi, 200m and 1Gi, 500Mi, 1Gi for 90 s, 60 s.
+      kubelet:
+        system_reserved:
+          cpu: 100m
+          memory: 512Mi
+        kube_reserved:
+          cpu: 200m
+          memory: 1Gi
+        eviction:
+          hard_memory: 500Mi
+          soft_memory: 1Gi
+          soft_grace_seconds: 90
+          max_pod_grace_seconds: 60
+
+      # Outbound mail (ADR-0018, platform/mail-relay). Every component sends
+      # to the Mail Relay inside the cluster, without credentials; the relay
+      # submits to this upstream on its port with STARTTLS, a verified
+      # certificate and SMTP authentication. The credential is not here: it is
+      # the Secret mail-relay-upstream, typed in by the operator
+      # (platform/mail-relay/README.md). The sample names a placeholder
+      # provider; a real environment names its own. Each value reaches Flux as
+      # mail_<key> (mail_upstream_host, mail_upstream_port, mail_from,
+      # mail_from_name, mail_reply_to, mail_sender_domain); mainbus test checks
+      # they substitute as plain strings.
+      mail:
+        upstream:
+          host: smtp.example.com
+          port: 587
+        # The sender of every mail, and the name shown with it. Many
+        # providers accept only the address the credential belongs to.
+        from: mainbus-libvirt-sample@example.com
+        from_name: MainBus (libvirt sample)
+        # Where replies go, for the components that can set it (Forgejo).
+        reply_to: mainbus-libvirt-sample@example.com
+        # The only sender domain the relay accepts mail from (its
+        # ALLOWED_SENDER_DOMAINS); from must be in it.
+        sender_domain: example.com
+
+      # Support (ADR-0025): the fallback mail for someone without an account,
+      # or when Forgejo, the sign-in or the installation is down. Shown under
+      # authentik's login form, in the support repository and on the MainBus
+      # UI's support page (Flux variable support_email).
+      support:
+        email: support@example.com
+
+      # Where alerts go (https://docs.hardstaq.com/mainbus/alerts.html#routing). Alertmanager sends every
+      # critical and warning alert for the operator to this webhook, with a
+      # bearer token from the generated Secret alertmanager-webhook; info,
+      # and audience customer, are not sent. Here: a receiver on the
+      # workstation, at the libvirt gateway (https://docs.hardstaq.com/mainbus/alerts.html#routing).
+      #   url   Alertmanager's webhook_configs url.
+      #   cidr  the address the url reaches, as a network: Alertmanager's
+      #         egress NetworkPolicy allows only this, on port. Or, instead,
+      #   cidrs a list of networks, for a receiver behind several addresses.
+      #   port  the url's port.
+      # They reach Flux as alerting_webhook_url, alerting_webhook_port and
+      # alerting_webhook_peers (the networks), and the receiver's kind as
+      # alerting_receiver; a change needs `mainbus up` to refresh the ConfigMap
+      # mainbus-environment.
+      # Or Discord, Alertmanager's own integration, instead of the webhook
+      # (https://docs.hardstaq.com/mainbus/alerts.html#discord): the webhook section replaced by
+      #   discord: {}
+      # with the channel's webhook URL in the typed secret
+      # alertmanager-discord (group_vars/hypervisor/typed_secrets.yml, its
+      # commented entry there; mainbus secret-set). Its egress is Cloudflare's
+      # ranges on 443.
+      alerting:
+        webhook:
+          url: http://10.78.0.1:9095/alertmanager
+          cidr: 10.78.0.1/32
+          port: 9095
+
+      # Exposure of each platform web component (ADR-0026): vpn or public.
+      # The key is the component's directory under platform/ (- becomes _),
+      # and mainbus test requires one for every component with an Ingress.
+      #   vpn     reachable only through the VPN (wg-portal): Traefik's vpn
+      #           entrypoint. The default for every component.
+      #   public  also on the public address (websecure), so on the internet
+      #           as well as through the VPN.
+      # WARNING: public puts the tool on the internet, and its exposure under
+      # the operator's support: every public tool is attack surface the
+      # operator answers for. Change one only on a decision recorded for the
+      # environment. authentik must stay vpn, always (ADR-0026);
+      # mainbus test fails otherwise. Each value reaches Flux as
+      # <key>_entrypoints (vpn, or websecure,vpn), the Ingress's
+      # traefik.ingress.kubernetes.io/router.entrypoints; a change needs
+      # `mainbus up` to refresh the ConfigMap mainbus-environment.
+      exposure:
+        authentik: vpn          # authentik. Never public.
+        forgejo: vpn            # Forgejo: Git hosting, CI, registry (git.<domain>)
+        headlamp: vpn           # Cluster UI (console.<domain>)
+        monitoring_metrics: vpn      # Grafana (grafana.<domain>)
+        vaultwarden: vpn        # Vaultwarden (pass.<domain>)
+        wg_portal: vpn          # The VPN's own portal (vpn.<domain>)
+        mainbus_ui: vpn         # The MainBus UI (ui.<domain>)
+
+      # The VPN (ADR-0026, platform/wg-portal). endpoint is what WireGuard
+      # clients connect to, host:port, written into every peer's
+      # configuration. It may differ from the in-cluster Service: here it is
+      # the LoadBalancer address vpn below (kube-vip, layer 2 only); a cloud
+      # without UDP load balancers needs a provider layer in front, a
+      # floating IP on a node for example (platform/wg-portal/README.md,
+      # "Endpoint on other providers"). Changing it changes new peers only;
+      # existing peers keep the endpoint they were given.
+      #
+      # peer_cidr is the addresses peers get inside the tunnel (wg-portal's
+      # network), checked like the cluster's networks. Optional: absent, as
+      # here, 10.44.0.0/24. A
+      # change reaches new interfaces only: an existing wg-portal keeps the
+      # network it was created with. Reaches Flux as vpn_peer_cidr.
+      vpn:
+        endpoint: 10.78.0.22:51820
+
+      # Backups (ADR-0031, https://docs.hardstaq.com/mainbus/backups.html): the S3
+      # compatible object store every backup goes to, outside the cluster.
+      # Everything reaches it encrypted by the gateway in the cluster
+      # (platform/backup), so the store never sees plaintext. Its key is
+      # the Secret backup-store (generated here, typed in for an outside
+      # provider). Here: Garage on the VM libvirt.backup_store below, which
+      # `mainbus down` leaves alone. Swapping the target is these three values
+      # and that Secret. Each reaches Flux as backup_store_<key>. The
+      # bucket is mainbus<env> without the hyphens, as on Hetzner, whose
+      # console refuses them (https://docs.hardstaq.com/mainbus/naming.html#the-backup-bucket); Garage
+      # would take them, one convention is simpler.
+      backup_store:
+        endpoint: http://10.78.0.5:3900
+        bucket: mainbuslibvirtsample
+        # Garage's default; a provider's region otherwise.
+        region: garage
+
+      # The host firewall on every node (ADR-0028, https://docs.hardstaq.com/mainbus/node-firewall.html):
+      # nftables, everything closed but what the cluster needs between the
+      # nodes and what the operator needs from these sources. On here, so the
+      # lab tests what every installation runs. enabled is true when absent;
+      # false only where the provider's firewall covers the nodes instead.
+      #   operator_sources  who may reach SSH and the API (the VIP included):
+      #                     the workstation Ansible runs on, at least. Here
+      #                     the libvirt gateway, since the workstation reaches
+      #                     the nodes from it. Never empty while enabled.
+      #   node_networks     optional: the provider's private network between
+      #                     the nodes, on top of the nodes' own addresses.
+      # A change needs `mainbus up` (or `mainbus maintain`), which applies it one
+      # node at a time with an automatic rollback.
+      firewall:
+        enabled: true
+        operator_sources:
+          - 10.78.0.1/32
+
+      loadbalancer:
+        pool:
+          start: 10.78.0.20
+          end: 10.78.0.49
+        addresses:
+          # Traefik. *.<domain> resolves here.
+          ingress: 10.78.0.20
+          # >>> vpn: wg-portal's WireGuard endpoint, UDP 51820 (ADR-0026). The
+          # one public port the VPN adds; peers connect to <vpn>:51820 >>>
+          vpn: 10.78.0.22
+          # <<< vpn <<<
+
+      # Where Flux reads this environment's repository (ADR-0040): its
+      # FluxInstance syncs clusters/<name> of it, at a branch, through the
+      # deploy key flux-deploy-key, read-only. A sample's: no such
+      # repository exists.
+      flux_sync:
+        url: ssh://git@github.com/example/mainbus-env-sample.git
+        ref: refs/heads/master
+        # From https://api.github.com/meta, pinned rather than scanned at run time.
+        known_hosts:
+          - github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+          # yamllint disable-line rule:line-length
+          - github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+
+      # The code Flux applies the platform from (ADR-0040): the second
+      # source, the GitRepository mainbus of clusters/<name>/platform.yaml,
+      # read through its own deploy key flux-code-key. mainbus up publishes url
+      # and ref in the ConfigMap, so a change here takes effect at mainbus up,
+      # never at a merge. ref is a full ref: on stage lab a branch
+      # refs/heads/<branch> or a tag of the release, on pre the release's
+      # tag or one of its -rc.N, on prod exactly the release's tag, and
+      # certified (https://docs.hardstaq.com/mainbus/environments.html#which-code-each-stage-runs).
+      # known_hosts is flux_sync's when absent.
+      code:
+        url: ssh://git@github.com/hardstaq/mainbus.git
+        ref: refs/heads/master
+
+      # >>> libvirt: local only >>>
+      # How the nodes are created as VMs on the workstation. An environment on
+      # existing machines has no libvirt section. Only objects carrying these
+      # names are ever created or removed: the network, the pool and domains
+      # starting with vm_prefix. Nothing else on the host is touched.
+      libvirt:
+        uri: qemu:///system
+        vm_prefix: mbsample-
+        # Isolated from the workstation's own network and NATed out. Its
+        # <domain> (the environment's domain) is handed to the nodes as DHCP
+        # search domain, and a dnsmasq wildcard answers every name under it
+        # with the ingress address (libvirt_network).
+        network:
+          name: mbsample
+          bridge: virbr-mbsample
+          netmask: 255.255.255.0
+          dhcp_start: 10.78.0.100
+          dhcp_end: 10.78.0.199
+        pool:
+          name: mbsample
+          path: /var/lib/libvirt/images/mbsample
+        # Per node. Budget for this environment: 12 vCPU and 36 GiB in total.
+        # 12 GiB, not 16: measured on the workstation, guests used 4 to 5 GiB
+        # each and kept the rest as page cache the host could not reclaim,
+        # leaving the host under 5 GiB available (kernel 7.2 freezes under
+        # memory pressure). Kubernetes sees 7.5 to 9.5 GiB in use per node,
+        # so not below 12.
+        node:
+          vcpus: 4
+          memory_mib: 12288
+          root_disk_gib: 40
+          data_disk_gib: 100
+          # Container images (RKE2's containerd), off the root disk that
+          # holds etcd: a node held 13 to 17 GiB of them after one day. Thin
+          # qcow2 like the others: the workstation
+          # pays for what the images use, not for the size.
+          images_disk_gib: 60
+        # Fixed MACs, so each node gets its address by DHCP reservation.
+        macs:
+          mbsample-node-1: "52:54:00:4d:53:11"
+          mbsample-node-2: "52:54:00:4d:53:12"
+          mbsample-node-3: "52:54:00:4d:53:13"
+        # The backup store (Garage) on a VM of its own, outside
+        # the cluster: the host mbsample-backup-store
+        # below. Its own pool and a root disk copied from the base image, not
+        # backed by it, so neither `mainbus down` nor `mainbus purge` touches it.
+        # Its address is a DHCP reservation outside the DHCP range, by this
+        # MAC, in the network's definition (libvirt_network) and added live
+        # by backup_store_vm. Garage gets the data disk (thin qcow2) and
+        # stores 45 GiB of it at most.
+        backup_store:
+          vcpus: 2
+          memory_mib: 4096
+          data_disk_gib: 50
+          mac: "52:54:00:4d:53:05"
+          pool:
+            name: mbsample-backup-store
+            path: /var/lib/libvirt/images/mbsample-backup-store
+      # <<< libvirt <<<
+
+  children:
+    # The workstation: Ansible's controller and, locally, the hypervisor.
+    hypervisor:
+      hosts:
+        localhost:
+    # Each node is a server (control plane and etcd) and also runs workloads.
+    mainbus_nodes:
+      vars:
+        # Root with a per-environment key generated on first run. Acceptable
+        # for the local lab only; real environments use a named admin user and
+        # OpenBao-signed SSH certificates (ADR-0007).
+        ansible_user: root
+      hosts:
+        mbsample-node-1:
+          ansible_host: 10.78.0.11
+        mbsample-node-2:
+          ansible_host: 10.78.0.12
+        mbsample-node-3:
+          ansible_host: 10.78.0.13
+    rke2_servers:
+      children:
+        mainbus_nodes:
+    # The backup store, outside the cluster (libvirt.backup_store
+    # above). An environment whose backups go to an outside provider has no
+    # host here.
+    backup_store:
+      vars:
+        ansible_user: root
+      hosts:
+        mbsample-backup-store:
+          ansible_host: 10.78.0.5

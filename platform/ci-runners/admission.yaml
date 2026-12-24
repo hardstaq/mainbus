@@ -1,0 +1,119 @@
+---
+# What a Job in mainbus-ci may be (README.md, "The spawner's credential"):
+# the job pod the spawner renders (rust/src/ci/pod.rs, job-pod.yaml), and
+# nothing wider. The spawner's Role may create Jobs, and a Job's pod may
+# mount any Secret of the namespace, the account mainbus-ci's password
+# (runner-spawner-forgejo) among them; Pod Security baseline alone would
+# also let it keep the node's user namespace. So whoever holds the
+# spawner's ServiceAccount token, a Job is refused unless:
+# - it is named ci-<16 hex> and its pod is labelled ci-job (so the job pods'
+#   NetworkPolicies, and only those, apply to it);
+# - its pod has a user namespace of its own (hostUsers: false), no
+#   ServiceAccount token, the ServiceAccount default (no rights) and the
+#   class mainbus-customer;
+# - every container runs the job image or the release's rootless BuildKit,
+#   and takes nothing from a Secret through its environment;
+# - SELinux options on the pod alone: exactly the type container_engine_t
+#   and a level s0:cA,cB of two categories c0 to c1023, no user and no
+#   role; no container has any (ADR-0042).
+#   Pod Security baseline would also let a Job pick the
+#   type container_t, container_init_t or container_kvm_t, or any user and
+#   role; spc_t is unconfined. That A and B differ is not checked: whoever
+#   could choose a level could as well choose another job's, which no
+#   policy can tell from a fresh one;
+# - its volumes are emptyDirs, the ConfigMaps runner-config and
+#   buildkit-subid, and the Secrets of its own name (its runner's token),
+#   runner-cache, and of ci-runners-tls the ca.crt alone: its key is a
+#   certificate for Forgejo's name (platform/forgejo/certificate/
+#   ci-runners.yaml), which no pod here may mount.
+# Built into Kubernetes (ValidatingAdmissionPolicy, GA since v1.30); every
+# Job of the namespace, whoever creates it: only the spawner does.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-ci-jobs
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [batch]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [jobs]
+  variables:
+    - name: pod
+      expression: object.spec.template.spec
+    - name: containers
+      expression: >-
+        variables.pod.containers
+        + (has(variables.pod.initContainers) ? variables.pod.initContainers : [])
+    - name: labels
+      expression: >-
+        has(object.spec.template.metadata) && has(object.spec.template.metadata.labels)
+        ? object.spec.template.metadata.labels : {}
+    # The spawner's arguments (deployment.yaml): the job image through the
+    # same Flux variable, BuildKit the same pin. mainbus test checks both.
+    - name: images
+      expression: >-
+        ['${ci_job_image}',
+         'docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be']
+  validations:
+    - expression: >-
+        object.metadata.name.matches('^ci-[0-9a-f]{16}$')
+        && 'app.kubernetes.io/name' in variables.labels
+        && variables.labels['app.kubernetes.io/name'] == 'ci-job'
+      message: A Job in mainbus-ci is a CI job named ci-<16 hex>, its pod labelled app.kubernetes.io/name=ci-job.
+    - expression: >-
+        has(variables.pod.hostUsers) && variables.pod.hostUsers == false
+        && has(variables.pod.automountServiceAccountToken) && variables.pod.automountServiceAccountToken == false
+        && (!has(variables.pod.serviceAccountName) || variables.pod.serviceAccountName == 'default')
+        && has(variables.pod.priorityClassName) && variables.pod.priorityClassName == 'mainbus-customer'
+      message: >-
+        A CI job's pod has a user namespace of its own (hostUsers false), no ServiceAccount token, the
+        ServiceAccount default and the class mainbus-customer.
+    - expression: >-
+        variables.containers.all(c, c.image in variables.images
+          && !has(c.envFrom) && (!has(c.env) || c.env.all(e, !has(e.valueFrom))))
+      message: >-
+        A CI job's containers run the job image or the release's rootless BuildKit, and take nothing
+        from a Secret or another object through their environment.
+    - expression: >-
+        has(variables.pod.securityContext) && has(variables.pod.securityContext.seLinuxOptions)
+        && has(variables.pod.securityContext.seLinuxOptions.type)
+        && variables.pod.securityContext.seLinuxOptions.type == 'container_engine_t'
+        && has(variables.pod.securityContext.seLinuxOptions.level)
+        && variables.pod.securityContext.seLinuxOptions.level.matches(
+          '^s0:c(0|[1-9][0-9]{0,2}|10[01][0-9]|102[0-3]),c(0|[1-9][0-9]{0,2}|10[01][0-9]|102[0-3])$')
+        && !has(variables.pod.securityContext.seLinuxOptions.user)
+        && !has(variables.pod.securityContext.seLinuxOptions.role)
+        && variables.containers.all(c, !has(c.securityContext) || !has(c.securityContext.seLinuxOptions))
+      message: >-
+        A CI job's pod has the SELinux type container_engine_t and a level s0:cA,cB (categories 0 to
+        1023), no user and no role; its containers have no SELinux options.
+    - expression: >-
+        !has(variables.pod.volumes) || variables.pod.volumes.all(v,
+          has(v.emptyDir)
+          || (has(v.configMap) && v.configMap.name in ['runner-config', 'buildkit-subid'])
+          || (has(v.secret) && has(v.secret.secretName)
+              && (v.secret.secretName == object.metadata.name || v.secret.secretName == 'runner-cache'
+                  || (v.secret.secretName == 'ci-runners-tls' && has(v.secret.items)
+                      && v.secret.items.all(i, i.key == 'ca.crt')))))
+      message: >-
+        A CI job's volumes are emptyDirs, the ConfigMaps runner-config and buildkit-subid, the Secrets
+        of its own name and runner-cache, and ci-runners-tls's ca.crt alone.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-ci-jobs
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  policyName: mainbus-ci-jobs
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: mainbus-ci

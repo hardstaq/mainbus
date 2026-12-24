@@ -1,0 +1,251 @@
+---
+# Invariant alerts (ADR-0024; https://docs.hardstaq.com/mainbus/alerts.html,
+# MainBusAuthentikInvariantChanged): a change to an operator
+# object of authentik that neither the operator nor a blueprint made becomes an
+# alert in Alertmanager, like every other alert. It should never fire; if
+# it does, the customer-admin RBAC failed.
+#
+# How, read in authentik 2026.8.4's source:
+# - Every create, update and delete made through an HTTP request is an
+#   Event model_created, model_updated or model_deleted, with
+#   context.model = {app, model_name, pk, name} and the acting user
+#   (authentik/events/middleware.py, AuditMiddleware; utils.py,
+#   model_to_dict). Membership changes are model_updated of the group (or
+#   of the user, when changed from the user's side): m2m_changed is logged
+#   for User and Group only. Blueprints apply in the worker, outside any
+#   request, so their changes make no event: "not made by a blueprint"
+#   needs no test here.
+# - A Notification Rule runs its bound policies on every event, with the
+#   event in request.context["event"] (authentik/events/tasks.py,
+#   event_trigger_handler), and sends one notification per user of its
+#   destination group, once with send_once.
+# - A webhook transport POSTs, as JSON, whatever its body mapping returns,
+#   after sanitize_item (authentik/events/models.py,
+#   NotificationTransport.send_webhook; utils.py, sanitize_item keeps
+#   lists of dicts and turns datetimes into ISO 8601). So the mapping
+#   returns Alertmanager's v2 body, a list of alerts, and the transport
+#   POSTs it to /api/v2/alerts with no bridge in between.
+#
+# Not seen by this rule (https://docs.hardstaq.com/mainbus/alerts.html): permissions added to a role
+# (Permission objects are excluded from events), the deletion of a user (which
+# can no longer be looked up when the policy runs, so the deletion is quiet:
+# the event of its creation or change fired when it was already gone), and a
+# membership added and removed again, the user kept, inside the worker's
+# latency at that moment (the event carries no request body, and the user
+# looks clean when it is read). That latency is not bounded: 1 to 3 s on a
+# warm idle worker in Docker (0.7 s missed and 1.16 s seen in the
+# verification), about 5 s for the first events after a worker starts, up to
+# 20 s measured under load, longer with a task backlog.
+version: 1
+metadata:
+  name: MainBus - authentik invariant alerts
+  labels:
+    blueprints.goauthentik.io/description: >-
+      Sends changes to authentik's operator objects not made by the operator to
+      Alertmanager. Managed in Git (platform/authentik/blueprints); changes
+      made in the UI are reverted.
+entries:
+  # Which events: model changes by anyone but the operator, to a mainbus-*
+  # group or authentik Admins, to a user that is the operator, holds a
+  # privileged group, holds a role other than customer-admin, or is a customer
+  # admin other than the actor itself (a customer admin may
+  # create users and cannot be stopped from putting them in a group of
+  # authentik's own or in customer-admins, so an operator has to see it), or to
+  # a brand, a flow, a blueprint or a role. One
+  # exception: a customer admin adding or
+  # removing a member of mainbus-vpn-users, the base group of every person.
+  # The role customer-admin holds add_user_to_group and remove_user_from_group
+  # on that group and no other right (blueprints/customer-groups.yaml), and
+  # AuditMiddleware records such a change as a model_updated event of the
+  # group, the same event as a rename, so the request tells them apart: the
+  # event's http_request is POST /api/v3/core/groups/<pk>/add_user/ or
+  # /remove_user/ on the group of the event, exactly, and the actor holds
+  # the role and is no superuser. Anything else, an actor that cannot be
+  # looked up included, still fires (rename, attributes, parents, delete, a
+  # patch of the member list, every change of mainbus-admins or
+  # mainbus-viewers).
+  - model: authentik_policies_expression.expressionpolicy
+    id: invariant-policy
+    identifiers:
+      name: mainbus-authentik-invariant-changed
+    attrs:
+      execution_logging: false
+      expression: |
+        # The operator (ADR-0024): the same usernames as the groups claim
+        # (blueprints/claims.yaml): akadmin and the environment's
+        # operator.usernames, substituted by Flux; make test checks they
+        # agree.
+        operators = {u for u in "${operator_usernames}".split(",") if u} | {"akadmin"}
+        # mainbus-* groups meant for the customer's people: a change to the
+        # group is still alerted, a change to one of its members is not.
+        customer_facing = {"mainbus-vpn-users"}
+        event = request.context.get("event")
+        if event is None or event.action not in ("model_created", "model_updated", "model_deleted"):
+            return False
+        if (event.user or {}).get("username") in operators:
+            return False
+        model = (event.context or {}).get("model") or {}
+        kind = (model.get("app"), model.get("model_name"))
+        if kind in {
+            ("authentik_brands", "brand"),
+            ("authentik_flows", "flow"),
+            ("authentik_blueprints", "blueprintinstance"),
+            ("authentik_rbac", "role"),
+        }:
+            return True
+        if kind == ("authentik_core", "group"):
+            name = str(model.get("name") or "")
+            # Whatever the group is called: a customer
+            # admin creates no group and changes none, so a group created,
+            # deleted or changed (its parents included: the event of a
+            # change of parents is the same model_updated as a rename) by
+            # anyone but the operator is an anomaly. Quiet only: the member
+            # changes below, of the groups the customer admin fills.
+            filled = name == "mainbus-vpn-users" or (
+                name.startswith("customer-") and name != "customer-admins"
+            )
+            if filled and event.action == "model_updated":
+                http = (event.context or {}).get("http_request")
+                http = http if isinstance(http, dict) else {}
+                # "/api/v3/core/groups/<pk>/add_user/", the pk dashed in the
+                # path and without dashes in the event's model.
+                parts = str(http.get("path") or "").split("/")
+                pk = str(model.get("pk") or "").replace("-", "")
+                actor = ak_user_by(pk=(event.user or {}).get("pk"))
+                if (
+                    http.get("method") == "POST"
+                    and len(parts) == 8
+                    and parts[:5] == ["", "api", "v3", "core", "groups"]
+                    and parts[6] in ("add_user", "remove_user")
+                    and parts[7] == ""
+                    and pk != ""
+                    and parts[5].replace("-", "") == pk
+                    and actor is not None
+                    and not actor.is_superuser
+                    and actor.all_roles().filter(name="customer-admin").exists()
+                ):
+                    return False
+            return True
+        if kind == ("authentik_core", "user"):
+            user = ak_user_by(pk=model.get("pk"))
+            if user is None:
+                # The worker reads the user as it stands when it handles the
+                # event, 1 to 3 seconds after the request on a warm idle
+                # worker in Docker, more when it is busy. A user created or
+                # changed and then deleted inside that window (a puppet that
+                # held a privileged group for under a second) is gone when
+                # the event is read and cannot be judged by what it held, so
+                # its creation or change fires. Its deletion, which every
+                # deleted user has, stays quiet.
+                return event.action != "model_deleted"
+            if user.username in operators or user.is_superuser:
+                return True
+            # The user as it stands when the event is read, the groups it
+            # counts as a member of included (all_groups: through parents).
+            groups = set(user.all_groups().values_list("name", flat=True))
+            if any(g.startswith("mainbus-") and g not in customer_facing for g in groups):
+                return True
+            # A role other than customer-admin: authentik Read-only (every
+            # view permission, the events with the mail bodies and their
+            # recovery links among them) and authentik Agent-Users are given
+            # by putting the user in a group of authentik's own, which the
+            # customer admin's right to create users cannot stop. Not the
+            # managed role authentik makes for a user that creates an API
+            # token (ak-managed-role--user-<pk>, the object permissions on
+            # its own token): nobody gave it, and scripts/
+            # authentik_customer_rights.py leaves it out too.
+            if (
+                user.all_roles()
+                .exclude(name="customer-admin")
+                .exclude(name__startswith="ak-managed-role--")
+                .exists()
+            ):
+                return True
+            # A customer admin that is not the actor itself: appointing a
+            # further one is the operator's (the settings page of a customer
+            # admin changes its own user and stays quiet).
+            if "customer-admins" in groups:
+                return str((event.user or {}).get("pk")) != str(user.pk)
+        return False
+  # The body: Alertmanager's POST /api/v2/alerts, one alert per event. Its
+  # labels make it unique (event), so two changes are two alerts. endsAt an
+  # hour later: an event has no end, so the alert resolves by itself then.
+  # It does not pass through Prometheus, so it carries the installation's
+  # labels itself, the same as Prometheus's externalLabels
+  # (platform/monitoring-metrics/helmrelease.yaml; https://docs.hardstaq.com/mainbus/alerts.html#customer-environment),
+  # substituted by Flux; the summary names it too.
+  - model: authentik_events.notificationwebhookmapping
+    id: alertmanager-body
+    identifiers:
+      name: mainbus-alertmanager-body
+    attrs:
+      expression: |
+        from datetime import timedelta
+
+        event = notification.event
+        model = (event.context or {}).get("model") or {}
+        actor = (event.user or {}).get("username") or "unknown"
+        kind = f"{model.get('app')}.{model.get('model_name')}"
+        verb = event.action.removeprefix("model_")
+        # The installation (environment.yml's name and stage), from Flux.
+        environment, stage = "${mainbus_environment}", "${mainbus_stage}"
+        return [{
+            "labels": {
+                "alertname": "MainBusAuthentikInvariantChanged",
+                "severity": "critical",
+                "audience": "operator",
+                "namespace": "mainbus-authentik",
+                "source": "authentik",
+                "action": event.action,
+                "object_kind": kind,
+                "object": str(model.get("name") or model.get("pk")),
+                "actor": actor,
+                "event": event.pk.hex,
+                "mainbus_environment": environment,
+                "mainbus_stage": stage,
+            },
+            "annotations": {
+                "summary": (
+                    f"{actor} {verb} {kind} {model.get('name')!s} in authentik of {environment},"
+                    " an operator object."
+                ),
+                "runbook_url": (
+                    "https://docs.hardstaq.com/mainbus/alerts.html#mainbusauthentikinvariantchanged"
+                ),
+            },
+            "startsAt": event.created,
+            "endsAt": event.created + timedelta(hours=1),
+        }]
+  - model: authentik_events.notificationtransport
+    id: alertmanager
+    identifiers:
+      name: mainbus-alertmanager
+    attrs:
+      mode: webhook
+      # Alertmanager in monitoring (platform/monitoring-metrics); plain HTTP inside
+      # the cluster, no authentication, as Prometheus sends.
+      webhook_url: http://monitoring-alertmanager.mainbus-monitoring.svc:9093/api/v2/alerts
+      webhook_mapping_body: !KeyOf alertmanager-body
+      # One POST per event, not one per member of the destination group.
+      send_once: true
+  - model: authentik_events.notificationrule
+    id: invariant-rule
+    identifiers:
+      name: mainbus-authentik-invariant-changed
+    attrs:
+      transports:
+        - !KeyOf alertmanager
+      severity: alert
+      # A notification needs a destination user; authentik Admins always
+      # holds akadmin. With send_once, one POST whatever the group holds.
+      destination_group: !Find [authentik_core.group, [name, authentik Admins]]
+  - model: authentik_policies.policybinding
+    state: present
+    identifiers:
+      policy: !KeyOf invariant-policy
+      target: !KeyOf invariant-rule
+      order: 0
+    attrs:
+      enabled: true
+      negate: false
+      timeout: 30

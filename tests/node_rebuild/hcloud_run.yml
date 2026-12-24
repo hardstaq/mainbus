@@ -1,0 +1,272 @@
+---
+# mainbus rebuild on Hetzner Cloud (ADR-0038, "Rebuild in place"):
+# playbooks/rebuild.yml's own plays, taken from it at run time (no
+# copy to drift): its preflight with the groups the stub can answer (the
+# environment and hcloud of the ones it names), node_rebuild with its seam
+# tasks/hcloud.yml, then the play that creates the machine again (on
+# hcloud, hcloud_nodes with hcloud_nodes_rebuild). Against the stub Hetzner
+# API (tests/hcloud_stub, as a process), the stub ssh of tests/hcloud_nodes
+# and a stub kubectl. Left out: 00-hypervisor.yml (the workstation and the
+# secrets) and the plays from "Prepare the node" on, which connect to the
+# node and are the same on both providers; the way back (tasks/back.yml) is
+# tests/node_rebuild/stub_run.yml's. The environment is a copy of
+# hcloud-sample's, its mainbus reserve and its nodes' first run done first as
+# in tests/hcloud_nodes (its run.yml runs each playbook). In order:
+# - no snapshot for the node: refused by the preflight, before any call
+#   to the cluster and with no write, naming mainbus node-image;
+# - the node holds the VPN Floating IP and no other server runs: refused,
+#   nothing changed in Hetzner or the cluster;
+# - a new environment key the project's SSH key is not (the rescue system
+#   would refuse it): refused the same way, naming mainbus reserve;
+# - mainbus up while a server carries mainbus rebuild's mark: refused, naming
+#   mainbus rebuild, no write;
+# - the rebuild of mainbus-node-2, which holds the VPN Floating IP: the
+#   cluster's steps as on libvirt, the server powered off before its etcd
+#   member goes, the Floating IP assigned once to the peer (no keepalived
+#   in the stub moves it), the mark, then in place: the seed Volume, rescue,
+#   the seed and the format, Hetzner's rebuild action from the snapshot,
+#   the new system's SSH, the seed deleted, the labels back; the same
+#   server id, Primary IP and private IP, no server created or deleted;
+# - a second mainbus up writes nothing;
+# - a mainbus rebuild that stopped after the mark (enabling rescue failed),
+#   with the VPN address moved onto the node during its drain (read again
+#   at the power off, and moved to the peer): the server off and marked,
+#   its disk the old one; the next mainbus rebuild finishes it, with the node
+#   already out of the cluster;
+# - the server gone (deleted by hand): created again on its Primary IP,
+#   with its data and images Volumes, and no rebuild action.
+# Run by mainbus test; the tokens are throwaways, and no run prints them.
+- name: Make rebuild on the stub API
+  hosts: localhost
+  gather_facts: false
+  vars:
+    repo: "{{ playbook_dir | dirname | dirname }}"
+    nodes_dir: "{{ nodes_tmp.path }}"
+    env: hcloud-sample
+    env_dir: "{{ nodes_dir }}/environments/{{ env }}"
+    known_hosts: "{{ env_dir }}/.secrets/known_hosts"
+    nodes: [mainbus-node-1, mainbus-node-2, mainbus-node-3]
+    node: mainbus-node-2
+    os_id: "{{ mainbus_hcloud_os_labels['mainbus/os'] }}"
+    kube_dir: "{{ nodes_dir }}/kube"
+    kube_calls: "{{ kube_dir }}/calls"
+    # rebuild.yml's plays for the stub, written by the task below.
+    rebuild_play: "{{ nodes_dir }}/rebuild.yml"
+    # What they are given besides run.yml's: the node, the stub kubectl,
+    # short waits.
+    rebuild_extra:
+      mainbus_rebuild_node: "{{ node }}"
+      node_rebuild_kubectl: "{{ kube_dir }}/kubectl"
+      node_rebuild_hcloud_endpoint: "{{ stub.url }}"
+      node_rebuild_poll_delay: 0
+      node_rebuild_read_retries: 1
+      node_rebuild_longhorn_retries: 2
+      node_rebuild_release_retries: 2
+      node_rebuild_vpn_retries: 1
+      node_rebuild_vpn_delay: 0
+    # Every kubectl call that changes the cluster.
+    kube_writes: ^(-n [a-z-]+ )?(cordon|drain|patch|delete|rollout restart) |etcdctl .* member remove
+    ready: {conditions: [{type: Ready, status: "True"}]}
+    at: "2026-11-17T10:00:00Z"
+    cluster:
+      nodes:
+        items:
+          - {metadata: {name: mainbus-node-1}, spec: {}, status: "{{ ready }}"}
+          - {metadata: {name: mainbus-node-2}, spec: {}, status: "{{ ready }}"}
+          - {metadata: {name: mainbus-node-3}, spec: {}, status: "{{ ready }}"}
+      members:
+        members:
+          - {ID: 1, name: mainbus-node-1-443f4696, clientURLs: ["https://10.0.1.11:2379"]}
+          - {ID: 3735928559, name: mainbus-node-2-e458e28b, clientURLs: ["https://10.0.1.12:2379"]}
+          - {ID: 3, name: mainbus-node-3-0b0d6851, clientURLs: ["https://10.0.1.13:2379"]}
+      health:
+        - {endpoint: "https://10.0.1.11:2379", health: true}
+        - {endpoint: "https://10.0.1.12:2379", health: true}
+        - {endpoint: "https://10.0.1.13:2379", health: true}
+      # One volume with a replica on the node and one on each other node.
+      longhorn:
+        items:
+          - {kind: Volume, metadata: {namespace: longhorn-system, name: pvc-a},
+             spec: {numberOfReplicas: 2, nodeID: mainbus-node-1},
+             status: {robustness: healthy, state: attached, currentNodeID: mainbus-node-1}}
+          - {kind: Replica, metadata: {name: pvc-a-r-1},
+             spec: {volumeName: pvc-a, nodeID: mainbus-node-1, healthyAt: "{{ at }}", failedAt: ""}}
+          - {kind: Replica, metadata: {name: pvc-a-r-2},
+             spec: {volumeName: pvc-a, nodeID: mainbus-node-2, healthyAt: "{{ at }}", failedAt: ""}}
+          - {kind: Replica, metadata: {name: pvc-a-r-3},
+             spec: {volumeName: pvc-a, nodeID: mainbus-node-3, healthyAt: "{{ at }}", failedAt: ""}}
+      lhnode:
+        metadata: {name: mainbus-node-2}
+        spec: {allowScheduling: true}
+        status: {conditions: [{type: Ready, status: "True"}]}
+      lhnode-gone:
+        metadata: {name: mainbus-node-2}
+        spec: {allowScheduling: false}
+        status: {conditions: [{type: Ready, status: "False", reason: KubernetesNodeGone}]}
+      workloads: {items: []}
+  tasks:
+    - name: Create the test directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-rebuild-hcloud-test-
+      register: nodes_tmp
+
+    - name: The environment's inventory directory, the stub ssh's and the stub kubectl's
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - "{{ env_dir }}/inventory"
+        - "{{ nodes_dir }}/ssh"
+        - "{{ kube_dir }}"
+
+    - name: The sample's environment.yml
+      ansible.builtin.copy:
+        src: "{{ repo }}/examples/environments/{{ env }}/inventory/environment.yml"
+        dest: "{{ env_dir }}/inventory/environment.yml"
+        mode: "0644"
+
+    - name: The releases
+      ansible.builtin.file:
+        src: "{{ repo }}/releases"
+        dest: "{{ nodes_dir }}/releases"
+        state: link
+
+    # The preflight import as rebuild.yml has it, its groups narrowed to
+    # those the stub answers: dropping hcloud there, or hcloud_nodes_rebuild,
+    # lets the case without a snapshot reach the cluster, which it asserts
+    # never happens. The two plays as they are, the libvirt task included:
+    # its when keeps it off on Hetzner Cloud.
+    - name: Take rebuild.yml's preflight and its two plays that differ by provider
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - |
+            import sys, yaml
+            src, dest = sys.argv[1:]
+            names = ["Preflight", "Evacuate the node and remove it", "Create the node's machine again"]
+            plays = [p for p in yaml.safe_load(open(src)) if p.get("name") in names]
+            assert [p["name"] for p in plays] == names, [p.get("name") for p in plays]
+            pre = plays[0]
+            assert pre.get("ansible.builtin.import_playbook") == "preflight.yml", pre
+            pre["ansible.builtin.import_playbook"] = src.rsplit("/", 1)[0] + "/preflight.yml"
+            pre["vars"]["preflight_checks"] = [c for c in pre["vars"]["preflight_checks"]
+                                               if c in ("environment", "hcloud")]
+            yaml.safe_dump(plays, open(dest, "w"), sort_keys=False)
+          - "{{ repo }}/ansible/playbooks/rebuild.yml"
+          - "{{ rebuild_play }}"
+      changed_when: true
+
+    - name: The stub kubectl's answers
+      ansible.builtin.copy:
+        dest: "{{ kube_dir }}/{{ item.key }}.json"
+        content: "{{ item.value | to_json }}"
+        mode: "0644"
+      loop: "{{ cluster | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    # Answers from the files above and logs every call, each with how many
+    # requests the stub API had seen by then, so the test orders the
+    # cluster's steps against Hetzner's.
+    - name: The stub kubectl
+      ansible.builtin.copy:
+        dest: "{{ kube_dir }}/kubectl"
+        mode: "0755"
+        content: |
+          #!{{ ansible_playbook_python }}
+          import json, os, sys, urllib.request
+          d = {{ kube_dir | to_json }}
+          args = " ".join(sys.argv[1:])
+          with urllib.request.urlopen(os.environ["STUB_CONTROL"] + "/log?since=0", timeout=10) as r:
+              seen = json.load(r)["length"]
+          with open(os.path.join(d, "calls"), "a") as f:
+              f.write(f"{seen} {args}\n")
+          def show(name):
+              print(open(os.path.join(d, name + ".json")).read())
+          gone = os.path.exists(os.path.join(d, "node-deleted"))
+          lh_gone = os.path.exists(os.path.join(d, "lhnode-deleted"))
+          if args == "get nodes -o json":
+              show("nodes")
+          elif "etcdctl" in args and "member list" in args:
+              show("members")
+          elif "etcdctl" in args and "endpoint health" in args:
+              show("health")
+          elif args.startswith("get crd volumes.longhorn.io"):
+              print("customresourcedefinition.apiextensions.k8s.io/volumes.longhorn.io")
+          elif args.endswith("get volumes.longhorn.io,replicas.longhorn.io -o json"):
+              show("longhorn")
+          elif "get engines.longhorn.io" in args:
+              print('{"items": []}')
+          elif "get nodes.longhorn.io" in args:
+              if not lh_gone:
+                  show("lhnode-gone" if gone else "lhnode")
+          elif "delete nodes.longhorn.io" in args:
+              open(os.path.join(d, "lhnode-deleted"), "w").close()
+          elif args.startswith("get pods,replicasets,deployments,statefulsets,persistentvolumeclaims"):
+              show("workloads")
+          elif args.startswith("delete node "):
+              open(os.path.join(d, "node-deleted"), "w").close()
+          elif "etcdctl" in args and "member remove" in args:
+              print("Member removed")
+          elif args.split()[0] in ("cordon", "drain") or " patch " in f" {args} " or " delete " in f" {args} ":
+              # A case's request to the stub API during the drain, once (a
+              # keepalived that moves the VPN address meanwhile).
+              hook = os.path.join(d, "on-drain")
+              if args.startswith("drain ") and os.path.exists(hook):
+                  req = json.load(open(hook))
+                  os.remove(hook)
+                  urllib.request.urlopen(urllib.request.Request(
+                      req["url"], data=json.dumps(req["body"]).encode(), method="POST",
+                      headers={"Authorization": "Bearer " + req["token"], "Content-Type": "application/json"}),
+                      timeout=10).close()
+              print("ok")
+          else:
+              print(f"unexpected kubectl {args}", file=sys.stderr)
+              sys.exit(2)
+
+    - name: Two throwaway tokens, the project's Write and Read
+      ansible.builtin.set_fact:
+        write_token: "{{ lookup('ansible.builtin.password', '/dev/null', chars=token_chars, length=64) }}"
+        read_token: "{{ lookup('ansible.builtin.password', '/dev/null', chars=token_chars, length=64) }}"
+      vars:
+        token_chars: [ascii_letters, digits]
+
+    - name: Start the stub API
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ repo }}/tests/hcloud_stub/serve.py", "{{ nodes_dir }}/stub.json"]
+      environment:
+        STUB_TOKEN: "{{ write_token }}"
+        STUB_READ_TOKEN: "{{ read_token }}"
+        STUB_LIFETIME: "900"
+      async: 900
+      poll: 0
+      changed_when: false
+
+    - name: Wait for the stub API
+      ansible.builtin.wait_for:
+        path: "{{ nodes_dir }}/stub.json"
+        timeout: 30
+
+    - name: Where the stub API answers
+      ansible.builtin.set_fact:
+        stub: "{{ lookup('ansible.builtin.file', nodes_dir ~ '/stub.json') | from_json }}"
+
+    - name: The cases
+      block:
+        - name: The cases
+          ansible.builtin.include_tasks: hcloud_cases.yml
+      always:
+        - name: Stop the stub API
+          ansible.builtin.uri:
+            url: "{{ stub.control }}/quit"
+            method: POST
+            body_format: json
+            body: {}
+
+        - name: Remove the test directory
+          ansible.builtin.file:
+            path: "{{ nodes_dir }}"
+            state: absent

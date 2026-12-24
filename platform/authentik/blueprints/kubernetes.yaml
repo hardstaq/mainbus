@@ -1,0 +1,217 @@
+---
+# Cluster access through authentik (ADR-0017, platform/cluster-access/README.md):
+# the two OIDC applications of the command line, whose tokens the Kubernetes
+# API server accepts. Both are public clients, since every user's laptop
+# holds them:
+#
+# - "kubernetes", kubelogin's (https://docs.hardstaq.com/mainbus/cluster-access.html): the authorization
+#   code with PKCE (kubelogin sends an S256 challenge by default, authentik
+#   verifies it) at kubelogin's two loopback redirect URIs, and a refresh
+#   token (offline_access) so kubelogin renews the ID token by itself. Its
+#   code only ever reaches a loopback port of the machine that opened the
+#   browser, so nobody can start a sign-in elsewhere and collect it.
+# - "kubernetes-device", mainbus kubeconfig's: the
+#   device code grant (RFC 8628) and nothing else, and no refresh token (no
+#   offline_access mapping), so a device code yields one ID token of 24
+#   hours (ADR-0017). Apart from kubelogin's
+#   because anyone can start a device code, on any machine, and hand it to a
+#   signed-in person as a link: what such a code can yield must be capped,
+#   and kubelogin's 30-day refresh token is not.
+#
+# Both authorize through mainbus-cluster-authorization, a flow with its own
+# consent stage in mode always_require: every sign-in of either client shows
+# the warning and waits for the click, never remembered (authentik's default
+# consent stage remembers a consent for 4 weeks, and the implicit consent
+# flow asks nothing). Without it a signed-in person who opens a device code
+# link (https://auth.<domain>/device?code=...) hands the token to whoever
+# started the code, without a single click.
+#
+# The cluster UI is a separate client with its own blueprint (headlamp.yaml):
+# authentik has one client type and one client ID per provider, and the UI is
+# a confidential client. Every client uses the same subject (sub_mode) and
+# claims, so a person is the same Kubernetes user either way.
+#
+# The issuer is https://auth.<domain>/application/o/<slug>/ (issuer_mode
+# per_provider, the application's slug). If a slug or a client ID changes,
+# change cluster_access_oidc_clients (ansible/roles/cluster_access) too;
+# make test checks they match.
+version: 1
+metadata:
+  name: MainBus - Kubernetes
+  labels:
+    blueprints.goauthentik.io/description: >-
+      OIDC providers and applications for the Kubernetes API (kubelogin and
+      mainbus kubeconfig) and their consent flow. Managed in Git
+      (platform/authentik/blueprints); changes made in the UI are reverted.
+entries:
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: Default - Provider invalidation flow
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: System - OAuth2 Provider - Scopes
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: MainBus - Claims
+      required: true
+
+  # The authorization flow of both clients. authentik 2026.11.0 shows the
+  # flow's title above the consent stage (%(user)s: the signed-in person)
+  # and the stage's own line below it, "You're about to sign into
+  # <application>."; the stage has no text of its own. always_require: the
+  # stage stores no consent, so it asks every time (stages/consent/stage.py,
+  # should_always_prompt). A device code is finished only after this flow
+  # (providers/oauth2/views/device_init.py appends the finish stage to it),
+  # so mainbus kubeconfig polls authorization_pending until the click.
+  - model: authentik_flows.flow
+    id: authorization-flow
+    state: present
+    identifiers:
+      slug: mainbus-cluster-authorization
+    attrs:
+      name: MainBus cluster access authorization
+      title: >-
+        %(user)s, you are authorizing a device or command line to act as you
+        in Kubernetes. Approve only if you started it yourself, on your own
+        device. If someone sent you this link, do not continue.
+      designation: authorization
+      authentication: require_authenticated
+  - model: authentik_stages_consent.consentstage
+    id: consent-stage
+    state: present
+    identifiers:
+      name: mainbus-cluster-consent
+    attrs:
+      mode: always_require
+  - model: authentik_flows.flowstagebinding
+    state: present
+    identifiers:
+      order: 0
+      stage: !KeyOf consent-stage
+      target: !KeyOf authorization-flow
+
+  - model: authentik_providers_oauth2.oauth2provider
+    id: kubernetes-provider
+    state: present
+    identifiers:
+      name: kubernetes
+    attrs:
+      authorization_flow: !KeyOf authorization-flow
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      client_type: public
+      client_id: kubernetes
+      # authentik 2026.8 allows only the grants listed here (a provider created
+      # without them accepts none): kubelogin's two. The device code grant is
+      # kubernetes-device's alone (below), so no device code ever yields this
+      # provider's refresh token.
+      grant_types:
+        - authorization_code
+        - refresh_token
+      # The ID token's exp is the access token's (authentik 2026.11.0,
+      # IDToken.new: token.expires, which the token view sets to now +
+      # access_token_validity, for every grant). 24 hours: kubelogin
+      # refreshes with its refresh token (30 days) once a day instead of
+      # every hour, so a group change reaches a kubelogin session at its
+      # next refresh, at most 24 hours later.
+      access_token_validity: hours=24
+      refresh_token_validity: days=30
+      # How long an authorization code may wait to be used; kubelogin's is
+      # used at once, with PKCE, whatever this says.
+      access_code_validity: minutes=10
+      # kubelogin listens on 127.0.0.1:8000, or 18000 if 8000 is taken, and
+      # redirects to http://localhost:<port> (oauth2cli, kubelogin v1.36.4).
+      redirect_uris:
+        - matching_mode: strict
+          url: http://localhost:8000
+          redirect_uri_type: authorization
+        - matching_mode: strict
+          url: http://localhost:18000
+          redirect_uri_type: authorization
+      # Stated, not left to the defaults: the API server's username is "oidc:"
+      # plus sub, and its issuer is this application's URL.
+      sub_mode: hashed_user_id
+      issuer_mode: per_provider
+      include_claims_in_id_token: true
+      signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+      # profile carries "groups", which the API server maps to oidc:<group>;
+      # offline_access gives kubelogin a refresh token.
+      property_mappings:
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+        # MainBus's profile scope (claims.yaml): the groups claim carries
+        # privileged mainbus-* groups only for the operator (ADR-0024).
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "MainBus: OpenID 'profile'"]]
+        # yamllint disable-line rule:line-length
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-offline_access]]
+
+  # Hidden from "My applications": there is nothing to open in a browser.
+  - model: authentik_core.application
+    state: present
+    identifiers:
+      slug: kubernetes
+    attrs:
+      name: Kubernetes API
+      group: Tools
+      meta_icon: fa://fa-terminal
+      provider: !KeyOf kubernetes-provider
+      meta_description: Command-line sign-in to the cluster (kubelogin)
+      meta_hide: true
+      policy_engine_mode: any
+
+  # mainbus kubeconfig's client (cli/src/targets/kubeconfig.rs, CLIENT_ID;
+  # the MainBus UI's /kubectl/cluster names it for --domain).
+  - model: authentik_providers_oauth2.oauth2provider
+    id: kubernetes-device-provider
+    state: present
+    identifiers:
+      name: kubernetes-device
+    attrs:
+      authorization_flow: !KeyOf authorization-flow
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      client_type: public
+      client_id: kubernetes-device
+      # The device code grant only: no authorization code (and no redirect
+      # URI), no refresh token. authentik 2026.11.0 serves the grant only to a
+      # provider that lists it (providers/oauth2/views/device_backchannel.py)
+      # and only with the brand's device code flow (device-code.yaml).
+      grant_types:
+        - urn:ietf:params:oauth:grant-type:device_code
+      # Required by the serializer, empty: nothing is ever redirected.
+      redirect_uris: []
+      # The ID token mainbus kubeconfig writes: 24 hours, never refreshed.
+      access_token_validity: hours=24
+      # How long a device code may wait to be used (its expires_in,
+      # device_backchannel.py). authentik's default, a minute, is too short
+      # to sign in on a phone.
+      access_code_validity: minutes=10
+      sub_mode: hashed_user_id
+      issuer_mode: per_provider
+      include_claims_in_id_token: true
+      signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+      # kubernetes' scopes without offline_access. authentik keeps only the
+      # requested scopes this list has (device_backchannel.py), so a device
+      # code asked for with offline_access still yields no refresh token.
+      property_mappings:
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+        # MainBus's profile scope (claims.yaml): the groups claim carries
+        # privileged mainbus-* groups only for the operator (ADR-0024).
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "MainBus: OpenID 'profile'"]]
+
+  - model: authentik_core.application
+    state: present
+    identifiers:
+      slug: kubernetes-device
+    attrs:
+      name: Kubernetes API (device code)
+      group: Tools
+      meta_icon: fa://fa-terminal
+      provider: !KeyOf kubernetes-device-provider
+      meta_description: Command-line sign-in to the cluster from any browser (mainbus kubeconfig)
+      meta_hide: true
+      policy_engine_mode: any

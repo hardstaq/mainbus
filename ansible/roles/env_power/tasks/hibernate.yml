@@ -1,0 +1,82 @@
+---
+# Before `stop` powers the VMs off: hibernate the platform database, so PostgreSQL shuts
+# down cleanly (a checkpoint, "database system is shut down") instead of
+# being cut off and running crash recovery at the next boot. CloudNativePG's
+# declarative hibernation: the annotation cnpg.io/hibernation=on makes the
+# operator shut every instance down and delete its pod; the volumes stay,
+# and `start` removes the annotation (tasks/wake.yml). Nothing here fails the
+# run: whatever happens, the VMs are shut down next, with a warning when the
+# database could not be hibernated.
+
+- name: Check that the API answers through the VIP
+  ansible.builtin.command:
+    cmd: "{{ env_power_kubectl }} --request-timeout=10s get --raw /readyz"
+  register: env_power_stop_api
+  changed_when: false
+  failed_when: false
+
+- name: Warn that PostgreSQL will be powered off running
+  when: env_power_stop_api.rc != 0
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: the API does not answer through the VIP
+      ({{ env_power_stop_api.stderr | default('') | trim | truncate(200) }}). The platform database is NOT
+      hibernated: PostgreSQL is powered off running and runs crash recovery
+      at the next start. Shutting the VMs down anyway.
+
+- name: Hibernate the platform database
+  when: env_power_stop_api.rc == 0
+  block:
+    - name: Read the platform database's Cluster
+      ansible.builtin.command:
+        cmd: >-
+          {{ env_power_kubectl }} --request-timeout=30s -n {{ env_power_cnpg_namespace }}
+          get clusters.postgresql.cnpg.io {{ env_power_cnpg_name }} --ignore-not-found -o json
+      register: env_power_cnpg_cmd
+      changed_when: false
+      failed_when: false
+
+    - name: Say there is nothing to hibernate
+      when: not (env_power_cnpg_present | bool)
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: {{ env_power_cnpg_ref }} could not be read or does not
+          exist ({{ env_power_cnpg_cmd.stderr | default('') | trim | truncate(200) }}); nothing is
+          hibernated.
+
+    - name: Set cnpg.io/hibernation=on
+      when: env_power_cnpg_present | bool
+      ansible.builtin.command:
+        cmd: >-
+          {{ env_power_kubectl }} --request-timeout=30s -n {{ env_power_cnpg_namespace }}
+          annotate clusters.postgresql.cnpg.io {{ env_power_cnpg_name }} cnpg.io/hibernation=on
+          --overwrite --field-manager={{ env_power_field_manager }}
+      register: env_power_hibernate
+      changed_when: not env_power_cnpg_hibernated
+      failed_when: false
+
+    - name: Wait until every PostgreSQL instance pod is gone
+      when: env_power_hibernate.rc | default(1) == 0
+      ansible.builtin.command:
+        cmd: >-
+          {{ env_power_kubectl }} --request-timeout=10s -n {{ env_power_cnpg_namespace }}
+          get pods -l cnpg.io/cluster={{ env_power_cnpg_name }},cnpg.io/podRole=instance -o name
+      register: env_power_instances
+      until: env_power_instances.rc == 0 and env_power_instances.stdout | trim == ''
+      retries: "{{ (env_power_hibernate_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      changed_when: false
+      failed_when: false
+
+    - name: Say how hibernation went
+      when: env_power_cnpg_present | bool
+      ansible.builtin.debug:
+        msg: >-
+          {{ (env_power_cnpg_ref ~ ' hibernated: PostgreSQL shut down cleanly, its volumes stay. '
+              ~ '`mainbus start` wakes it.')
+             if env_power_hibernate.rc | default(1) == 0 and env_power_instances.rc | default(1) == 0
+                and env_power_instances.stdout | default('x') | trim == '' else
+             ('WARNING: ' ~ env_power_cnpg_ref ~ ' did not hibernate within '
+              ~ env_power_hibernate_timeout ~ ' s ('
+              ~ (env_power_hibernate.stderr | default('') ~ ' ' ~ env_power_instances.stdout | default('')) | trim
+              ~ '). Shutting the VMs down anyway; PostgreSQL may run crash recovery at the next start.') }}

@@ -1,0 +1,24 @@
+---
+# hcloud_nodes_state absent: the node's server and its Volumes deleted, only
+# those the judgement found with this environment's labels (it refuses the
+# run otherwise). The Primary IP is mainbus reserve's and stays (auto_delete
+# false), so the node comes back on the same address; the Volume's module
+# detaches before it deletes.
+- name: Delete the server {{ hcloud_nodes_node }}
+  hetzner.hcloud.server:
+    name: "{{ hcloud_nodes_node }}"
+    state: absent
+  when: hcloud_nodes_actions[hcloud_nodes_node] == 'delete'
+
+- name: Delete the Volumes of {{ hcloud_nodes_node }}
+  hetzner.hcloud.volume:
+    name: "{{ hcloud_nodes_node }}-{{ item }}"
+    state: absent
+  loop: "{{ hcloud_nodes_volume_kinds }}"
+  when: hcloud_nodes_found.volumes[hcloud_nodes_node ~ '-' ~ item] is not none
+
+- name: Forget the host key of {{ hcloud_nodes_node }}
+  ansible.builtin.known_hosts:
+    path: "{{ mainbus_known_hosts }}"
+    name: "{{ hcloud_nodes_public_ip }}"
+    state: absent

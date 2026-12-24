@@ -1,0 +1,279 @@
+---
+# A sample environment on Hetzner Cloud (ADR-0038), for mainbus test only: it
+# renders and validates what an hcloud environment gets (the provider
+# switch, the Flux variables, clusters/hcloud-sample), so a change to the
+# shared code is checked against both providers. Nothing creates it and no
+# mainbus command but mainbus test reads it. A real one starts
+# as a copy of this file and its provider.yml comes from mainbus reserve.
+#
+# Its public addresses are documentation addresses (203.0.113.0/24 and
+# 198.51.100.0/24, RFC 5737), its domain is under .test. The private
+# Network is ADR-0038's ("Network"). Comments here say only what differs
+# from environments/local; that file explains every shared key.
+all:
+  vars:
+    mainbus_env:
+      release: v0.2.0
+      stage: lab
+
+      operator:
+        usernames:
+          - sample-operator
+
+      domain: hcloud-sample.mainbus.test
+
+      # No cidr or gateway on hcloud: the private Network is in the hcloud
+      # section. Pod traffic crosses Hetzner's network, which is private but
+      # not encrypted: required on hcloud (ADR-0038, "Network").
+      network:
+        encrypt_pod_traffic: true
+        # Not RKE2's defaults only so that mainbus test renders one environment
+        # off them (Services 10.63, pods 10.62, VPN peers 10.64 below). Real
+        # environments leave the three keys out unless a customer's own
+        # networks collide with the defaults: ranges may repeat between
+        # environments, the operator has one tunnel up at a time.
+        service_cidr: 10.63.0.0/16
+        pod_cidr: 10.62.0.0/16
+
+      # Hetzner keeps each Volume in 3 copies: 2 Longhorn replicas guard
+      # against a lost node.
+      storage:
+        replicas: 2
+
+      # No virtualization section: this environment runs no VM component
+      # (platform/vms; KubeVirt needs nested virtualisation, which Hetzner
+      # Cloud does not offer), and clusters/hcloud-sample lists no vms.yaml.
+
+      metrics:
+        retention: 3d
+        volume_gib: 10
+
+      forgejo:
+        volume_gib: 10
+        quota_gib: 2
+        lfs_max_file_mib: 512
+
+      # Loki's chunks and index go to logs.bucket, in the CLUSTER project's
+      # Object Storage at backup_store's endpoint, without Object Lock,
+      # created by mainbus up with the cluster project's typed key logs-store
+      # (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets;
+      # https://docs.hardstaq.com/mainbus/naming.html#the-logs-bucket).
+      logs:
+        retention: 7d
+        volume_gib: 10
+        bucket: mainbushcloudsamplelogs
+
+      # memory_mib 3072: every one of max_connections busy at once still
+      # fits with a fifth to spare (platform/db/README.md, "Sizing"); with
+      # 1024 a primary reached 96% under a 300-person load.
+      db:
+        volume_gib: 5
+        wal_gib: 2
+        memory_mib: 3072
+
+      vaultwarden:
+        volume_gib: 1
+
+      # The bucket keeps every version 14 days under Object Lock
+      # (ADR-0038): mainbus test refuses less on hcloud, so the daily tiers
+      # keep 14 where the lab keeps 7.
+      backups:
+        db_days: 14
+        volumes:
+          daily: 14
+          weekly: 4
+          concurrency: 2
+        etcd:
+          daily: 14
+          weekly: 4
+
+      customer_namespaces:
+        quota:
+          cpu: "2"
+          memory: 4Gi
+          storage: 20Gi
+        max_quota:
+          cpu: "4"
+          memory: 8Gi
+          storage: 50Gi
+        container:
+          cpu: 50m
+          memory: 128Mi
+
+      # The kubelet's reservations and memory eviction
+      # (https://docs.hardstaq.com/mainbus/environments.html#the-kubelet-section),
+      # as the libvirt sample's; judged against the
+      # size each node reports (the server type's) by mainbus up.
+      kubelet:
+        system_reserved:
+          cpu: 100m
+          memory: 512Mi
+        kube_reserved:
+          cpu: 200m
+          memory: 1Gi
+        eviction:
+          hard_memory: 500Mi
+          soft_memory: 1Gi
+          soft_grace_seconds: 90
+          max_pod_grace_seconds: 60
+
+      mail:
+        upstream:
+          host: smtp.example.com
+          port: 587
+        from: mainbus-hcloud-sample@example.com
+        from_name: MainBus (hcloud sample)
+        reply_to: mainbus-hcloud-sample@example.com
+        sender_domain: example.com
+
+      support:
+        email: support@example.com
+
+      # A receiver reachable from Hetzner (https://docs.hardstaq.com/mainbus/alerts.html#customer-environment);
+      # cidrs lists every address its url can resolve to.
+      # Or Discord instead of the webhook (https://docs.hardstaq.com/mainbus/alerts.html#discord): the
+      # webhook section replaced by
+      #   discord: {}
+      # and the typed secret alertmanager-discord declared in
+      # group_vars/hypervisor/typed_secrets.yml (its commented entry there).
+      alerting:
+        webhook:
+          url: http://198.51.100.30:9095/alertmanager
+          cidrs:
+            - 198.51.100.30/32
+          port: 9095
+
+      exposure:
+        authentik: vpn          # authentik. Never public.
+        forgejo: vpn            # Forgejo: Git hosting, CI, registry (git.<domain>)
+        headlamp: vpn           # Cluster UI (console.<domain>)
+        monitoring_metrics: vpn # Grafana (grafana.<domain>)
+        vaultwarden: vpn        # Vaultwarden (pass.<domain>)
+        wg_portal: vpn          # The VPN's own portal (vpn.<domain>)
+        mainbus_ui: vpn         # The MainBus UI (ui.<domain>)
+
+      # The VPN Floating IP (provider.yml) on its public port 51821, never
+      # flannel's 51820 (ADR-0038, "Addresses"). mainbus up refuses another.
+      vpn:
+        endpoint: 203.0.113.20:51821
+        peer_cidr: 10.64.0.0/24
+
+      # Hetzner Object Storage in the other country than the servers
+      # (ADR-0038, "Storage and backups"); region is hcloud.backup_location.
+      # The bucket is created by hand in the backup project, never by
+      # automation, with Object Lock on stage pre and prod (the preflight
+      # refuses one without; mainbus up sets its default retention) and
+      # without on stage lab (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets),
+      # named mainbus<env> without the hyphens: lowercase letters and digits
+      # only, since Hetzner's console refuses a hyphen (https://docs.hardstaq.com/mainbus/naming.html#the-backup-bucket;
+      # mainbus up refuses another). Its key is the typed
+      # Secret backup-store (typed_secrets.yml), never generated.
+      backup_store:
+        endpoint: https://hel1.your-objectstorage.com
+        bucket: mainbushcloudsample
+        region: hel1
+
+      # Open; narrow it to your own addresses. mainbus up accepts exactly
+      # [0.0.0.0/0], with a warning on every run, or single /32 addresses.
+      # node_networks: the node subnet, never the Load Balancer's.
+      firewall:
+        enabled: true
+        operator_sources:
+          - 0.0.0.0/0
+        node_networks:
+          - 10.0.1.0/24
+
+      # The monthly maintenance window agreed with the customer at
+      # onboarding (ADR-0032; https://docs.hardstaq.com/mainbus/environments.html#the-maintenance-section):
+      # on stage prod mainbus maintain and mainbus rebuild run only in
+      # it, unless the run gives its REASON. A sample: on stage lab nothing
+      # holds to it.
+      maintenance:
+        window:
+          day: 2nd tue
+          start: "22:00"
+          hours: 6
+          timezone: Europe/Berlin
+
+      # Optional (ADR-0044; https://docs.hardstaq.com/mainbus/environments.html#the-sizing-section):
+      # only the requests and limits that differ from the code's defaults,
+      # which platform/sizing.md lists. A sample: Forgejo's memory limit raised
+      # from the default 1536Mi for an installation with larger repositories.
+      sizing:
+        forgejo:
+          forgejo:
+            limits:
+              memory: 2Gi
+
+      # A sample's environment repository: none exists.
+      flux_sync:
+        url: ssh://git@github.com/example/mainbus-env-sample.git
+        ref: refs/heads/master
+        known_hosts:
+          - github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+          # yamllint disable-line rule:line-length
+          - github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+
+      code:
+        url: ssh://git@github.com/hardstaq/mainbus.git
+        ref: refs/heads/master
+
+      # >>> hcloud: Hetzner Cloud only (ADR-0038; https://docs.hardstaq.com/mainbus/hcloud.html has each key) >>>
+      hcloud:
+        # fsn1, nbg1 (Germany) or hel1 (Helsinki), never another.
+        location: nbg1
+        projects:
+          cluster: mainbus-hcloud-sample
+          backup: mainbus-hcloud-sample-backup
+        # Another country than location.
+        backup_location: hel1
+        network:
+          cidr: 10.0.0.0/16
+          nodes: 10.0.1.0/24
+          loadbalancer: 10.0.2.0/24
+          # The Load Balancer's fixed address in its subnet: the only source
+          # Traefik trusts PROXY protocol from (ADR-0038, "Addresses").
+          loadbalancer_ip: 10.0.2.10
+        server_type: cpx42
+        nodes: 3
+        # mainbus hcloud-smoke: one server of server_type when it is orderable
+        # in the location, else the cheapest orderable x86 type, refused
+        # above max_hourly_eur (net). A stock image; SSH open to sources for
+        # the minutes the server lives (key only, no root password).
+        smoke:
+          server_type: cx23
+          image: ubuntu-24.04
+          max_hourly_eur: 0.05
+          ssh_sources:
+            - 0.0.0.0/0
+            - ::/0
+        # Optional, shown with their defaults: each node's Volumes in GB
+        # (Longhorn's data, containerd's images; never shrunk, so never set
+        # below what exists) and the Load Balancer's type.
+        # volumes:
+        #   data_gb: 100
+        #   images_gb: 40
+        # loadbalancer_type: lb11
+      # <<< hcloud <<<
+
+  children:
+    # The workstation, Ansible's controller: it calls the Hetzner API.
+    hypervisor:
+      hosts:
+        localhost:
+    # Each node's private address is mainbus_node_ip, fixed in the node
+    # subnet (.11 to .13, like the lab); its public one, ansible_host, the
+    # Primary IPv4 SSH uses, is in provider.yml.
+    mainbus_nodes:
+      vars:
+        ansible_user: root
+      hosts:
+        mainbus-node-1:
+          mainbus_node_ip: 10.0.1.11
+        mainbus-node-2:
+          mainbus_node_ip: 10.0.1.12
+        mainbus-node-3:
+          mainbus_node_ip: 10.0.1.13
+    rke2_servers:
+      children:
+        mainbus_nodes:

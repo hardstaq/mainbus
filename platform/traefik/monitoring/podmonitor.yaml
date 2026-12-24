@@ -1,0 +1,23 @@
+---
+# Scrapes Traefik's metrics entrypoint (port 9100, container port metrics)
+# on every pod of RKE2's DaemonSet rke2-traefik. A PodMonitor, not a
+# ServiceMonitor: the chart's Service does not expose 9100. Alloy scrapes
+# from the host network of each node; the NetworkPolicy keeps metrics open
+# to every source for that (../networkpolicy.yaml), and selects the same
+# pods (mainbus test holds both). Applied by traefik-monitoring, after
+# monitoring-metrics has installed the Prometheus Operator CRDs.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: traefik
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/part-of: networking
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rke2-traefik
+      app.kubernetes.io/instance: rke2-traefik-kube-system
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics

@@ -1,0 +1,41 @@
+---
+# Namespaces that a component and its encrypted secrets both need. The
+# secrets (clusters/<env>/secrets/<component>, their own Flux Kustomization
+# with decryption) must land in the namespace before the component reads
+# them, so neither side can own it without a dependency cycle
+# (layouts/README.md). Both depend on the Flux Kustomization "namespaces".
+# Namespaces that hold data are never pruned (annotation in each file).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - mainbus-db.yaml
+  - mainbus-forgejo.yaml
+  # >>> Vaultwarden >>>
+  - mainbus-vaultwarden.yaml
+  # <<< Vaultwarden <<<
+  # >>> authentik (ADR-0008) >>>
+  - mainbus-authentik.yaml
+  # The monitoring stack's namespace, here so monitoring-secrets (Grafana's client secret for
+  # authentik) can be applied before Grafana.
+  - mainbus-monitoring.yaml
+  # <<< authentik <<<
+  # >>> Cluster UI (Headlamp, ADR-0017) >>>
+  - mainbus-headlamp.yaml
+  # <<< Cluster UI <<<
+  # >>> VPN (wg-portal, ADR-0026) >>>
+  - mainbus-vpn.yaml
+  # <<< VPN <<<
+  # >>> Mail Relay (ADR-0018) >>>
+  - mainbus-mail-relay.yaml
+  # <<< Mail Relay <<<
+  # >>> MainBus UI (platform/mainbus-ui) >>>
+  - mainbus-ui.yaml
+  # <<< MainBus UI <<<
+  # >>> backups (ADR-0031) >>>
+  - mainbus-backup.yaml
+  # <<< backups <<<
+  # >>> CI runners (platform/ci-runners) >>>
+  - mainbus-ci.yaml
+  # <<< CI runners <<<
+  # Not here: kubevirt and cdi, which have no secrets and exist only where
+  # the VM component is selected (platform/vms/operators).

@@ -1,0 +1,25 @@
+---
+# `start`, before it boots anything: refuse a VM that never finished the
+# shutdown `stop` asked for. libvirt still shows such a VM "running", so
+# starting it is a no-op, and `start` would wait its whole health timeout
+# (1200 s) for a node that never comes back.
+# The signal is the mark tasks/shutdown.yml sets: live metadata, which
+# libvirt drops when the domain stops or is destroyed, so it is there only
+# on a VM still running since that request. Refusing before the other VMs
+# boot keeps them together: after a destroy, the next `start` boots all of
+# them, and its "Ready since the boot" check holds for every pod.
+- name: Read which VMs a stop asked to shut down
+  ansible.builtin.command:
+    cmd: "{{ env_power_virsh }} metadata --domain {{ item }} --uri {{ env_power_stop_uri }} --live"
+  loop: "{{ env_teardown_targets }}"
+  register: env_power_stop_marks
+  changed_when: false
+  # A shut-off domain has no live definition, a booted one no mark: both
+  # make virsh fail, and both are fine.
+  failed_when: false
+
+- name: Refuse a VM that never finished its shutdown
+  ansible.builtin.assert:
+    that: env_power_unfinished | length == 0
+    fail_msg: "{{ env_power_unfinished_message }}"
+    quiet: true

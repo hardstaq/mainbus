@@ -1,0 +1,19 @@
+---
+# The KubeVirt resource's monitorAccount (../instance/kubevirt.yaml;
+# ../README.md, "Monitoring"). virt-operator writes its ServiceMonitor,
+# PrometheusRule and the Role and RoleBinding kubevirt-monitoring only if
+# monitorNamespace exists and holds a ServiceAccount of this name when it
+# builds the install strategy (getMonitorNamespace,
+# pkg/virt-operator/resource/generate/install/strategy.go, release-1.9).
+# Declared here, with the operators, so it exists before vms creates the
+# KubeVirt resource. No pod runs as it and it gets no token: the RoleBinding
+# grants it get, list and watch on services, endpoints and pods in kubevirt,
+# which nothing uses. Alloy scrapes with its own ClusterRole
+# (platform/monitoring-collector/helmrelease.yaml) and the ServiceMonitor sends
+# no token.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: monitor-account
+  namespace: kubevirt
+automountServiceAccountToken: false

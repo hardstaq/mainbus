@@ -1,0 +1,139 @@
+---
+# mainbus purge --logs-bucket (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets): empties and
+# deletes the environment's own logs bucket, run by hcloud_teardown after the
+# typed code and the listing of the project's servers. logs_bucket.py runs in
+# mode delete, written here and chosen by no variable: nothing but this file
+# deletes, and the facts playbook cannot reach it. It refuses, before any
+# decryption and any request:
+# - a dry run (--check): the delete is a real write, check_mode: false only
+#   reads the key and runs the script;
+# - no typed code (mainbus_down_confirmed);
+# - no evidence that the servers were listed and are gone (Loki writes to the
+#   bucket): hcloud_teardown's own listing, registered, present and empty,
+#   and a purge with the logs bucket's flag;
+# then logs_bucket_key.yml's refusals (names, stage, provider, endpoint, key
+# file, all as the environment file itself says, read there; a key that sees
+# the backup bucket) and the key read, logs-store only, in memory (no_log),
+# handed to the script on its stdin: never an argument, a file or the output.
+# The play sets ansible_pipelining, so no module's payload lands in a file.
+# The permissions (mainbus_purge, mainbus_purge_logs_bucket, and for stage pre
+# mainbus_purge_logs_bucket_pre) are variables, which bin/mainbus states on
+# every down.yml run, true only with the flags: an extra var beats a group_vars
+# or inventory entry. A hand-run down.yml states nothing, and then such an
+# entry is read as the flag (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets). The typed code is
+# not a variable of that kind: nothing here deletes without it.
+
+- name: Stop on a dry run, which would delete for real
+  ansible.builtin.assert:
+    that: not ansible_check_mode
+    fail_msg: >-
+      mainbus purge --logs-bucket empties and deletes the logs bucket for real, and cannot be a dry run:
+      ansible-playbook --check is refused here. Nothing was deleted.
+    quiet: true
+
+- name: Stop unless the typed code was typed back
+  ansible.builtin.assert:
+    that: mainbus_down_confirmed | default(false) | bool
+    fail_msg: >-
+      The logs bucket is deleted only by mainbus purge -e {{ mainbus_environment }} --logs-bucket, which asks
+      for a typed code and then passes mainbus_down_confirmed. Nothing was deleted.
+    quiet: true
+
+- name: Stop unless the servers were listed and are gone
+  ansible.builtin.assert:
+    that:
+      - mainbus_purge | default(false) | bool
+      - mainbus_purge_logs_bucket | default(false) | bool
+      - hcloud_teardown_server_info is defined
+      - hcloud_teardown_server_info.hcloud_server_info is defined
+      - hcloud_teardown_server_info.hcloud_server_info | length == 0
+    fail_msg: >-
+      The logs bucket is deleted only by mainbus purge -e {{ mainbus_environment }} --logs-bucket, after
+      the listing of the project's servers (hcloud_teardown) showed none: Loki writes to the bucket while the
+      installation is up. This run has no such listing, or the project still has servers, or it is not a purge
+      with the logs bucket's option. Nothing was deleted.
+    quiet: true
+
+- name: The refusals, and the logs key
+  ansible.builtin.include_tasks: logs_bucket_key.yml
+
+# The key never leaves this task: not a fact, not an argument, not the output.
+- name: Run logs_bucket.py on the logs bucket, mode delete
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ role_path }}/files/logs_bucket.py"
+      - delete
+      - "{{ ansible_inventory_sources | object_store_logs_file('endpoint') }}"
+      - "{{ ansible_inventory_sources | object_store_logs_file('logs_bucket') }}"
+      - "{{ ansible_inventory_sources | object_store_logs_file('backup_bucket') }}"
+      - "{{ ansible_inventory_sources | object_store_logs_file('region') }}"
+      - "{{ ansible_inventory_sources | object_store_logs_file('name') }}"
+      - "{{ object_store_delete_wait }}"
+      - "{{ object_store_delete_interval }}"
+    # Written in the task itself: a task variable that holds the decrypted key would be replaced by an
+    # extra var, which would put another key (the backup project's) in its place.
+    stdin: "{{ (object_store_logs_key_read.stdout | from_yaml)['access-key-id'] }}\n{{
+      (object_store_logs_key_read.stdout | from_yaml)['secret-access-key'] }}"
+    stdin_add_newline: true
+  register: object_store_logs_run
+  changed_when: "'\"state\": \"deleted\"' in object_store_logs_run.stdout | default('')"
+  failed_when: false
+  check_mode: false
+  no_log: true
+
+# The script may have emptied part of the bucket before it stopped or was
+# killed: a failure here never says that nothing was deleted.
+- name: Stop unless the logs bucket was deleted or is absent
+  ansible.builtin.assert:
+    that:
+      - object_store_logs_run.rc == 0
+      - object_store_logs_run.stdout is match('^\{.*\}\s*$')
+      - (object_store_logs_run.stdout | from_json).state in ['deleted', 'absent']
+    fail_msg: >-
+      {{ object_store_logs_answer.problems | default([]) | join(' ')
+         or ('The logs bucket ' ~ object_store_logs_bucket ~ ' could not be deleted: logs_bucket.py exited '
+             ~ object_store_logs_run.rc
+             ~ ' (' ~ (object_store_logs_run.stderr | default('') | trim | truncate(300)) ~ ').'
+             ~ ' It may be partly emptied; nothing else of the environment was changed. Run the command again.') }}
+    quiet: true
+  vars:
+    object_store_logs_answer: >-
+      {{ object_store_logs_run.stdout | from_json
+         if object_store_logs_run.stdout | default('') is match('^\{.*\}\s*$') else {'state': '', 'problems': []} }}
+
+- name: Keep the answer
+  ansible.builtin.set_fact:
+    object_store_logs_state: "{{ object_store_logs_run.stdout | from_json }}"
+
+- name: The logs bucket is absent
+  ansible.builtin.debug:
+    msg: >-
+      The logs bucket {{ object_store_logs_bucket }} does not exist at {{ object_store_endpoint }}:
+      nothing to delete there.
+  when: object_store_logs_state.state == 'absent'
+
+- name: The logs bucket is deleted
+  ansible.builtin.debug:
+    msg: >-
+      The logs bucket {{ object_store_logs_bucket }} is deleted: listed no more by logs-store, HEAD answers 404.
+  when: object_store_logs_state.state == 'deleted'
+
+# The proof that this file ran to its end, for bin/mainbus: ansible-playbook exits 0 when it ran no task at all
+# (a tag setting in its environment, no host in the hypervisor group), so the exit code proves nothing. The CLI
+# names a file in mainbus_purge_logs_marker (in a private directory of its run) and reports the purge done only
+# once it is there. Only this task writes it, and last: the environment as the inventory names it, the
+# bucket as the environment file names it, and the state of the answer, never a key. A run that names no
+# file (a hand run) writes none.
+- name: Tell bin/mainbus that the delete is done
+  ansible.builtin.copy:
+    dest: "{{ mainbus_purge_logs_marker }}"
+    content: |
+      mainbus-logs-bucket-marker 1
+      phase=delete
+      environment={{ mainbus_environment }}
+      bucket={{ ansible_inventory_sources | object_store_logs_file('logs_bucket') }}
+      state={{ object_store_logs_state.state }}
+    mode: "0600"
+  check_mode: false
+  when: mainbus_purge_logs_marker | default('') | length > 0

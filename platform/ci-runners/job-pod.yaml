@@ -1,0 +1,191 @@
+---
+# The CI job pod (Forgejo Actions runners, README.md): the Job the spawner
+# (runner-spawner, rust/src/ci/pod.rs) creates for one job attempt, rendered
+# with placeholders. Not applied by Flux (kustomization.yaml does not list
+# it): the spawner creates one per job. Below this comment the file is the
+# template's own rendering, keys in alphabetical order; the spawner's test
+# `reference_file` fails when the two differ and prints the new text.
+# tests/render/validate.py ("The CI seccomp profile") checks it: only the
+# buildkit container names the CI seccomp profile, the job container gets
+# RuntimeDefault, the pod none; the pod, and no container, has the SELinux
+# type container_engine_t with the level the spawner derives from the Job's
+# name (here from ci-<16 hex>), shared by both containers and the
+# emptyDirs; BuildKit is a sidecar (an init
+# container that keeps running), so the pod ends with the job; its subuid
+# and subgid are the ConfigMap buildkit-subid's 65536 IDs inside the pod's
+# 131072 (buildkit-subid.yaml); a Job owns the pod, so a drain evicts it.
+# The kubelet evicts a pod whose emptyDirs and containers together use
+# more than its containers' limits, so BuildKit's ephemeral-storage limit
+# covers its state's sizeLimit. The sizes are the code's defaults
+# (sizing_ci_runners_job_* and sizing_ci_runners_buildkit_* in
+# deployment.yaml); defaultMode 292 is 0444, readable by the pod's user
+# 1000 (the files belong to the pod's own root).
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  annotations:
+    mainbus.hardstaq.com/ci-handle: "<handle>"
+    mainbus.hardstaq.com/ci-org: "<org>"
+    mainbus.hardstaq.com/ci-runner-id: "0"
+  labels:
+    app.kubernetes.io/managed-by: runner-spawner
+    app.kubernetes.io/name: ci-job
+    app.kubernetes.io/part-of: ci-runners
+  name: "ci-<16 hex>"
+  namespace: mainbus-ci
+spec:
+  activeDeadlineSeconds: 11700
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/managed-by: runner-spawner
+        app.kubernetes.io/name: ci-job
+        app.kubernetes.io/part-of: ci-runners
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - args:
+            - one-job
+            - "--config"
+            - "/etc/runner/config.yaml"
+            - "--url"
+            - "https://git.<domain>"
+            - "--uuid"
+            - "<uuid>"
+            - "--token-url"
+            - "file:///run/runner/token"
+            - "--handle"
+            - "<handle>"
+            - "--label"
+            - "mainbus:host"
+          env:
+            - name: BUILDKIT_HOST
+              value: "unix:///run/ci/buildkitd.sock"
+          image: "git.<domain>/mainbus-operator/ci-job:<version>@<digest>"
+          name: job
+          resources:
+            limits:
+              ephemeral-storage: 4Gi
+              memory: 2Gi
+            requests:
+              cpu: 500m
+              ephemeral-storage: 1Gi
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            runAsGroup: 1000
+            runAsUser: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - mountPath: "/run/ci"
+              name: socket
+            - mountPath: "/run/runner"
+              name: token
+              readOnly: true
+            - mountPath: "/etc/runner"
+              name: config
+              readOnly: true
+            - mountPath: "/run/runner-cache"
+              name: cache
+              readOnly: true
+            - mountPath: "/run/mainbus-ca"
+              name: mainbus-ca
+              readOnly: true
+      enableServiceLinks: false
+      hostUsers: false
+      initContainers:
+        - args:
+            - "--addr"
+            - "unix:///run/ci/buildkitd.sock"
+            - "--root"
+            - "/var/lib/ci-buildkit"
+          env:
+            - name: SSL_CERT_DIR
+              value: "/etc/ssl/certs:/run/mainbus-ca"
+          image: "docker.io/moby/buildkit:<toolchain.buildkit>-rootless@<digest>"
+          name: buildkit
+          resources:
+            limits:
+              ephemeral-storage: 12Gi
+              memory: 3Gi
+            requests:
+              cpu: 500m
+              ephemeral-storage: 2Gi
+              memory: 1Gi
+          restartPolicy: Always
+          securityContext:
+            procMount: Unmasked
+            runAsGroup: 1000
+            runAsUser: 1000
+            seccompProfile:
+              localhostProfile: mainbus-ci-buildkit.json
+              type: Localhost
+          startupProbe:
+            exec:
+              command:
+                - buildctl
+                - "--addr"
+                - "unix:///run/ci/buildkitd.sock"
+                - debug
+                - workers
+            failureThreshold: 60
+            periodSeconds: 2
+          volumeMounts:
+            - mountPath: "/run/ci"
+              name: socket
+            - mountPath: "/var/lib/ci-buildkit"
+              name: state
+            - mountPath: "/etc/subuid"
+              name: subid
+              readOnly: true
+              subPath: subid
+            - mountPath: "/etc/subgid"
+              name: subid
+              readOnly: true
+              subPath: subid
+            - mountPath: "/run/mainbus-ca"
+              name: mainbus-ca
+              readOnly: true
+      priorityClassName: mainbus-customer
+      restartPolicy: Never
+      securityContext:
+        seLinuxOptions:
+          level: "s0:c21,c247"
+          type: container_engine_t
+      volumes:
+        - emptyDir:
+            sizeLimit: 1Mi
+          name: socket
+        - emptyDir:
+            sizeLimit: 10Gi
+          name: state
+        - configMap:
+            name: buildkit-subid
+          name: subid
+        - name: token
+          secret:
+            defaultMode: 292
+            secretName: "ci-<16 hex>"
+        - configMap:
+            name: runner-config
+          name: config
+        - name: cache
+          secret:
+            defaultMode: 292
+            items:
+              - key: secret
+                path: secret
+            secretName: runner-cache
+        - name: mainbus-ca
+          secret:
+            items:
+              - key: ca.crt
+                path: ca.crt
+            secretName: ci-runners-tls
+  ttlSecondsAfterFinished: 600

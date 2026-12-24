@@ -1,0 +1,24 @@
+---
+# Mail Relay (ADR-0018): Postfix in relay-only mode, the one way mail leaves
+# the cluster. The namespace is in platform/namespaces, shared with
+# mail-relay-secrets; the upstream credential is per environment, typed in by
+# the operator, in clusters/<env>/secrets/mail-relay. See README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - helmrepository.yaml
+  - helmrelease.yaml
+  - networkpolicy.yaml
+  - pdb.yaml
+# The relay's start-up hook, mounted at /docker-init.d: picks up a rotated
+# upstream credential without a restart (README.md, "Rotating the upstream
+# credential").
+configMapGenerator:
+  - name: mail-relay-init
+    namespace: mainbus-mail-relay
+    files:
+      - sasl-watch.sh
+    options:
+      # A fixed name, because the HelmRelease references it by name; the
+      # pod's checksum/sasl-watch annotation restarts it when it changes.
+      disableNameSuffixHash: true

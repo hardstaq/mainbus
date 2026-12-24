@@ -1,0 +1,109 @@
+---
+# Customer pods' scheduling priority (ADR-0024; ../README.md
+# "Priority"): under pressure a
+# platform pod wins over a customer pod. The platform's pods keep Kubernetes'
+# default, 0 (none names a class but KubeVirt's own, and RKE2's system pods
+# are system-*-critical); every pod in a customer namespace runs below it, at
+# mainbus-customer's value. A pending platform pod preempts customer pods,
+# never the other way round, and the kubelet evicts customer pods first when
+# a node runs short of memory (pods over their requests, then by priority).
+#
+# Nothing for the customer to write: the MutatingAdmissionPolicy gives a pod
+# that names no class mainbus-customer, and the ValidatingAdmissionPolicy
+# refuses one that names any other (system-cluster-critical,
+# kubevirt-cluster-critical, any class the platform adds). Customers cannot
+# create PriorityClasses (cluster-scoped, not in admin). Built into Kubernetes
+# v1.36 (MutatingAdmissionPolicy GA, on by default; RKE2 disables neither its
+# API nor its plugin).
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: mainbus-customer
+# Below the platform's 0. Customer pods are equal among themselves.
+value: -1000
+globalDefault: false
+# A customer pod never evicts another pod to get scheduled: it waits.
+preemptionPolicy: Never
+description: >-
+  Every pod in a customer namespace (ADR-0024); below the platform's pods,
+  which preempt it under pressure.
+---
+# The class for a customer pod that names none. The class's value and
+# preemption policy are set with it: Kubernetes' Priority plugin resolves a
+# class name before admission policies run, so the policy fills both itself,
+# read from the PriorityClass (its parameter), never copied here.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-priority
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: IfNeeded
+  paramKind:
+    apiVersion: scheduling.k8s.io/v1
+    kind: PriorityClass
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+  matchConditions:
+    - name: names-no-class
+      expression: "!has(object.spec.priorityClassName) || object.spec.priorityClassName == ''"
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >-
+          Object{spec: Object.spec{priorityClassName: params.metadata.name, priority: params.value,
+                                   preemptionPolicy: params.preemptionPolicy}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-priority
+spec:
+  policyName: mainbus-customer-priority
+  paramRef:
+    name: mainbus-customer
+    # Without the class, no customer pod is created rather than one at the
+    # platform's priority.
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+---
+# A customer pod runs at mainbus-customer, whatever it names. Validation runs
+# after the mutation above, so a pod that named nothing passes.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-priority
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+  validations:
+    - expression: >-
+        has(object.spec.priorityClassName) && object.spec.priorityClassName == 'mainbus-customer'
+      messageExpression: >-
+        'a customer pod runs at PriorityClass mainbus-customer, not '
+        + (has(object.spec.priorityClassName) ? object.spec.priorityClassName : 'none')
+        + ' (platform pods win under pressure, ADR-0024)'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-priority
+spec:
+  policyName: mainbus-customer-priority
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer

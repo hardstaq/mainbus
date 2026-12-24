@@ -1,0 +1,46 @@
+---
+# Volume backups to the backup store (ADR-0031): daily at 02:00 and weekly
+# on Sunday at 03:00, as many kept as the environment's backups.volumes
+# says (environment.yml; the lab keeps seven and four), as many volumes at
+# a time as its concurrency. Longhorn keeps "retain" backups
+# per job and volume, and its backups are incremental: only changed 2 MiB
+# blocks are uploaded. The jobs run for the volumes of the group
+# "backup" only, never "default". A volume joins the group when it is
+# made from the default class longhorn (../helmrelease.yaml,
+# persistence.recurringJobSelector): Forgejo's and Vaultwarden's data and
+# customer volumes. The class longhorn-nobackup (../storageclass-nobackup.yaml)
+# keeps the rest out: monitoring, Mail Relay's queue, the platform database (the Barman Cloud
+# plugin backs it up) and what customers opt out. ../README.md, "Backups by
+# class". Times are the nodes' clock, UTC.
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: backup-daily
+  namespace: longhorn-system
+spec:
+  name: backup-daily
+  task: backup
+  cron: "0 2 * * *"
+  retain: ${backup_volume_daily_retain}
+  # Two volumes at a time in the lab, whose nodes share one disk.
+  concurrency: ${backup_volume_concurrency}
+  groups:
+    - backup
+  labels:
+    mainbus.hardstaq.com/backup: daily
+---
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: backup-weekly
+  namespace: longhorn-system
+spec:
+  name: backup-weekly
+  task: backup
+  cron: "0 3 * * 0"
+  retain: ${backup_volume_weekly_retain}
+  concurrency: ${backup_volume_concurrency}
+  groups:
+    - backup
+  labels:
+    mainbus.hardstaq.com/backup: weekly

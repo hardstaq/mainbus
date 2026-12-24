@@ -1,0 +1,42 @@
+[project]
+name = "mainbus"
+version = "0.1.0"
+description = "MainBus platform automation: toolchain for the Ansible layers"
+requires-python = ">=3.13"
+license = "AGPL-3.0-only"
+dependencies = [
+  "ansible-core==2.22.1",
+  "lxml==6.1.3",
+]
+
+[project.optional-dependencies]
+# Needs the libvirt C library and headers on the controller, which
+# scripts/prepare-workstation.sh installs. Kept optional so lint runs anywhere.
+libvirt = ["libvirt-python==12.9.0"]
+# The hetzner.hcloud collection's requirements.txt (7.3.0, requirements.yml),
+# for the provider layer's modules on the controller (ADR-0038). dateutil
+# stays on 2.9: 3.0 and 4.0 are new majors of October and November 2026.
+hcloud = ["requests==2.34.2", "python-dateutil==2.9.0.post0"]
+
+[dependency-groups]
+# The aws suites' local AWS (tests/aws_stub, ADR-0046): moto in server mode
+# (flask, flask-cors), boto3 and botocore with it, and cfn-lint for the
+# rendered templates. Tests only: never installed for an operator's run
+# (mainbus deps), only by `uv run --group aws-test`; the runtime module
+# ansible/library/mainbus_aws.py is the standard library. Adds about 148 MB
+# to the virtual environment. cfn-lint stays on 1.61.0, the last that
+# accepts the pinned pyyaml 6.0.3.
+aws-test = [
+  "cfn-lint==1.61.0",
+  "flask==3.1.3",
+  "flask-cors==6.0.5",
+  "moto[cloudformation,s3]==5.2.7",
+]
+dev = [
+  "ansible-lint==26.10.1",
+  "yamllint==1.38.0",
+  "pyyaml==6.0.3",
+]
+
+[tool.uv]
+package = false

@@ -1,0 +1,49 @@
+---
+# The stub kubectl's and virsh's answers for one case of stub_run.yml (nodes,
+# health and domain from the case; the rest from stub_run.yml's vars), and
+# no calls recorded yet.
+- name: Clear the state and the calls
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: ["{{ state }}", "{{ calls }}"]
+
+- name: Create the state directory
+  ansible.builtin.file:
+    path: "{{ state }}"
+    state: directory
+    mode: "0755"
+
+- name: Write the answers
+  ansible.builtin.copy:
+    dest: "{{ state }}/{{ item.key }}"
+    content: "{{ item.value }}"
+    mode: "0644"
+  loop: "{{ answers | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  vars:
+    # Each read of Longhorn: the volumes, and the replicas of that read.
+    longhorn_reads: >-
+      {%- set out = [] -%}
+      {%- for r in replicas_reads -%}
+      {%- set _ = out.append({'items': volumes['items'] | map('combine', {'kind': 'Volume'}) | list
+                                       + r['items'] | map('combine', {'kind': 'Replica'}) | list}) -%}
+      {%- endfor -%}
+      {{ out }}
+    answers:
+      nodes.json: "{{ nodes | to_json }}"
+      members.json: "{{ members | to_json }}"
+      health.json: "{{ health | default(health_ok) | to_json }}"
+      longhorn-0.json: "{{ longhorn_reads[0] | to_json }}"
+      longhorn-1.json: "{{ longhorn_reads[1] | to_json }}"
+      longhorn-last.json: "{{ longhorn_reads[2] | to_json }}"
+      lhnode.json: "{{ lhnode_ready | to_json }}"
+      lhnode-gone.json: "{{ lhnode_gone | to_json }}"
+      domain.xml: "{{ domain }}"
+      workloads.json: "{{ workloads_on | to_json }}"
+      workloads-moved.json: "{{ workloads_moved | to_json }}"
+      # What virsh dumpxml prints on stderr, exiting 1, when not empty.
+      dumpxml-error: "{{ dumpxml_error | default('') }}"
+      # Volumes the node's VM never had (one created before the images disk).
+      missing-volumes: "{{ missing_volumes | default([]) | map('regex_replace', '$', '.qcow2') | join(' ') }}"

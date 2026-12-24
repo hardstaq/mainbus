@@ -1,0 +1,141 @@
+---
+# The identity Flux applies the customer repository with
+# (../sync/customer-objects.yaml, serviceAccountName): whatever lands in that
+# repository, Flux cannot apply more than this (ADR-0024, "A Flux
+# Kustomization of its own").
+#
+# RBAC gives it four kinds and nothing else: namespaces (never delete: a
+# customer namespace is deleted by the operator, by hand), ResourceQuotas,
+# LimitRanges and RoleBindings, and binding the built-in admin, edit and view
+# roles. The policy below narrows that to customer namespaces, and
+# RoleBindings to authentik's customer-* groups: admin for any of them but
+# the two below, edit only for customer-developers, view only for
+# customer-developers and customer-viewers. Namespaces
+# themselves are judged by namespace.yaml, which matches this identity
+# whatever the name.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: customer-objects
+  namespace: flux-system
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mainbus-customer-objects
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, watch, create, update, patch]
+  - apiGroups: [""]
+    resources: [resourcequotas, limitranges]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [get, list, watch, create, update, patch, delete]
+  # Binding a role needs its permissions or this verb (RBAC escalation
+  # prevention): only admin, edit and view; which group may get which is the
+  # policy's (mainbus-customer-objects-bindings, below).
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    resourceNames: [admin, edit, view]
+    verbs: [bind]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mainbus-customer-objects
+subjects:
+  - kind: ServiceAccount
+    name: customer-objects
+    namespace: flux-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mainbus-customer-objects
+---
+# Where the identity may write: only in customer namespaces (c-*, labelled
+# as the customer layer), and RoleBindings only of the built-in admin, edit
+# and view roles to authentik groups customer-* (the API server's oidc:
+# prefix, ansible/roles/cluster_access). Deleting is judged too, so it cannot
+# remove a platform namespace's quota or bindings either.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-objects
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [resourcequotas, limitranges]
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [rolebindings]
+  matchConditions:
+    - name: customer-objects
+      expression: request.userInfo.username == 'system:serviceaccount:flux-system:customer-objects'
+  validations:
+    - expression: >-
+        request.namespace.startsWith('c-') && namespaceObject != null
+        && has(namespaceObject.metadata.labels)
+        && 'mainbus.hardstaq.com/layer' in namespaceObject.metadata.labels
+        && namespaceObject.metadata.labels['mainbus.hardstaq.com/layer'] == 'customer'
+      message: The customer repository writes only into customer namespaces (c-<name>).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-objects
+spec:
+  policyName: mainbus-customer-objects
+  validationActions: [Deny]
+---
+# Its own policy, so the expression is type-checked against RoleBinding only.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-objects-bindings
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [rolebindings]
+  matchConditions:
+    - name: customer-objects
+      expression: request.userInfo.username == 'system:serviceaccount:flux-system:customer-objects'
+  validations:
+    # Which role for which group, by the group's name (the groups are
+    # declared in platform/authentik/blueprints). A binding
+    # written before the two groups existed (admin for any customer-* group)
+    # stays valid: only these two groups lose admin, and nobody had them.
+    - expression: >-
+        object.roleRef.apiGroup == 'rbac.authorization.k8s.io' && object.roleRef.kind == 'ClusterRole'
+        && has(object.subjects) && size(object.subjects) > 0
+        && object.subjects.all(s, s.kind == 'Group' && s.name.startsWith('oidc:customer-'))
+        && (object.roleRef.name == 'admin'
+        ? object.subjects.all(s, s.name != 'oidc:customer-developers' && s.name != 'oidc:customer-viewers')
+        : object.roleRef.name == 'edit'
+        ? object.subjects.all(s, s.name == 'oidc:customer-developers')
+        : object.roleRef.name == 'view'
+        && object.subjects.all(s, s.name in ['oidc:customer-developers', 'oidc:customer-viewers']))
+      message: >-
+        The customer repository binds only authentik groups customer-*
+        (oidc:customer-<group>) and only these roles: edit to
+        customer-developers; view to customer-developers or customer-viewers;
+        admin to any other customer-* group.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-objects-bindings
+spec:
+  policyName: mainbus-customer-objects-bindings
+  validationActions: [Deny]

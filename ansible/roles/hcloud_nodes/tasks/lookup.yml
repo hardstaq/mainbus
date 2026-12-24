@@ -1,0 +1,91 @@
+---
+# What the nodes need (mainbus reserve's objects, the snapshot of mainbus
+# node-image, the server type) and what they have (servers and Volumes by
+# their names), before any change: GETs only. hcloud_nodes_found is the
+# judgement's input (vars/main.yml, hcloud_nodes_plan).
+- name: Look up the servers
+  hetzner.hcloud.server_info:
+    name: "{{ item }}"
+  loop: "{{ hcloud_nodes_nodes }}"
+  register: hcloud_nodes_server_info
+
+- name: Look up the Volumes
+  hetzner.hcloud.volume_info:
+    name: "{{ item.0 }}-{{ item.1 }}"
+  loop: "{{ hcloud_nodes_nodes | product(hcloud_nodes_volume_kinds) | list }}"
+  loop_control:
+    label: "{{ item.0 }}-{{ item.1 }}"
+  register: hcloud_nodes_volume_info
+
+- name: Look up the Network
+  hetzner.hcloud.network_info:
+    name: "{{ hcloud_nodes_names.network }}"
+  register: hcloud_nodes_network_info
+  when: hcloud_nodes_state == 'present'
+
+- name: Look up the Firewall
+  hetzner.hcloud.firewall_info:
+    name: "{{ hcloud_nodes_names.firewall }}"
+  register: hcloud_nodes_firewall_info
+  when: hcloud_nodes_state == 'present'
+
+# No placement_group_info module in hetzner.hcloud 7.3.0: the module itself
+# in check mode, without labels or type, only reads (as mainbus reserve does).
+- name: Look up the placement group
+  hetzner.hcloud.placement_group:
+    name: "{{ hcloud_nodes_names.placement_group }}"
+  check_mode: true
+  changed_when: false
+  register: hcloud_nodes_placement_group_info
+  when: hcloud_nodes_state == 'present'
+
+- name: Look up the SSH key
+  hetzner.hcloud.ssh_key_info:
+    name: "{{ hcloud_nodes_names.ssh_key }}"
+  register: hcloud_nodes_ssh_key_info
+  when: hcloud_nodes_state == 'present'
+
+- name: Look up the nodes' Primary IPs
+  hetzner.hcloud.primary_ip_info:
+    name: "{{ item }}"
+  loop: "{{ hcloud_nodes_nodes }}"
+  register: hcloud_nodes_primary_ip_info
+  when: hcloud_nodes_state == 'present'
+
+- name: Look up the server type
+  hetzner.hcloud.server_type_info:
+    name: "{{ hcloud_nodes_server_type }}"
+  register: hcloud_nodes_server_type_info
+  when: hcloud_nodes_state == 'present'
+
+- name: Look up the snapshots of the release's OS
+  hetzner.hcloud.image_info:
+    type: snapshot
+    label_selector: "{{ hcloud_nodes_snapshot_selector }}"
+  register: hcloud_nodes_image_info
+  when: hcloud_nodes_state == 'present'
+
+- name: What exists (null where nothing has the name)
+  ansible.builtin.set_fact:
+    hcloud_nodes_found:
+      servers: >-
+        {{ dict(hcloud_nodes_server_info.results | map(attribute='item')
+                | zip(hcloud_nodes_server_info.results | map(attribute='hcloud_server_info')
+                      | map('default', [none], true) | map('first'))) }}
+      volumes: >-
+        {{ dict(hcloud_nodes_volume_info.results | map(attribute='item') | map('join', '-')
+                | zip(hcloud_nodes_volume_info.results | map(attribute='hcloud_volume_info')
+                      | map('default', [none], true) | map('first'))) }}
+      reserve:
+        network: "{{ hcloud_nodes_network_info.hcloud_network_info | default([]) | first | default(none) }}"
+        firewall: "{{ hcloud_nodes_firewall_info.hcloud_firewall_info | default([]) | first | default(none) }}"
+        placement_group: "{{ hcloud_nodes_placement_group_info.hcloud_placement_group | default(none) }}"
+        ssh_key: "{{ hcloud_nodes_ssh_key_info.hcloud_ssh_key_info | default([]) | first | default(none) }}"
+      primary_ips: >-
+        {{ dict((hcloud_nodes_primary_ip_info.results | default([])) | map(attribute='item')
+                | zip((hcloud_nodes_primary_ip_info.results | default([]))
+                      | map(attribute='hcloud_primary_ip_info', default=[])
+                      | map('default', [none], true) | map('first'))) }}
+      snapshots: "{{ hcloud_nodes_image_info.hcloud_image_info | default([]) }}"
+      server_type: >-
+        {{ hcloud_nodes_server_type_info.hcloud_server_type_info | default([]) | first | default(none) }}

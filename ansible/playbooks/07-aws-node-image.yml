@@ -1,0 +1,17 @@
+---
+# `mainbus node-image -e <env>` on AWS (ADR-0046, "Node OS image";
+# https://docs.hardstaq.com/mainbus/aws.html#mainbus-node-image):
+# the nodes' AMI, after 05-aws-reserve.yml, built from
+# the raw image the release file pins straight from the workstation through
+# the EBS direct APIs (its sha256 checked before anything is sent), tagged so
+# mainbus up finds it. Run by bin/mainbus, which holds the environment's lock
+# and hands the cluster_write key to this process only.
+- name: AWS, the nodes' AMI
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  roles:
+    - aws_image

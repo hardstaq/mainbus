@@ -1,0 +1,21 @@
+---
+# Monitoring logs (ADR-0012): Loki. The namespace comes from
+# platform/namespaces/mainbus-monitoring.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - helmrepository.yaml
+  - helmrelease.yaml
+# Loki's storage values, in their own file: the environment's object store
+# (storage-object-store.yaml, README.md "Storage").
+configMapGenerator:
+  - name: loki-storage-values
+    namespace: mainbus-monitoring
+    files:
+      - values.yaml=storage-object-store.yaml
+    options:
+      # A fixed name, because the HelmRelease references it by name; the
+      # label makes helm-controller reconcile when it changes.
+      disableNameSuffixHash: true
+      labels:
+        reconcile.fluxcd.io/watch: Enabled

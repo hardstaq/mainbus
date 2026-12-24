@@ -1,0 +1,38 @@
+---
+# On every server, only once the etcd drill passed: what the restore moved
+# aside goes. On the other servers the old db directory, after its local
+# snapshots (the scheduled ones) are copied back into the new one, where
+# RKE2 lists them again; on the first server the db/etcd-old-<timestamp>
+# directory RKE2 made during this drill. A failed drill leaves both, for a
+# look and as a way back (https://docs.hardstaq.com/mainbus/drills.html#when-the-etcd-drill-stops).
+
+- name: Keep the local snapshots, then remove the old database on {{ inventory_hostname }}
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: >-
+      set -euo pipefail;
+      old={{ (release_drill_etcd_db_dir ~ '-before-drill-' ~ release_drill_id) | quote }};
+      [ -d "$old" ] || exit 0;
+      new={{ release_drill_etcd_snapshot_dir | quote }}; mkdir -p "$new";
+      for f in "$old"/snapshots/*; do
+      [ -f "$f" ] || continue; [ -e "$new/${f##*/}" ] || cp -a -- "$f" "$new/";
+      done;
+      rm -rf -- "$old"; echo removed
+  register: release_drill_etcd_tidy_peer
+  changed_when: "'removed' in release_drill_etcd_tidy_peer.stdout"
+  when: inventory_hostname != groups['rke2_servers'] | first
+
+- name: Remove the database RKE2 moved aside during this drill
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: >-
+      set -euo pipefail;
+      for d in {{ release_drill_etcd_db_dir | quote }}/etcd-old-*; do
+      [ -d "$d" ] || continue; ts=${d##*-};
+      case "$ts" in ''|*[!0-9]*) continue ;; esac;
+      [ "$ts" -ge {{ release_drill_started | int }} ] || continue;
+      rm -rf -- "$d"; echo "removed $d";
+      done
+  register: release_drill_etcd_tidy_first
+  changed_when: "'removed' in release_drill_etcd_tidy_first.stdout"
+  when: inventory_hostname == groups['rke2_servers'] | first

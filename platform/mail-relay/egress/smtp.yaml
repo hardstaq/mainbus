@@ -1,0 +1,94 @@
+---
+# Mail leaves the platform only through the Mail Relay (ADR-0018; ../README.md,
+# "SMTP egress"). No platform pod but the
+# relay's reaches an SMTP port (TCP 25, 465, 587, 2525) anywhere: not the
+# internet, not a node, not another pod. The one exception is the relay
+# itself on 587. So an administrator who types a provider's SMTP host into
+# authentik (an email stage without the global settings), Forgejo, Grafana,
+# Vaultwarden or anything else gets a timeout, not a mail that skipped the
+# relay's sender check and queue.
+#
+# A ClusterNetworkPolicy of tier Admin, like the customer boundary
+# (platform/customer-namespaces/policy/network.yaml, whose comments say how
+# Canal's Calico reads it). Not a Kubernetes NetworkPolicy: those only
+# allow, so one "everything but SMTP" policy per namespace would turn every
+# pod of the namespace egress-isolated (ICMP and other protocols dropped),
+# widen the pods that already have an egress allow list (Alertmanager's in
+# mainbus-monitoring: allow lists add up), and be undone by any other
+# NetworkPolicy in the namespace that allows egress, a chart's included.
+# Here Deny runs before every NetworkPolicy, and nothing in a namespace can
+# reopen it.
+#
+# Rules run in order, the first match decides, and no rule accepts: Pass
+# hands the packet to the Kubernetes NetworkPolicies (Alertmanager's and
+# wg-portal's admit the relay; namespaces without one admit everything).
+# Every other packet, every other port among them, matches no rule and is
+# passed by the tier's default action: nothing else changes.
+#
+# Calico replaces a rule it cannot convert with a deny-all for the subject
+# (libcalico-go k8s/conversion/clusternetworkpolicy.go), so the rules use
+# only what that file converts: pods and networks peers, TCP port numbers.
+apiVersion: policy.networking.k8s.io/v1alpha2
+kind: ClusterNetworkPolicy
+metadata:
+  name: mainbus-smtp-egress
+spec:
+  tier: Admin
+  # After the customer boundary (100); the two subjects never overlap.
+  priority: 200
+  # Every namespace that is not a customer's, except the relay's own (its
+  # NetworkPolicy lets it reach the upstream's port only) and kube-system
+  # (RKE2's own: CoreDNS, Traefik, metrics-server, none of which sends
+  # mail; kept out so that Traefik still reaches a customer pod on any
+  # port, and so that a mistake here cannot take DNS or ingress with it).
+  # Customer namespaces are the customer's own and out of this block (the
+  # customer boundary already keeps them off the relay).
+  subject:
+    namespaces:
+      matchExpressions:
+        - key: mainbus.hardstaq.com/layer
+          operator: NotIn
+          values: [customer]
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, mainbus-mail-relay]
+  egress:
+    # The Mail Relay's pods (the chart's selector labels), on its SMTP port.
+    # Calico judges after kube-proxy, so this is
+    # mail-relay.mainbus-mail-relay.svc:587 as well.
+    - name: mail-relay
+      action: Pass
+      to:
+        - pods:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: mainbus-mail-relay
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: mail
+                app.kubernetes.io/instance: mail-relay
+      protocols:
+        - tcp:
+            destinationPort:
+              number: 587
+    # Every IPv4 address, pods and nodes included (the cluster is IPv4
+    # only; mainbus test checks each environment's pod network): SMTP (25),
+    # submission over TLS (465), submission (587) and the alternative
+    # submission port many providers offer (2525).
+    - name: smtp
+      action: Deny
+      to:
+        - networks: [0.0.0.0/0]
+      protocols:
+        - tcp:
+            destinationPort:
+              number: 25
+        - tcp:
+            destinationPort:
+              number: 465
+        - tcp:
+            destinationPort:
+              number: 587
+        - tcp:
+            destinationPort:
+              number: 2525

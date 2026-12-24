@@ -1,0 +1,395 @@
+---
+# Rolling maintenance of one RKE2 server (`mainbus maintain`, ADR-0002 and
+# ADR-0014). Run from a play with `serial: 1` and `any_errors_fatal: true`:
+# any failure stops the whole run, and a node that failed stays cordoned.
+# https://docs.hardstaq.com/mainbus/maintenance.html describes the procedure and how to recover.
+
+- name: Check that one server can be down without losing etcd quorum
+  ansible.builtin.assert:
+    that: groups['rke2_servers'] | length >= 3
+    fail_msg: >-
+      Rolling maintenance needs at least three servers; with
+      {{ groups['rke2_servers'] | length }}, rebooting one stops etcd.
+    quiet: true
+
+- name: Check the update method
+  ansible.builtin.assert:
+    that: node_maintenance_update_method in ['up', 'patch', 'dup']
+    fail_msg: "node_maintenance_update_method must be up, patch or dup, not {{ node_maintenance_update_method }}."
+    quiet: true
+
+# 1. Before touching this node: the whole cluster is healthy.
+
+- name: Read the cluster state
+  ansible.builtin.include_tasks: cluster_state.yml
+
+- name: Check that the cluster is healthy before {{ node_maintenance_node }}
+  ansible.builtin.assert:
+    that: problems | length == 0
+    fail_msg: "Not touching {{ node_maintenance_node }}: {{ problems | join('; ') }}"
+    success_msg: >-
+      {{ node_maintenance_nodes | length }} nodes Ready, etcd healthy,
+      {{ 'no Longhorn volume degraded' if node_maintenance_longhorn else 'Longhorn not installed yet' }}.
+  vars:
+    problems: "{{ node_maintenance_node_problems + node_maintenance_etcd_problems + node_maintenance_volume_problems }}"
+
+# A snapshot nobody has booted yet is unknown work (a manual
+# transactional-update, an earlier run that stopped before its reboot). The
+# RKE2 installer would also silently drop it, as it builds on the booted
+# snapshot. Decide by hand: reboot into it, or `transactional-update rollback`.
+- name: Read the snapshot state and stop if one is pending
+  ansible.builtin.import_tasks: check_no_pending_snapshot.yml
+  vars:
+    node_maintenance_snapshot_fail_msg: >-
+      {{ node_maintenance_node }} has a snapshot that was never booted
+      (booted #{{ node_maintenance_snapshot.current }}, default
+      #{{ node_maintenance_snapshot.default }}, reboot-needed
+      '{{ node_maintenance_snapshot.reboot_needed }}'). See "A snapshot is
+      pending" in https://docs.hardstaq.com/mainbus/maintenance.html.
+
+- name: Read the installed RKE2 version
+  ansible.builtin.command: rpm -q --queryformat '%{VERSION}' rke2-server  # noqa: command-instead-of-module
+  register: node_maintenance_rke2_rpm
+  changed_when: false
+
+- name: Check that the RKE2 version change is allowed
+  ansible.builtin.assert:
+    that: node_maintenance_rke2_problems | length == 0
+    fail_msg: "{{ node_maintenance_rke2_problems | join('; ') }}"
+    success_msg: >-
+      RKE2 {{ node_maintenance_rke2_installed }}
+      {{ ('to ' ~ node_maintenance_rke2_target) if node_maintenance_rke2_upgrade else 'is current' }}.
+
+# 2. On Hetzner Cloud and aws the VPN address leaves the node first
+# (ADR-0038, "What the make targets mean on hcloud"; ADR-0046): keepalived
+# stops here (its notify writes STOP, and the reconcile here skips from then
+# on), another server becomes MASTER and takes the address with its own
+# credential (Hetzner's Floating IP with its token, AWS's Elastic IP with
+# its instance profile). The provider delivers it here until then, so the
+# VPN works throughout. Waited for on the other servers, by what their
+# reconcile last read from the provider: no credential in this run. If none
+# takes it, keepalived starts again here and the node is not touched.
+
+- name: The VPN address leaves {{ node_maintenance_node }}
+  when: node_maintenance_keepalived | bool
+  block:
+    - name: Read the other servers' VPN address reports before the stop
+      ansible.builtin.script:
+        cmd: vpn-address-state.sh {{ node_maintenance_vrrp_state_file }} {{ node_maintenance_vpn_address_textfile }}
+      delegate_to: "{{ node_maintenance_vpn_server }}"
+      loop: "{{ node_maintenance_peers }}"
+      loop_control:
+        loop_var: node_maintenance_vpn_server
+      register: node_maintenance_vpn_before_cmd
+      changed_when: false
+
+    - name: Stop keepalived on {{ node_maintenance_node }}
+      ansible.builtin.systemd_service:
+        name: keepalived.service
+        state: stopped
+
+    - name: Wait until each other server's report is fresh, and its reconcile done if it is MASTER
+      ansible.builtin.script:
+        cmd: vpn-address-state.sh {{ node_maintenance_vrrp_state_file }} {{ node_maintenance_vpn_address_textfile }}
+      delegate_to: "{{ node_maintenance_vpn_server }}"
+      loop: "{{ node_maintenance_peers }}"
+      loop_control:
+        loop_var: node_maintenance_vpn_server
+      register: node_maintenance_vpn_cmd
+      # rc first: a failed read has no JSON to judge.
+      until: node_maintenance_vpn_cmd.rc == 0 and node_maintenance_vpn_peer_settled | bool
+      retries: "{{ (node_maintenance_vpn_address_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      changed_when: false
+
+    - name: Check that another server holds the VPN address
+      ansible.builtin.assert:
+        that: node_maintenance_vpn_holders | length > 0
+        fail_msg: no other server says {{ node_maintenance_vpn_provider }} routes {{ node_maintenance_vpn_name }} to it
+        success_msg: >-
+          {{ node_maintenance_vpn_holders | join(', ') }} holds the VPN address; keepalived is stopped on
+          {{ node_maintenance_node }} until the end of its turn.
+  rescue:
+    - name: Start keepalived again on {{ node_maintenance_node }}
+      ansible.builtin.systemd_service:
+        name: keepalived.service
+        state: started
+
+    - name: Stop the run, leaving untouched {{ node_maintenance_node }}
+      ansible.builtin.fail:
+        msg: >-
+          Not touching {{ node_maintenance_node }}: no other server reported holding {{ node_maintenance_vpn_name }}
+          within {{ node_maintenance_vpn_address_timeout }} s of keepalived stopping here
+          ({{ ansible_failed_result.msg | default('') }}; reports:
+          {{ node_maintenance_vpn_reports | join('; ') | default('none', true) }}). keepalived runs again
+          on {{ node_maintenance_node }}, which keeps the address if {{ node_maintenance_vpn_provider }} still
+          routes it here. See
+          "When a run stopped" in https://docs.hardstaq.com/mainbus/maintenance.html.
+
+# 3. Cordon, move the single replicas elsewhere first (ADR-0032,
+# node_evacuate), then drain. Evictions respect PodDisruptionBudgets (no
+# --disable-eviction); unmanaged pods block the drain (no --force).
+# DaemonSet pods stay (Canal, Longhorn's manager); emptyDir data of evicted
+# pods is lost, as with any reschedule.
+
+- name: Move the single replicas off {{ node_maintenance_node }}
+  ansible.builtin.include_role:
+    name: node_evacuate
+  vars:
+    node_evacuate_node: "{{ node_maintenance_node }}"
+    node_evacuate_kubectl: "{{ mainbus_rke2_kubectl_vip }}"
+    node_evacuate_delegate: "{{ node_maintenance_peer }}"
+
+# One Longhorn replica (storage.replicas 1, any provider; on aws the
+# default, ADR-0046 "Storage"): the node's replicas are rebuilt on the
+# other nodes while it still runs and serves them, before its drain
+# (vars/main.yml says why). Longhorn stops scheduling there and evicts; the
+# run waits, bounded, until the node holds no replica. A request already
+# there (a run that stopped after it) is not patched again. Past the wait
+# the run stops with the node cordoned and the request in place; the step
+# after the uncordon clears it once the node is back.
+- name: Move the Longhorn replicas off {{ node_maintenance_node }}
+  when: node_maintenance_longhorn | bool and node_maintenance_longhorn_evict | bool
+  block:
+    - name: Read Longhorn's node {{ node_maintenance_node }}
+      ansible.builtin.command:
+        cmd: "{{ node_maintenance_lh }} get nodes.longhorn.io {{ node_maintenance_node }} --ignore-not-found -o json"
+      delegate_to: "{{ node_maintenance_peer }}"
+      register: node_maintenance_lhnode_cmd
+      changed_when: false
+
+    - name: Ask Longhorn to evict and place nothing new on {{ node_maintenance_node }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ node_maintenance_lh }} patch nodes.longhorn.io {{ node_maintenance_node }}
+          --type merge -p '{"spec": {"allowScheduling": false, "evictionRequested": true}}'
+      delegate_to: "{{ node_maintenance_peer }}"
+      changed_when: true
+      when: node_maintenance_lhnode_json | length > 0 and not node_maintenance_lhnode_evicting | bool
+
+    - name: Wait until no Longhorn replica is left on {{ node_maintenance_node }}
+      ansible.builtin.command:
+        cmd: "{{ node_maintenance_lh }} get replicas.longhorn.io -o json"
+      delegate_to: "{{ node_maintenance_peer }}"
+      register: node_maintenance_replicas_cmd
+      # rc first: a failed read would otherwise look like "no replicas".
+      until: node_maintenance_replicas_cmd.rc == 0 and node_maintenance_longhorn_replicas_here | length == 0
+      retries: "{{ (node_maintenance_longhorn_evict_timeout | int / 10) | round(0, 'ceil') | int }}"
+      delay: 10
+      changed_when: false
+  rescue:
+    - name: Stop the run, cordoned and with the eviction still requested, on {{ node_maintenance_node }}
+      ansible.builtin.fail:
+        msg: >-
+          Not draining {{ node_maintenance_node }}: it still holds Longhorn replicas after
+          {{ node_maintenance_longhorn_evict_timeout }} s of eviction
+          ({{ node_maintenance_longhorn_replicas_here | join(', ') | default('unknown: the read failed', true) }};
+          {{ ansible_failed_result.msg | default('') }}). With storage.replicas 1 each is a volume's only
+          copy. The node stays cordoned with Longhorn's eviction requested: look at those replicas in
+          Longhorn (a volume that cannot attach, no other node with room), then run mainbus maintain again.
+          See "When a run stopped" in https://docs.hardstaq.com/mainbus/maintenance.html.
+
+- name: Drain {{ node_maintenance_node }}
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl_vip }} drain {{ node_maintenance_node }}
+      --ignore-daemonsets --delete-emptydir-data
+      --timeout={{ node_maintenance_drain_timeout }}
+  delegate_to: "{{ node_maintenance_peer }}"
+  changed_when: true
+
+# 4. RKE2 first, then the OS: each transactional-update run builds on the
+# booted snapshot unless told to --continue, and the installer cannot be
+# told. The OS update then continues from the installer's snapshot, so both
+# land in one snapshot and one reboot.
+
+# On the running system, before any new snapshot exists.
+- name: Keep the RKE2 repository out of OS updates
+  ansible.builtin.include_role:
+    name: rke2_server
+    tasks_from: repository
+
+- name: Upgrade RKE2
+  when: node_maintenance_rke2_upgrade | bool
+  block:
+    - name: Snapshot etcd before the first server moves to {{ release.kubernetes.rke2.version }}
+      ansible.builtin.command:
+        cmd: /usr/bin/rke2 etcd-snapshot save --name {{ node_maintenance_etcd_snapshot_name }}
+      changed_when: true
+      when: node_maintenance_first_upgrade | bool
+
+    - name: Install into a new snapshot RKE2 {{ release.kubernetes.rke2.version }}
+      ansible.builtin.include_role:
+        name: rke2_server
+        tasks_from: install
+
+- name: Update the OS into a new snapshot ({{ node_maintenance_update_method }})
+  ansible.builtin.command:
+    cmd: transactional-update --continue --non-interactive {{ node_maintenance_update_method }}
+  register: node_maintenance_update
+  # "zypper: nothing to update" exits 0 and leaves no snapshot.
+  changed_when: "'New default snapshot is' in node_maintenance_update.stdout"
+
+- name: Read the snapshot state after the changes
+  ansible.builtin.script:
+    cmd: snapshot-state.sh
+  register: node_maintenance_snapshot_cmd
+  changed_when: false
+
+# 5. Reboot only into a new snapshot. Fixed as facts now: the state is read
+# again after the reboot, and a block's condition is checked for every task.
+
+- name: Decide whether to reboot
+  ansible.builtin.set_fact:
+    node_maintenance_reboot: "{{ node_maintenance_snapshot_pending | bool }}"
+    node_maintenance_expected_snapshot: "{{ node_maintenance_snapshot.default | int }}"
+
+- name: Reboot into the new snapshot
+  when: node_maintenance_reboot | bool
+  block:
+    # Returns only once the same node is fully booted (node_reboot).
+    - name: Reboot into snapshot {{ node_maintenance_expected_snapshot }}
+      ansible.builtin.include_role:
+        name: node_reboot
+      vars:
+        node_reboot_timeout: "{{ node_maintenance_reboot_timeout }}"
+
+    - name: Read the snapshot state after the reboot
+      ansible.builtin.script:
+        cmd: snapshot-state.sh
+      register: node_maintenance_snapshot_cmd
+      changed_when: false
+
+    # health-checker rolls a snapshot back on its own when it fails to boot
+    # (ADR-0014); the node then runs the old system. Stop and look.
+    - name: Check that the node booted the new snapshot
+      ansible.builtin.assert:
+        that: node_maintenance_snapshot.current | int == node_maintenance_expected_snapshot | int
+        fail_msg: >-
+          {{ node_maintenance_node }} booted snapshot #{{ node_maintenance_snapshot.current }},
+          not the new #{{ node_maintenance_expected_snapshot }}: it was rolled back at boot. It stays
+          cordoned; see https://docs.hardstaq.com/mainbus/maintenance.html.
+        quiet: true
+
+    # An OS update can bring a new transactional-update.conf or presets.
+    - name: Check the update settings in the new snapshot
+      ansible.builtin.include_role:
+        name: node_base
+        tasks_from: check_no_self_update
+
+    - name: Read the RKE2 version after the reboot
+      ansible.builtin.command: rpm -q --queryformat '%{VERSION}' rke2-server  # noqa: command-instead-of-module
+      register: node_maintenance_rke2_rpm
+      changed_when: false
+
+    - name: Check that RKE2 is at the release version
+      ansible.builtin.assert:
+        that: not node_maintenance_rke2_upgrade
+        fail_msg: >-
+          rke2-server is {{ node_maintenance_rke2_installed }}, the release says
+          {{ node_maintenance_rke2_target }}.
+        quiet: true
+
+# 6. Back in service: rke2-server, the API through the VIP, the node Ready,
+# etcd healthy with every member. Checked even without a reboot.
+
+# Waits only; the systemd module would start it.
+- name: Wait for rke2-server
+  ansible.builtin.command: systemctl is-active rke2-server.service  # noqa: command-instead-of-module
+  register: node_maintenance_rke2_active
+  until: node_maintenance_rke2_active.rc == 0
+  retries: 60
+  delay: 10
+  changed_when: false
+
+- name: Wait for the API through the VIP
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl_vip }} get --raw /readyz"
+  register: node_maintenance_readyz
+  until: node_maintenance_readyz.rc == 0
+  retries: 60
+  delay: 10
+  changed_when: false
+
+- name: Wait for the node to be Ready
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl_vip }} wait --for=condition=Ready
+      node/{{ node_maintenance_node }} --timeout={{ node_maintenance_ready_timeout }}
+  delegate_to: "{{ node_maintenance_peer }}"
+  register: node_maintenance_ready
+  # Retried only for the VIP moving between servers mid-call.
+  until: node_maintenance_ready.rc == 0
+  retries: 3
+  delay: 10
+  changed_when: false
+
+- name: Wait for etcd to be healthy with every member
+  ansible.builtin.script:
+    cmd: etcd-state.sh
+  delegate_to: "{{ node_maintenance_peer }}"
+  register: node_maintenance_etcd_cmd
+  # rc first: a failed read has no JSON to judge.
+  until: node_maintenance_etcd_cmd.rc == 0 and node_maintenance_etcd_problems | length == 0
+  retries: "{{ node_maintenance_etcd_retries }}"
+  delay: 10
+  changed_when: false
+
+# On Hetzner Cloud the node back in the VRRP election. After a reboot
+# keepalived already runs (enabled at boot), which is harmless: nopreempt
+# keeps the MASTER where it is, and its etcd check failed until the member
+# was back. Without a reboot it starts here.
+- name: Start keepalived again on {{ node_maintenance_node }}
+  ansible.builtin.systemd_service:
+    name: keepalived.service
+    state: started
+  when: node_maintenance_keepalived | bool
+
+# 7. Uncordon.
+
+- name: Uncordon {{ node_maintenance_node }}
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl_vip }} uncordon {{ node_maintenance_node }}"
+  delegate_to: "{{ node_maintenance_peer }}"
+  register: node_maintenance_uncordon
+  until: node_maintenance_uncordon.rc == 0
+  retries: 3
+  delay: 10
+  changed_when: "'already uncordoned' not in node_maintenance_uncordon.stdout"
+
+# Longhorn may place replicas on the node again, and its eviction request
+# is cleared (storage.replicas 1). Nothing moves back by itself: new
+# replicas land where Longhorn schedules them. Not patched when already
+# cleared, so a second run changes nothing.
+- name: Let Longhorn place replicas again on {{ node_maintenance_node }}
+  when: node_maintenance_longhorn | bool and node_maintenance_longhorn_evict | bool
+  block:
+    - name: Read Longhorn's node after the return of {{ node_maintenance_node }}
+      ansible.builtin.command:
+        cmd: "{{ node_maintenance_lh }} get nodes.longhorn.io {{ node_maintenance_node }} --ignore-not-found -o json"
+      delegate_to: "{{ node_maintenance_peer }}"
+      register: node_maintenance_lhnode_cmd
+      changed_when: false
+
+    - name: Allow scheduling and clear the eviction request on {{ node_maintenance_node }}
+      ansible.builtin.command:
+        cmd: >-
+          {{ node_maintenance_lh }} patch nodes.longhorn.io {{ node_maintenance_node }}
+          --type merge -p '{"spec": {"allowScheduling": true, "evictionRequested": false}}'
+      delegate_to: "{{ node_maintenance_peer }}"
+      changed_when: true
+      when: node_maintenance_lhnode_json | length > 0 and not node_maintenance_lhnode_cleared | bool
+
+# 8. Longhorn rebuilds what this node held before the next node goes down.
+
+- name: Wait until no Longhorn volume is degraded
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl_vip }} get volumes.longhorn.io --all-namespaces -o json"
+  delegate_to: "{{ node_maintenance_peer }}"
+  register: node_maintenance_volumes_cmd
+  # rc first: a failed read would otherwise look like "no volumes".
+  until: node_maintenance_volumes_cmd.rc == 0 and node_maintenance_volume_problems | length == 0
+  retries: "{{ (node_maintenance_longhorn_timeout | int / 10) | round(0, 'ceil') | int }}"
+  delay: 10
+  changed_when: false
+  when: node_maintenance_longhorn | bool

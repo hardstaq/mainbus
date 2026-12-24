@@ -1,0 +1,11 @@
+---
+# The official authentik chart (goauthentik/helm). The version is pinned in
+# the HelmRelease and must match releases/<version>.yaml (identity.authentik).
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: authentik
+  namespace: mainbus-authentik
+spec:
+  url: https://charts.goauthentik.io
+  interval: 12h

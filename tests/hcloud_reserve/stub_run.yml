@@ -1,0 +1,75 @@
+---
+# mainbus reserve (roles/hcloud_reserve, playbooks/05-reserve.yml) against the
+# stub Hetzner API (tests/hcloud_stub, as a process: serve.py), with
+# examples/environments/hcloud-sample's inventory and its provider.yml written to a
+# temporary directory. In order: a drift check (check mode, Read token) of
+# the empty project writes nothing; the first run creates every object and
+# writes provider.yml with what the stub gave; a second run changes
+# nothing; drift made by hand (a Firewall rule, a health check, the retired
+# Git over SSH service) is reported by a check run that writes nothing, and
+# put back by a run, which deletes that service and leaves
+# the VPN Floating IP on the server keepalived gave it to; state absent
+# deletes in order and removes the file; objects of the same name without
+# this environment's label are refused, never changed or deleted; an
+# environment in a location outside fsn1, nbg1, hel1 is refused before any
+# call. Run by mainbus test; the tokens are throwaways, and no run prints them.
+- name: The mainbus reserve run on the stub API
+  hosts: localhost
+  gather_facts: false
+  vars:
+    repo: "{{ playbook_dir | dirname | dirname }}"
+    reserve_dir: "{{ reserve_tmp.path }}"
+    provider_file: "{{ reserve_dir }}/provider.yml"
+    env: hcloud-sample
+    nodes: [mainbus-node-1, mainbus-node-2, mainbus-node-3]
+    api_headers:
+      Authorization: Bearer {{ write_token }}
+  tasks:
+    - name: Create the test directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-hcloud-reserve-test-
+      register: reserve_tmp
+
+    - name: Two throwaway tokens, the project's Write and Read
+      ansible.builtin.set_fact:
+        write_token: "{{ lookup('ansible.builtin.password', '/dev/null', chars=token_chars, length=64) }}"
+        read_token: "{{ lookup('ansible.builtin.password', '/dev/null', chars=token_chars, length=64) }}"
+      vars:
+        token_chars: [ascii_letters, digits]
+
+    - name: Start the stub API
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ repo }}/tests/hcloud_stub/serve.py", "{{ reserve_dir }}/stub.json"]
+      environment:
+        STUB_TOKEN: "{{ write_token }}"
+        STUB_READ_TOKEN: "{{ read_token }}"
+      async: 600
+      poll: 0
+      changed_when: false
+
+    - name: Wait for the stub API
+      ansible.builtin.wait_for:
+        path: "{{ reserve_dir }}/stub.json"
+        timeout: 30
+
+    - name: Where the stub API answers
+      ansible.builtin.set_fact:
+        stub: "{{ lookup('ansible.builtin.file', reserve_dir ~ '/stub.json') | from_json }}"
+
+    - name: The cases
+      block:
+        - name: The cases
+          ansible.builtin.include_tasks: cases.yml
+      always:
+        - name: Stop the stub API
+          ansible.builtin.uri:
+            url: "{{ stub.control }}/quit"
+            method: POST
+            body_format: json
+            body: {}
+
+        - name: Remove the test directory
+          ansible.builtin.file:
+            path: "{{ reserve_dir }}"
+            state: absent

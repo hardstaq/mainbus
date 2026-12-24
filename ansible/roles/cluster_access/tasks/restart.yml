@@ -1,0 +1,40 @@
+---
+# Restarts RKE2 on this server so its API server starts with the argument and
+# the mount of the drop-in (RKE2 rewrites the static pod, the kubelet replaces
+# the API server; etcd's manifest is unchanged and keeps running). The cluster
+# is checked before and after, so a problem stops the run on this server.
+#
+# A fallback since rke2_server writes the drop-in before RKE2's first start
+# (tasks/first_start.yml): only a server installed before that, or one whose
+# drop-in changed, comes here. A new environment restarts no server.
+
+- name: Check that the cluster is healthy before restarting {{ inventory_hostname }}
+  ansible.builtin.include_tasks: health.yml
+
+- name: Restart rke2-server
+  ansible.builtin.systemd_service:
+    name: rke2-server.service
+    state: restarted
+
+# The old API server can still answer for a moment after the restart; wait
+# for the one started with the argument.
+- name: Wait for the API server started with the authentication configuration
+  ansible.builtin.command:
+    cmd: pgrep -f -- '--authentication-config={{ cluster_access_pod_dir }}/{{ cluster_access_config_name }}'
+  register: cluster_access_pgrep
+  until: cluster_access_pgrep.rc == 0
+  retries: "{{ cluster_access_ready_retries }}"
+  delay: 5
+  changed_when: false
+
+- name: Wait for the local API server to be ready
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} get --raw /readyz"
+  register: cluster_access_readyz
+  until: cluster_access_readyz.rc == 0
+  retries: "{{ cluster_access_ready_retries }}"
+  delay: 5
+  changed_when: false
+
+- name: Check that the cluster is healthy after restarting {{ inventory_hostname }}
+  ansible.builtin.include_tasks: health.yml

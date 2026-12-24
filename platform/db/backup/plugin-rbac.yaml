@@ -1,0 +1,29 @@
+---
+# What the Barman Cloud plugin's sidecar Role grants on Secrets, held by the
+# plugin itself so that Kubernetes lets it create that Role
+# (platform/barman-cloud/rbac.yaml). Only the ObjectStore's credentials, by
+# name: rename backup-s3 in objectstore.yaml and here together.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: plugin-barman-cloud-credentials
+  namespace: mainbus-db
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [backup-s3]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: plugin-barman-cloud-credentials
+  namespace: mainbus-db
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: plugin-barman-cloud-credentials
+subjects:
+  - kind: ServiceAccount
+    name: plugin-barman-cloud
+    namespace: cnpg-system

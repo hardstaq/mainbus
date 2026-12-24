@@ -1,0 +1,644 @@
+---
+# The cases of stub_run.yml, in order, on one stub.
+
+# mainbus reserve's objects, then what mainbus up would add.
+- name: The run of mainbus reserve, for the stable objects
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: mainbus reserve
+    run_playbook: 05-reserve.yml
+
+- name: The run of mainbus reserve made its objects
+  ansible.builtin.assert:
+    that: run.rc | int == 0
+    fail_msg: "{{ run.failed }}"
+    quiet: true
+
+- name: The generated secrets mainbus up would have written
+  ansible.builtin.copy:
+    content: "{{ item }}\n"
+    dest: "{{ secrets_dir }}/{{ item }}"
+    mode: "0600"
+  loop: [age.key, mainbus-ca.crt, mainbus-ca.key.age, kubeconfig, known_hosts, rke2-token]
+
+- name: Read the stub
+  ansible.builtin.include_tasks: ../hcloud_reserve/objects.yml
+
+- name: What mainbus reserve wrote
+  ansible.builtin.set_fact:
+    reserved_sum: "{{ provider_sum }}"
+    reserved: "{{ objects }}"
+
+- name: The servers and Volumes mainbus up would make
+  ansible.builtin.include_tasks: servers.yml
+  vars:
+    fip_holder: mainbus-node-1
+
+- name: The node image mainbus node-image would make, protected
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/servers/{{ server_ids['mainbus-node-1'] }}/actions/create_image"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body:
+      type: snapshot
+      description: leap-micro-6.2
+      labels: "{{ ours | combine({'mainbus/os': 'leap-micro-6.2'}) }}"
+    status_code: [201]
+  register: made_snapshot
+
+- name: Protect the node image
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/images/{{ made_snapshot.json.image.id }}/actions/change_protection"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body: {delete: true}
+    status_code: [201]
+
+# Without the variable bin/mainbus sets after the typed code, nothing is
+# called at all, so no protection is lifted.
+- name: A down without the typed code
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a down without the typed code
+
+- name: The down without the typed code calls nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - run.text is search('asks for a typed code')
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.failed }}"
+    quiet: true
+
+- name: A purge without the typed code
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a purge without the typed code
+    run_vars: {mainbus_purge: true}
+
+- name: The purge without the typed code calls nothing and keeps every secret
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - lookup('ansible.builtin.fileglob', secrets_dir ~ '/*', wantlist=True) | length == 8
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.failed }}"
+    quiet: true
+
+- name: A down without a token
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a down without a token
+    run_token: ""
+    run_vars: {mainbus_down_confirmed: true}
+
+- name: The down without a token calls nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - run.text is search('HCLOUD_TOKEN is empty')
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.failed }}"
+    quiet: true
+
+# A server not labelled for the environment: down and purge refuse before
+# any write, and name it.
+- name: A server made by hand in the project
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/seed"
+    method: POST
+    body_format: json
+    body: {kind: servers, name: by-hand, labels: {mainbus/env: other}}
+  register: by_hand
+
+- name: A down with the server made by hand
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a down with a server made by hand
+    run_vars: {mainbus_down_confirmed: true}
+
+- name: The down refuses and writes nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.text is search('not labelled mainbus/env=hcloud-sample. by-hand')
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: A purge with the server made by hand
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a purge with a server made by hand
+    run_vars: {mainbus_down_confirmed: true, mainbus_purge: true}
+
+- name: The purge refuses and writes nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.text is search('not labelled mainbus/env=hcloud-sample. by-hand')
+      - lookup('ansible.builtin.fileglob', secrets_dir ~ '/*', wantlist=True) | length == 8
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: The server made by hand deleted by hand
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/servers/{{ by_hand.json.id }}"
+    method: DELETE
+    headers: "{{ api_headers }}"
+    status_code: [200]
+
+# An environment mainbus reserve's absent would refuse (here: no nodes): purge
+# stops before its first call, so it never deletes the servers, the Volumes
+# and the snapshot and then fails halfway. down does not need it.
+- name: A purge of an environment mainbus reserve refuses
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a purge of an environment mainbus reserve refuses
+    run_vars: {mainbus_down_confirmed: true, mainbus_purge: true, mainbus_node_ips: {}}
+
+- name: The purge mainbus reserve refuses calls nothing and keeps every secret
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - run.text is search('No hosts in mainbus_nodes')
+      - lookup('ansible.builtin.fileglob', secrets_dir ~ '/*', wantlist=True) | length == 8
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.failed }}"
+    quiet: true
+
+# mainbus purge --logs-bucket while the servers are there: refused before any
+# write, and the stub Object Storage is never asked.
+- name: A purge of the logs bucket with the servers still there
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a purge of the logs bucket with the servers still there
+    run_tree: live
+    run_vars: "{{ {'mainbus_down_confirmed': true, 'mainbus_purge': true, 'mainbus_purge_logs_bucket': true}
+                  | combine(s3_vars) }}"
+
+- name: The purge of the logs bucket refuses while servers are there, writes nothing, asks the store nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - "run.text is search('still has servers: mainbus-node-1, mainbus-node-2, mainbus-node-3')"
+      - run.text is search('mainbus down -e hcloud-sample first')
+      - (lookup('ansible.builtin.file', s3.state_file) | from_json).log == []
+      - lookup('ansible.builtin.fileglob', secrets_dir ~ '/*', wantlist=True) | length == 8
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# The role used to carry the option in a variable of its own (hcloud_teardown_logs_bucket), which
+# a group_vars entry or an extra var could set to false while the CLI asked for the purge of the
+# bucket: the option is read from mainbus_purge_logs_bucket where it is acted on, so that variable
+# never skips the refusal while servers exist, the delete, or the check after it.
+- name: A purge of the logs bucket with the servers still there, and hcloud_teardown_logs_bucket false
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a purge of the logs bucket with the servers still there, hcloud_teardown_logs_bucket false
+    run_tree: live
+    run_vars: "{{ {'mainbus_down_confirmed': true, 'mainbus_purge': true, 'mainbus_purge_logs_bucket': true,
+                   'hcloud_teardown_logs_bucket': false} | combine(s3_vars) }}"
+
+- name: The refusal while servers are there does not depend on that variable
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - "run.text is search('still has servers: mainbus-node-1, mainbus-node-2, mainbus-node-3')"
+      - (lookup('ansible.builtin.file', s3.state_file) | from_json).log == []
+      - lookup('ansible.builtin.fileglob', secrets_dir ~ '/*', wantlist=True) | length == 8
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: A delete of the logs bucket without a purge
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a delete of the logs bucket without a purge
+    run_tree: live
+    run_vars: "{{ {'mainbus_down_confirmed': true, 'mainbus_purge_logs_bucket': true} | combine(s3_vars) }}"
+
+- name: The logs bucket is never deleted without a purge
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - run.text is search('only goes with mainbus_purge')
+      - (lookup('ansible.builtin.file', s3.state_file) | from_json).log == []
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.failed }}"
+    quiet: true
+
+- name: A delete of the logs bucket without the typed code
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a delete of the logs bucket without the typed code
+    run_tree: live
+    run_vars: "{{ {'mainbus_purge': true, 'mainbus_purge_logs_bucket': true} | combine(s3_vars) }}"
+
+- name: The logs bucket is never deleted without the typed code
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - run.text is search('asks for a typed code')
+      - (lookup('ansible.builtin.file', s3.state_file) | from_json).log == []
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.failed }}"
+    quiet: true
+
+# On libvirt the logs bucket is in the lab's own Garage VM: refused in the
+# first play, before anything of the lab is touched.
+- name: A purge of the logs bucket of a libvirt environment
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a purge of the logs bucket of a libvirt environment
+    run_inventory: libvirt-sample
+    run_vars: {mainbus_purge: true, mainbus_purge_logs_bucket: true}
+
+- name: A libvirt environment's logs bucket is refused before anything is touched
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - run.text is search('Hetzner Cloud only')
+      - (run.doc.plays | first).tasks | length == 1
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.failed }} {{ run.text }}"
+    quiet: true
+
+# mainbus down.
+- name: Read the stub before down
+  ansible.builtin.include_tasks: ../hcloud_reserve/objects.yml
+
+- name: What down starts from
+  ansible.builtin.set_fact:
+    before_down: "{{ objects }}"
+
+- name: The down
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the down
+    run_vars: {mainbus_down_confirmed: true}
+
+- name: Read the stub after down
+  ansible.builtin.include_tasks: ../hcloud_reserve/objects.yml
+
+- name: The order of the down's protection lifts and deletes
+  ansible.builtin.include_tasks: order.yml
+  vars:
+    order_name: the down
+    order_pairs: >-
+      {{ (before_down.servers | map(attribute='id') | map('string') | map('regex_replace', '^(.*)$', 'servers/\1')
+          + before_down.volumes | map(attribute='id') | map('string') | map('regex_replace', '^(.*)$', 'volumes/\1'))
+         | map('regex_replace', '^(.*)$', '[["POST /\1/actions/change_protection"], "DELETE /\1"]')
+         | map('from_json') | list }}
+
+- name: The down deletes the servers and Volumes, each protection lifted just before its delete
+  vars:
+    allowed: >-
+      ^(POST /(servers|volumes)/[0-9]+/actions/change_protection|DELETE /(servers|volumes)/[0-9]+)$
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.log | selectattr('status', 'ge', 400) | list == []
+      - run.writes | reject('match', allowed) | list == []
+      - before_down.servers | length == 3 and before_down.volumes | length == 6
+      - run.writes | length == 2 * (3 + 6)
+      - order_bad == []
+      - objects.servers == [] and objects.volumes == []
+    fail_msg: "rc {{ run.rc }}, out of order {{ order_bad }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: The down keeps the addresses, the Load Balancer, the Network, the snapshot and provider.yml
+  ansible.builtin.assert:
+    that:
+      - objects.primary_ips | map(attribute='name') | sort == nodes
+      - objects.primary_ips | map(attribute='assignee_id') | unique == [none]
+      - objects.primary_ips | map(attribute='protection.delete') | unique == [true]
+      - objects.floating_ips | map(attribute='id') | list == reserved.floating_ips | map(attribute='id') | list
+      - (objects.floating_ips | first).server is none and (objects.floating_ips | first).protection.delete
+      - >-
+        [objects.load_balancers, objects.networks, objects.firewalls, objects.placement_groups, objects.ssh_keys]
+        | map('map', attribute='id') | map('list') | list
+        == [reserved.load_balancers, reserved.networks, reserved.firewalls, reserved.placement_groups,
+            reserved.ssh_keys] | map('map', attribute='id') | map('list') | list
+      - objects.images | map(attribute='id') | list == [made_snapshot.json.image.id]
+      - provider_sum == reserved_sum
+    fail_msg: "{{ objects | to_json }}"
+    quiet: true
+
+- name: The down forgets the host keys and keeps every other secret
+  ansible.builtin.assert:
+    that:
+      - >-
+        lookup('ansible.builtin.fileglob', secrets_dir ~ '/*', wantlist=True) | map('basename') | sort
+        == ['age.key', 'id_ed25519', 'id_ed25519.pub', 'kubeconfig', 'mainbus-ca.crt', 'mainbus-ca.key.age',
+            'rke2-token']
+    fail_msg: "{{ lookup('ansible.builtin.fileglob', secrets_dir ~ '/*', wantlist=True) }}"
+    quiet: true
+
+- name: A second down
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a second down
+    run_vars: {mainbus_down_confirmed: true}
+
+- name: The second down changes nothing and sends only GETs
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.changed | int == 0
+      - run.writes == []
+    fail_msg: "rc {{ run.rc }}, changed {{ run.changed }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# A group_vars entry that sets both permissions of the logs bucket to true, which nobody gave on the
+# command line. bin/mainbus states both false on every down.yml run (tests/bin pins the argv), and an
+# extra var beats the entry: a plain down, with the servers gone, goes through and asks the store nothing.
+# Run by hand with no such extra var, the entry is taken for the operator's own flag, so down alone stops
+# ("only goes with mainbus_purge"), as it did before the CLI stated them.
+- name: A plain down as the CLI runs it, with a group_vars entry that allows the logs bucket
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a plain down as the CLI runs it, with a group_vars entry that allows the logs bucket
+    run_tree: stray
+    run_vars: "{{ {'mainbus_down_confirmed': true, 'mainbus_purge_logs_bucket': false,
+                   'mainbus_purge_logs_bucket_pre': false} | combine(s3_vars, s3_key_vars) }}"
+
+- name: The plain down is not stopped by the entry, writes nothing, asks the store nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes == []
+      - (lookup('ansible.builtin.file', s3.state_file) | from_json).log == []
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }} {{ run.text }}"
+    quiet: true
+
+- name: A plain down run by hand, with the same entry and no extra var
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a plain down run by hand, with a group_vars entry that allows the logs bucket
+    run_tree: stray
+    run_vars: "{{ {'mainbus_down_confirmed': true} | combine(s3_vars, s3_key_vars) }}"
+
+- name: The entry is read as the flag, so down alone stops before any call
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.log == []
+      - run.text is search('only goes with mainbus_purge')
+      - (lookup('ansible.builtin.file', s3.state_file) | from_json).log == []
+    fail_msg: "rc {{ run.rc }}, log {{ run.log }}: {{ run.failed }}"
+    quiet: true
+
+# mainbus purge --logs-bucket, the servers gone, the store not answering (a
+# dead loopback port): the bucket goes first, so the run fails before any
+# write to the Hetzner API, and every address, the snapshot and .secrets are
+# as they were.
+- name: A purge of the logs bucket against a store that does not answer
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a purge of the logs bucket against a store that does not answer
+    run_tree: dead
+    run_vars: >-
+      {{ {'mainbus_down_confirmed': true, 'mainbus_purge': true, 'mainbus_purge_logs_bucket': true}
+         | combine(s3_vars, s3_key_vars) }}
+
+- name: The purge fails before any write, and keeps everything
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.text is search('refuses the logs key logs-store') if have_sops else true
+      - run.text is search('Cannot read') if not have_sops else true
+      - lookup('ansible.builtin.fileglob', secrets_dir ~ '/*', wantlist=True) | length == 7
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }} {{ run.text }}"
+    quiet: true
+
+- name: The store of Hetzner Object Storage is untouched, and the Hetzner objects are as the second down left them
+  ansible.builtin.include_tasks: ../hcloud_reserve/objects.yml
+
+- name: The addresses, the snapshot and provider.yml are still there
+  ansible.builtin.assert:
+    that:
+      - objects.primary_ips | map(attribute='name') | sort == nodes
+      - objects.images | map(attribute='id') | list == [made_snapshot.json.image.id]
+      - provider_sum == reserved_sum
+      - (lookup('ansible.builtin.file', s3.state_file) | from_json).log == []
+    fail_msg: "{{ objects | to_json }}"
+    quiet: true
+
+# mainbus purge, after mainbus up again: the VPN Floating IP on another server, a
+# Primary IP of a node taken out of the inventory and an old Floating IP on
+# a server, both labelled for the environment and protected; and what is
+# not the environment's, which stays.
+- name: Read the stub before mainbus up again
+  ansible.builtin.include_tasks: ../hcloud_reserve/objects.yml
+
+- name: The servers and Volumes of mainbus up again
+  ansible.builtin.include_tasks: servers.yml
+  vars:
+    fip_holder: mainbus-node-2
+
+- name: Objects purge must delete, and objects that are not the environment's
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/seed"
+    method: POST
+    body_format: json
+    body: "{{ item }}"
+  loop:
+    - {kind: primary_ips, name: mainbus-node-9, labels: "{{ ours }}", fields: {protection: {delete: true}}}
+    - kind: floating_ips
+      name: mainbus-hcloud-sample-old
+      labels: "{{ ours }}"
+      fields: {server: "{{ server_ids['mainbus-node-3'] }}", protection: {delete: true}}
+    - {kind: volumes, name: by-hand, labels: {}}
+    - {kind: images, name: null, labels: {mainbus/env: other, mainbus/os: leap-micro-6.2}}
+
+- name: Read the stub before purge
+  ansible.builtin.include_tasks: ../hcloud_reserve/objects.yml
+
+- name: What purge starts from
+  ansible.builtin.set_fact:
+    before_purge: "{{ objects }}"
+
+- name: The purge
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the purge
+    run_tree: live
+    run_vars: "{{ {'mainbus_down_confirmed': true, 'mainbus_purge': true} | combine(s3_vars) }}"
+
+- name: Read the stub after purge
+  ansible.builtin.include_tasks: ../hcloud_reserve/objects.yml
+
+# Each address assigned when purge starts: its unassign, or the delete of
+# the server holding it (Hetzner unassigns it then), before its delete.
+- name: The order of the purge's unassigns and deletes
+  ansible.builtin.include_tasks: order.yml
+  vars:
+    order_name: the purge
+    order_pairs: >-
+      {%- set pairs = [] -%}
+      {%- for ip in before_purge.primary_ips if ip.assignee_id is not none -%}
+        {%- set _ = pairs.append([['POST /primary_ips/' ~ ip.id ~ '/actions/unassign',
+                                   'DELETE /servers/' ~ ip.assignee_id], 'DELETE /primary_ips/' ~ ip.id]) -%}
+      {%- endfor -%}
+      {%- for ip in before_purge.floating_ips if ip.server is not none -%}
+        {%- set _ = pairs.append([['POST /floating_ips/' ~ ip.id ~ '/actions/unassign',
+                                   'DELETE /servers/' ~ ip.server], 'DELETE /floating_ips/' ~ ip.id]) -%}
+      {%- endfor -%}
+      {%- set _ = pairs.append([['POST /images/' ~ made_snapshot.json.image.id ~ '/actions/change_protection'],
+                                'DELETE /images/' ~ made_snapshot.json.image.id]) -%}
+      {#- The node image last: a refusal of mainbus reserve's guard keeps it. -#}
+      {%- for net in before_purge.networks -%}
+        {%- set _ = pairs.append([['DELETE /networks/' ~ net.id], 'DELETE /images/' ~ made_snapshot.json.image.id]) -%}
+      {%- endfor -%}
+      {{ pairs }}
+
+- name: The purge deletes every object of the environment, an assigned address only once unassigned
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.log | selectattr('status', 'ge', 400) | list == []
+      - "'must_be_unassigned' not in run.log | to_json"
+      - before_purge.primary_ips | rejectattr('assignee_id', 'none') | list | length == 3
+      - before_purge.floating_ips | rejectattr('server', 'none') | list | length == 2
+      - order_bad == []
+      - >-
+        ['servers', 'primary_ips', 'floating_ips', 'load_balancers', 'networks', 'firewalls', 'placement_groups',
+         'ssh_keys'] | map('extract', objects) | map('length') | unique == [0]
+      - objects.volumes | map(attribute='name') | list == ['by-hand']
+      - objects.images | map(attribute='labels.mainbus/env') | list == ['other']
+      - provider == {}
+    fail_msg: >-
+      rc {{ run.rc }}, out of order {{ order_bad }}, left {{ objects | to_json }}, writes {{ run.writes }}:
+      {{ run.failed }}
+    quiet: true
+
+- name: The purge removes the generated secrets but the age key and the root CA
+  ansible.builtin.assert:
+    that:
+      - >-
+        lookup('ansible.builtin.fileglob', secrets_dir ~ '/*', wantlist=True) | map('basename') | sort
+        == ['age.key', 'mainbus-ca.crt', 'mainbus-ca.key.age']
+    fail_msg: "{{ lookup('ansible.builtin.fileglob', secrets_dir ~ '/*', wantlist=True) }}"
+    quiet: true
+
+- name: A second purge
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a second purge
+    run_vars: {mainbus_down_confirmed: true, mainbus_purge: true}
+
+- name: The second purge sends only GETs
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes == []
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# The purges above knew the store's address and its key (s3_vars) and never
+# used them: without the option a purge sends no S3 request, and the logs
+# bucket is still there.
+- name: A plain purge sends no request to the store, and the logs bucket stays
+  ansible.builtin.assert:
+    that:
+      - (lookup('ansible.builtin.file', s3.state_file) | from_json).log == []
+      - (lookup('ansible.builtin.file', s3.state_file) | from_json).buckets.keys() | sort
+        == ['mainbushcloudsample', 'mainbushcloudsamplelogs']
+    quiet: true
+
+# The same entry (both permissions true in group_vars) with the CLI's plain purge argv, which states
+# both false: no request to the store, no code asked of it, and the logs bucket stays. Before the CLI
+# stated them, a plain purge (and `mainbus purge --force`, which asks no code) emptied and deleted the
+# bucket on that entry alone, on stage pre too.
+- name: Skip the stray-entry purge without the pinned sops
+  ansible.builtin.debug:
+    msg: >-
+      skip the plain purge with a group_vars entry that allows the logs bucket: no pinned sops and age-keygen in
+      {{ pinned_bin }} (mainbus tools)
+  when: not have_sops
+
+- name: A plain purge as the CLI runs it, with a group_vars entry that allows the logs bucket
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a plain purge as the CLI runs it, with a group_vars entry that allows the logs bucket
+    run_tree: stray
+    run_vars: "{{ {'mainbus_down_confirmed': true, 'mainbus_purge': true, 'mainbus_purge_logs_bucket': false,
+                   'mainbus_purge_logs_bucket_pre': false} | combine(s3_vars, s3_key_vars) }}"
+  when: have_sops
+
+- name: The plain purge leaves the logs bucket, and the store is never asked
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - (lookup('ansible.builtin.file', s3.state_file) | from_json).log == []
+      - (lookup('ansible.builtin.file', s3.state_file) | from_json).buckets.keys() | sort
+        == ['mainbushcloudsample', 'mainbushcloudsamplelogs']
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }} {{ run.text }}"
+    quiet: true
+  when: have_sops
+
+# mainbus purge --logs-bucket, the servers gone, with the logs-store key
+# encrypted to a throwaway age key: the logs bucket and only that goes, first.
+- name: Skip the logs bucket's own run without the pinned sops
+  ansible.builtin.debug:
+    msg: >-
+      skip the purge --logs-bucket run against the stub Object Storage: no pinned sops and age-keygen in
+      {{ pinned_bin }} (mainbus tools)
+  when: not have_sops
+
+- name: A purge of the logs bucket, after the down
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a purge of the logs bucket, after the down
+    run_tree: live
+    # object_store_logs_mode=facts is a variable that no longer exists: a run that passes it must still delete,
+    # and may not report a delete that did not happen (the facts and the delete are two task files).
+    run_vars: "{{ {'mainbus_down_confirmed': true, 'mainbus_purge': true, 'mainbus_purge_logs_bucket': true,
+                   'object_store_logs_mode': 'facts'}
+                  | combine(s3_vars, s3_key_vars) }}"
+  when: have_sops
+
+- name: The logs bucket is deleted with the logs key, the backup bucket is not touched
+  vars:
+    s3_after: "{{ lookup('ansible.builtin.file', s3.state_file) | from_json }}"
+    s3_writes: "{{ s3_after.log | rejectattr('method', 'in', ['GET', 'HEAD']) | list }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes == []
+      - s3_after.buckets.keys() | list == ['mainbushcloudsample']
+      - s3_after.buckets.mainbushcloudsample.objects.keys() | list == ['b/one']
+      - s3_writes | length > 0
+      - s3_writes | map(attribute='key') | unique | list == ['AKCLUSTERPROJECT']
+      - s3_writes | map(attribute='path') | reject('match', '^/mainbushcloudsamplelogs') | list == []
+      - s3_after.log | map(attribute='key') | unique | list == ['AKCLUSTERPROJECT']
+      - "run.text is search('is deleted: listed no more by logs-store')"
+      - "'cluster-secret' not in run.text"
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }} {{ s3_after.log[-5:] }}"
+    quiet: true
+  when: have_sops
+
+- name: A second purge of the logs bucket
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a second purge of the logs bucket
+    run_tree: live
+    run_vars: "{{ {'mainbus_down_confirmed': true, 'mainbus_purge': true, 'mainbus_purge_logs_bucket': true}
+                  | combine(s3_vars, s3_key_vars) }}"
+  when: have_sops
+
+- name: The second one finds no logs bucket, and succeeds
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes == []
+      - run.text is search('nothing to delete there')
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+  when: have_sops

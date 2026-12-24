@@ -1,0 +1,8 @@
+---
+# The customer repository's source and the Flux Kustomization that applies
+# it, with its own restricted identity (../policy/customer-objects.yaml). See
+# ../README.md, "The customer repository".
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - customer-objects.yaml

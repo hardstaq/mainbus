@@ -1,0 +1,45 @@
+---
+# The KubeVirt operator (virt-operator) and the KubeVirt CRD, from the
+# release's kubevirt-operator.yaml, kept byte for byte as published: mainbus test
+# checks its sha256 against releases/<version>.yaml (vms.kubevirt). Every
+# MainBus change is made here, on top of it, never in the file itself.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - kubevirt-operator.yaml
+patches:
+  # The namespace is ../namespace-kubevirt.yaml (one owner per namespace).
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: kubevirt
+  # virt-operator's requests, overridable per environment as
+  # sizing.vms.virt-operator (ADR-0044, platform/sizing.md). The defaults are
+  # the release manifest's own values, so the build is unchanged without
+  # an override. Inline, not a file of its own: mainbus test reads every
+  # YAML file of this directory as the release's manifests.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: virt-operator
+        namespace: kubevirt
+      spec:
+        template:
+          spec:
+            containers:
+              - name: virt-operator
+                resources:
+                  requests:
+                    cpu: ${sizing_vms_virt_operator_requests_cpu:=10m}
+                    memory: ${sizing_vms_virt_operator_requests_memory:=450Mi}
+images:
+  # The operator by digest (multi-arch index) as well as by tag. Must match
+  # releases/<version>.yaml (vms.kubevirt.image). The components it
+  # deploys (virt-api, virt-controller, virt-handler, virt-launcher) follow its
+  # version tag, KUBEVIRT_VERSION in the manifest.
+  - name: quay.io/kubevirt/virt-operator
+    newTag: v1.10.0
+    digest: sha256:37c1287ad094eed25c4c6cc78744c06dd9bf340f7301eb0d26bdf3c4c230b738

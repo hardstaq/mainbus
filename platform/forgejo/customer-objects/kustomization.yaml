@@ -1,0 +1,29 @@
+---
+# The customer repository (ADR-0024): a Job that creates and converges it
+# through Forgejo's API, and the files it pushes. Applied by its own Flux
+# Kustomization forgejo-customer-objects, after forgejo and the account's
+# secrets (clusters/<env>/). The only place that names the namespace. See
+# ../README.md, "Customer objects".
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: mainbus-forgejo
+resources:
+  - job.yaml
+# Hashed names, as ../support: a change to any file re-creates the Job.
+# Flux substitutes the built output, so the example's variables become the
+# environment's defaults (environment.yml customer_namespaces).
+configMapGenerator:
+  - name: forgejo-customer-objects-script
+    files:
+      - bootstrap.sh
+  - name: forgejo-customer-objects-repo
+    files:
+      - repo/README.md
+      - namespaces-README.md=repo/namespaces/README.md
+  - name: forgejo-customer-objects-example
+    files:
+      - example/namespace.yaml
+      - example/quota.yaml
+      - example/limits.yaml
+      - example/access.yaml
+      - example/team-access.yaml

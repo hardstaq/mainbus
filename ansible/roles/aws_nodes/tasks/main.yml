@@ -1,0 +1,81 @@
+---
+# The nodes on AWS (ADR-0046, "Servers, image and first boot"; https://docs.hardstaq.com/mainbus/aws.html#the-nodes).
+# Every call goes through the module mainbus_aws with the
+# cluster_write key, which it reads from the two variables bin/mainbus sets
+# for this run only: no task carries it, none prints it.
+- name: Stop without the cluster_write key
+  ansible.builtin.assert:
+    that: aws_nodes_key_present | bool
+    fail_msg: >-
+      No cluster_write key: MAINBUS_AWS_CLUSTER_WRITE_ACCESS_KEY_ID or ..._SECRET_ACCESS_KEY is empty. Run mainbus up
+      -e {{ aws_nodes_env }}, which decrypts it (https://docs.hardstaq.com/mainbus/aws.html#how-a-run-gets-the-keys);
+      store it first with mainbus
+      aws-key-set -e {{ aws_nodes_env }} --kind cluster_write.
+    quiet: true
+
+- name: Stop when the environment cannot have nodes on AWS
+  ansible.builtin.assert:
+    that: aws_nodes_problems | length == 0
+    fail_msg: "{{ aws_nodes_problems | join(' ') }}"
+    quiet: true
+
+- name: The nodes, every call in the environment's region with cluster_write
+  module_defaults:
+    mainbus_aws:
+      kind: cluster_write
+      region: "{{ aws_nodes_region }}"
+      endpoint_override: "{{ aws_nodes_endpoint_override }}"
+  block:
+    # Before any write: the key is the environment's cluster_write user in
+    # the environment's account (a key of another account or user stops here).
+    - name: Ask AWS whose the cluster_write key is
+      mainbus_aws:
+        service: sts
+        action: GetCallerIdentity
+      register: aws_nodes_identity
+
+    - name: Stop unless the key is the environment's cluster-write user's in {{ aws_nodes_account }}
+      ansible.builtin.assert:
+        that: aws_nodes_identity_problem | length == 0
+        fail_msg: "{{ aws_nodes_identity_problem }}"
+        quiet: true
+      vars:
+        aws_nodes_identity_problem: >-
+          {{ aws_nodes_identity | mainbus_aws_identity_problem('cluster_write', aws_nodes_env, aws_nodes_account) }}
+
+    - name: Look up what the nodes need and have
+      ansible.builtin.include_tasks: lookup.yml
+
+    - name: Say what each node's run does
+      ansible.builtin.debug:
+        msg: >-
+          {{ aws_nodes_plan.actions | dict2items | map(attribute='key')
+             | zip(aws_nodes_plan.actions | dict2items | map(attribute='value')) | map('join', ': ') | list }}
+
+    - name: Warn about what is kept as it is
+      ansible.builtin.debug:
+        msg: "{{ aws_nodes_plan.warnings }}"
+      when: aws_nodes_plan.warnings | length > 0
+
+    - name: Refuse before any change
+      ansible.builtin.assert:
+        that: aws_nodes_plan.refusals | length == 0
+        fail_msg: "{{ aws_nodes_plan.refusals | join(' ') }}"
+        quiet: true
+
+    # Fixed here, after the judgement: the facts it read change with every
+    # node's run.
+    - name: The actions, the instances, the AMI and the seeds of earlier runs
+      ansible.builtin.set_fact:
+        aws_nodes_actions: "{{ aws_nodes_plan.actions }}"
+        aws_nodes_instances: "{{ aws_nodes_plan.instances }}"
+        aws_nodes_image: "{{ aws_nodes_plan.image }}"
+        aws_nodes_seeds: "{{ aws_nodes_plan.seeds }}"
+
+    # One node at a time: each first boot is checked before the next
+    # instance is launched, so a fault costs one instance, not three.
+    - name: Each node
+      ansible.builtin.include_tasks: node.yml
+      loop: "{{ aws_nodes_nodes }}"
+      loop_control:
+        loop_var: aws_nodes_node

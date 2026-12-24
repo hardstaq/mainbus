@@ -1,0 +1,197 @@
+---
+# PostgreSQL for customers (ADR-0045;
+# ../README.md "Databases"). The customer declares its database in its own
+# namespace: a CloudNativePG Cluster, a Barman Cloud ObjectStore and a
+# ScheduledBackup. The operator (platform/cnpg, clusterWide) and the Barman
+# Cloud plugin (platform/barman-cloud) already watch every namespace; every
+# pod and claim a Cluster makes counts in the namespace's quota.
+#
+# Kubernetes' built-in admin, edit and view hold nothing of CloudNativePG,
+# and its chart's own aggregated roles (rbac.aggregateClusterRoles, off)
+# would grant clusters/status too. These two, our own, aggregate the six
+# kinds a customer writes into them: reading for view, edit and admin;
+# writing for edit and admin (who may create databases: admin and
+# edit). Never a status or scale subresource, never a
+# cluster-scoped kind (clusterimagecatalogs, failoverquorums), never
+# Secrets: CloudNativePG writes <cluster>-app itself, and admin and edit
+# already read the namespace's Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mainbus-customer-databases-view
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+rules:
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters, backups, scheduledbackups, poolers, databases]
+    verbs: [get, list, watch]
+  - apiGroups: [barmancloud.cnpg.io]
+    resources: [objectstores]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mainbus-customer-databases-edit
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+rules:
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters, backups, scheduledbackups, poolers, databases]
+    verbs: [create, update, patch, delete, deletecollection]
+  - apiGroups: [barmancloud.cnpg.io]
+    resources: [objectstores]
+    verbs: [create, update, patch, delete, deletecollection]
+---
+# A customer database archives, can be drained, and has one way to back up.
+# Whoever writes it (the customer, its Flux, the operator on a restore
+# request): create and update.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-databases
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [postgresql.cnpg.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [clusters]
+  validations:
+    # Every customer database archives its WAL through the Barman Cloud
+    # plugin to an ObjectStore of its namespace: that archive and the base
+    # backups are its backup, with point in time recovery.
+    - expression: >-
+        has(object.spec.plugins) && object.spec.plugins.exists(p,
+        p.name == 'barman-cloud.cloudnative-pg.io'
+        && (!has(p.enabled) || p.enabled)
+        && has(p.isWALArchiver) && p.isWALArchiver
+        && has(p.parameters) && 'barmanObjectName' in p.parameters
+        && p.parameters['barmanObjectName'] != '')
+      message: >-
+        A customer database archives its WAL (ADR-0045): add to spec.plugins
+        the plugin barman-cloud.cloudnative-pg.io with isWALArchiver: true and
+        the parameter barmanObjectName, the name of an ObjectStore in this
+        namespace.
+    # One instance with CloudNativePG's default PodDisruptionBudget allows no
+    # disruption: every node drain would wait for its 900 s timeout
+    # (https://docs.hardstaq.com/mainbus/maintenance.html#customer-workloads-during-maintain).
+    - expression: >-
+        (has(object.spec.instances) && object.spec.instances > 1)
+        || (has(object.spec.enablePDB) && !object.spec.enablePDB)
+      message: >-
+        A customer database with one instance sets spec.enablePDB: false, or
+        runs spec.instances: 2 or more (ADR-0045): one instance with a
+        PodDisruptionBudget blocks every node drain.
+    # One way to back up: the plugin. The in-tree Barman Cloud support is
+    # removed from CloudNativePG 1.32.
+    - expression: "!has(object.spec.backup) || !has(object.spec.backup.barmanObjectStore)"
+      message: >-
+        A customer database sets no spec.backup.barmanObjectStore (ADR-0045):
+        it backs up through the plugin barman-cloud.cloudnative-pg.io and an
+        ObjectStore.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-databases
+spec:
+  policyName: mainbus-customer-databases
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+---
+# Where a customer database's archive goes. The customer backup gateway
+# (platform/backup/customer, Service customer-backup-gateway.mainbus-backup)
+# signs with one key per installation; each
+# namespace writes under its own bucket name, s3://<namespace>/. The plugin
+# may hand its instance sidecars one Secret only, db-backup
+# (platform/barman-cloud/rbac.yaml, plugin-barman-cloud-customer-credentials),
+# so every Secret an ObjectStore names is that one. A customer's own S3
+# provider outside the cluster stays allowed: its choice, outside MainBus's
+# encryption.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-object-stores
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [barmancloud.cnpg.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [objectstores]
+  variables:
+    - name: conf
+      expression: object.spec.configuration
+    # Every Secret the configuration names, by its name.
+    - name: secrets
+      expression: >-
+        (has(variables.conf.s3Credentials) && has(variables.conf.s3Credentials.accessKeyId)
+          ? [variables.conf.s3Credentials.accessKeyId.name] : [])
+        + (has(variables.conf.s3Credentials) && has(variables.conf.s3Credentials.secretAccessKey)
+          ? [variables.conf.s3Credentials.secretAccessKey.name] : [])
+        + (has(variables.conf.s3Credentials) && has(variables.conf.s3Credentials.sessionToken)
+          ? [variables.conf.s3Credentials.sessionToken.name] : [])
+        + (has(variables.conf.s3Credentials) && has(variables.conf.s3Credentials.region)
+          ? [variables.conf.s3Credentials.region.name] : [])
+        + (has(variables.conf.s3Credentials) && has(variables.conf.s3Credentials.sseCustomerKey)
+          ? [variables.conf.s3Credentials.sseCustomerKey.name] : [])
+        + (has(variables.conf.endpointCA) ? [variables.conf.endpointCA.name] : [])
+        + (has(variables.conf.azureCredentials) && has(variables.conf.azureCredentials.connectionString)
+          ? [variables.conf.azureCredentials.connectionString.name] : [])
+        + (has(variables.conf.azureCredentials) && has(variables.conf.azureCredentials.storageAccount)
+          ? [variables.conf.azureCredentials.storageAccount.name] : [])
+        + (has(variables.conf.azureCredentials) && has(variables.conf.azureCredentials.storageKey)
+          ? [variables.conf.azureCredentials.storageKey.name] : [])
+        + (has(variables.conf.azureCredentials) && has(variables.conf.azureCredentials.storageSasToken)
+          ? [variables.conf.azureCredentials.storageSasToken.name] : [])
+        + (has(variables.conf.googleCredentials) && has(variables.conf.googleCredentials.applicationCredentials)
+          ? [variables.conf.googleCredentials.applicationCredentials.name] : [])
+    - name: retention
+      expression: "has(object.spec.retentionPolicy) ? object.spec.retentionPolicy : ''"
+  validations:
+    - expression: variables.secrets.all(n, n == 'db-backup')
+      message: >-
+        A customer ObjectStore names only the Secret db-backup (ADR-0045): the
+        Barman Cloud plugin may read no other Secret in a customer namespace.
+        Keep the gateway's key, or your own store's credentials, in db-backup.
+    - expression: >-
+        !has(variables.conf.endpointURL)
+        || !variables.conf.endpointURL.lowerAscii().contains('mainbus-backup')
+        || (variables.conf.endpointURL == 'http://customer-backup-gateway.mainbus-backup.svc:8080'
+            && variables.conf.destinationPath.startsWith('s3://' + request.namespace + '/'))
+      messageExpression: >-
+        'A customer ObjectStore on the backup gateway uses endpointURL
+        http://customer-backup-gateway.mainbus-backup.svc:8080 and a
+        destinationPath under s3://' + request.namespace + '/, its own
+        namespace (ADR-0045).'
+    # The archive is kept retentionPolicy long, at most 30 days (a month
+    # counts 30). The size limit keeps int() from
+    # overflowing.
+    - expression: >-
+        variables.retention.matches('^[1-9][0-9]*[dwm]$') && size(variables.retention) <= 4
+        && int(variables.retention.substring(0, size(variables.retention) - 1))
+           * (variables.retention.endsWith('d') ? 1 : variables.retention.endsWith('w') ? 7 : 30) <= 30
+      message: >-
+        A customer ObjectStore sets spec.retentionPolicy, at most 30 days: for
+        example 7d (recommended), 30d, 4w or 1m (ADR-0045).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-object-stores
+spec:
+  policyName: mainbus-customer-object-stores
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer

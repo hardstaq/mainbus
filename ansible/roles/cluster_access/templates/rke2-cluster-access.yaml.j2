@@ -1,0 +1,11 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# Cluster access through authentik (ADR-0017): the API server reads its
+# authentication configuration from {{ cluster_access_host_dir }},
+# mounted as a directory at {{ cluster_access_pod_dir }} (see the role's
+# vars/main.yml for why the two paths differ). Keys ending in + append to the
+# lists in config.yaml.
+kube-apiserver-arg+:
+  - authentication-config={{ cluster_access_pod_dir }}/{{ cluster_access_config_name }}
+kube-apiserver-extra-mount+:
+  - {{ cluster_access_host_dir }}:{{ cluster_access_pod_dir }}:ro

@@ -1,0 +1,282 @@
+---
+# Offline checks of the plan node_evacuate makes before a drain
+# (ansible/roles/node_evacuate/vars/main.yml): one read shaped like
+# `kubectl get pods,replicasets,deployments,statefulsets,persistentvolumeclaims
+# --all-namespaces -o json` in, the action per workload out. Run by
+# `mainbus test`; needs no cluster.
+- name: Judgements of the move before the drain
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/node_evacuate/vars/main.yml
+  vars:
+    node: mainbus-node-2
+    ready: [{type: Ready, status: "True"}]
+    items:
+      # surge: the defaults (RollingUpdate, maxUnavailable 25%).
+      - kind: Deployment
+        metadata: {namespace: mainbus-ui, name: mainbus-ui}
+        spec: {replicas: 1, selector: {matchLabels: {app: mainbus-ui}}, strategy: {type: RollingUpdate}}
+      - kind: ReplicaSet
+        metadata: {namespace: mainbus-ui, name: mainbus-ui-7d9,
+                   ownerReferences: [{kind: Deployment, name: mainbus-ui, controller: true}]}
+      - kind: Pod
+        metadata: {namespace: mainbus-ui, name: mainbus-ui-7d9-a,
+                   ownerReferences: [{kind: ReplicaSet, name: mainbus-ui-7d9, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # A second pod of the same Deployment on the node (left by a rollout): one entry.
+      - kind: Pod
+        metadata: {namespace: mainbus-ui, name: mainbus-ui-7d9-b,
+                   ownerReferences: [{kind: ReplicaSet, name: mainbus-ui-7d9, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # restart: Recreate, on an RWO claim (Forgejo).
+      - kind: Deployment
+        metadata: {namespace: mainbus-forgejo, name: forgejo}
+        spec: {replicas: 1, selector: {matchLabels: {app: forgejo}}, strategy: {type: Recreate}}
+      - kind: ReplicaSet
+        metadata: {namespace: mainbus-forgejo, name: forgejo-5c,
+                   ownerReferences: [{kind: Deployment, name: forgejo, controller: true}]}
+      - kind: PersistentVolumeClaim
+        metadata: {namespace: mainbus-forgejo, name: forgejo-data}
+        spec: {accessModes: [ReadWriteOnce]}
+      - kind: Pod
+        metadata: {namespace: mainbus-forgejo, name: forgejo-5c-x,
+                   ownerReferences: [{kind: ReplicaSet, name: forgejo-5c, controller: true}]}
+        spec: {nodeName: mainbus-node-2, volumes: [{name: data, persistentVolumeClaim: {claimName: forgejo-data}}]}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # delete: RollingUpdate on an RWO claim; the claim is not in the read
+      # either, which counts as RWO.
+      - kind: Deployment
+        metadata: {namespace: tools, name: rwo-roll}
+        spec: {replicas: 1, selector: {matchLabels: {app: rwo-roll, tier: x}}}
+      - kind: ReplicaSet
+        metadata: {namespace: tools, name: rwo-roll-1,
+                   ownerReferences: [{kind: Deployment, name: rwo-roll, controller: true}]}
+      - kind: Pod
+        metadata: {namespace: tools, name: rwo-roll-1-a,
+                   ownerReferences: [{kind: ReplicaSet, name: rwo-roll-1, controller: true}]}
+        spec: {nodeName: mainbus-node-2, volumes: [{name: d, persistentVolumeClaim: {claimName: missing}}]}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # surge: an RWX claim does not block a surge.
+      - kind: Deployment
+        metadata: {namespace: tools, name: rwx-roll}
+        spec: {replicas: 1, selector: {matchLabels: {app: rwx-roll}},
+               strategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 0, maxSurge: 1}}}
+      - kind: ReplicaSet
+        metadata: {namespace: tools, name: rwx-roll-1,
+                   ownerReferences: [{kind: Deployment, name: rwx-roll, controller: true}]}
+      - kind: PersistentVolumeClaim
+        metadata: {namespace: tools, name: shared}
+        spec: {accessModes: [ReadWriteMany]}
+      - kind: Pod
+        metadata: {namespace: tools, name: rwx-roll-1-a,
+                   ownerReferences: [{kind: ReplicaSet, name: rwx-roll-1, controller: true}]}
+        spec: {nodeName: mainbus-node-2, volumes: [{name: d, persistentVolumeClaim: {claimName: shared}}]}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # restart: maxUnavailable 1 would stop the old pod with the new.
+      - kind: Deployment
+        metadata: {namespace: tools, name: mu-one}
+        spec: {replicas: 1, selector: {matchLabels: {app: mu-one}},
+               strategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 1}}}
+      - kind: ReplicaSet
+        metadata: {namespace: tools, name: mu-one-1,
+                   ownerReferences: [{kind: Deployment, name: mu-one, controller: true}]}
+      - kind: Pod
+        metadata: {namespace: tools, name: mu-one-1-a,
+                   ownerReferences: [{kind: ReplicaSet, name: mu-one-1, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # surge: 50% of one replica rounds down to 0.
+      - kind: Deployment
+        metadata: {namespace: tools, name: mu-half}
+        spec: {replicas: 1, selector: {matchLabels: {app: mu-half}},
+               strategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: "50%"}}}
+      - kind: ReplicaSet
+        metadata: {namespace: tools, name: mu-half-1,
+                   ownerReferences: [{kind: Deployment, name: mu-half, controller: true}]}
+      - kind: Pod
+        metadata: {namespace: tools, name: mu-half-1-a,
+                   ownerReferences: [{kind: ReplicaSet, name: mu-half-1, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # skip: two replicas, the PDB's business.
+      - kind: Deployment
+        metadata: {namespace: mainbus-authentik, name: authentik-server}
+        spec: {replicas: 2, selector: {matchLabels: {app: authentik}}}
+      - kind: ReplicaSet
+        metadata: {namespace: mainbus-authentik, name: authentik-server-1,
+                   ownerReferences: [{kind: Deployment, name: authentik-server, controller: true}]}
+      - kind: Pod
+        metadata: {namespace: mainbus-authentik, name: authentik-server-1-a,
+                   ownerReferences: [{kind: ReplicaSet, name: authentik-server-1, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # skip: paused.
+      - kind: Deployment
+        metadata: {namespace: tools, name: paused}
+        spec: {replicas: 1, paused: true, selector: {matchLabels: {app: paused}}}
+      - kind: ReplicaSet
+        metadata: {namespace: tools, name: paused-1,
+                   ownerReferences: [{kind: Deployment, name: paused, controller: true}]}
+      - kind: Pod
+        metadata: {namespace: tools, name: paused-1-a,
+                   ownerReferences: [{kind: ReplicaSet, name: paused-1, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # delete: a single-replica StatefulSet (Alertmanager).
+      - kind: StatefulSet
+        metadata: {namespace: mainbus-monitoring, name: alertmanager-monitoring-alertmanager}
+        spec: {replicas: 1, selector: {matchLabels: {alertmanager: monitoring-alertmanager}}}
+      - kind: Pod
+        metadata: {namespace: mainbus-monitoring, name: alertmanager-monitoring-alertmanager-0,
+                   ownerReferences: [{kind: StatefulSet, name: alertmanager-monitoring-alertmanager, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # skip: a StatefulSet with three replicas.
+      - kind: StatefulSet
+        metadata: {namespace: tools, name: three}
+        spec: {replicas: 3, selector: {matchLabels: {app: three}}}
+      - kind: Pod
+        metadata: {namespace: tools, name: three-1,
+                   ownerReferences: [{kind: StatefulSet, name: three, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # skip: a delete without matchLabels.
+      - kind: StatefulSet
+        metadata: {namespace: tools, name: exprs}
+        spec: {replicas: 1, selector: {matchExpressions: [{key: app, operator: In, values: [exprs]}]}}
+      - kind: Pod
+        metadata: {namespace: tools, name: exprs-0,
+                   ownerReferences: [{kind: StatefulSet, name: exprs, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # skip: DaemonSet, Job, CloudNativePG, no controller.
+      - kind: Pod
+        metadata: {namespace: kube-system, name: canal-x,
+                   ownerReferences: [{kind: DaemonSet, name: canal, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      - kind: Pod
+        metadata: {namespace: tools, name: job-x,
+                   ownerReferences: [{kind: Job, name: job, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      - kind: Pod
+        metadata: {namespace: mainbus-db, name: platform-2,
+                   ownerReferences: [{kind: Cluster, name: platform, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      - kind: Pod
+        metadata: {namespace: tools, name: bare}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      # Not in the plan: on another node, finished, or being deleted.
+      - kind: Deployment
+        metadata: {namespace: tools, name: elsewhere}
+        spec: {replicas: 1, selector: {matchLabels: {app: elsewhere}}}
+      - kind: ReplicaSet
+        metadata: {namespace: tools, name: elsewhere-1,
+                   ownerReferences: [{kind: Deployment, name: elsewhere, controller: true}]}
+      - kind: Pod
+        metadata: {namespace: tools, name: elsewhere-1-a,
+                   ownerReferences: [{kind: ReplicaSet, name: elsewhere-1, controller: true}]}
+        spec: {nodeName: mainbus-node-1}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      - kind: Pod
+        metadata: {namespace: tools, name: elsewhere-1-b, deletionTimestamp: "2026-11-06T10:00:00Z",
+                   ownerReferences: [{kind: ReplicaSet, name: elsewhere-1, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Running, conditions: "{{ ready }}"}
+      - kind: Pod
+        metadata: {namespace: tools, name: done,
+                   ownerReferences: [{kind: Job, name: done, controller: true}]}
+        spec: {nodeName: mainbus-node-2}
+        status: {phase: Succeeded}
+  tasks:
+    # set_fact: vars_files (the role's vars) outrank play vars.
+    - name: The node to move off
+      ansible.builtin.set_fact:
+        node_evacuate_node: "{{ node }}"
+
+    - name: Action per workload
+      ansible.builtin.assert:
+        that:
+          - actions == expected
+          - (node_evacuate_plan | selectattr('name', 'equalto', 'mainbus-ui') | first).pods
+            == ['mainbus-ui-7d9-a', 'mainbus-ui-7d9-b']
+          - (node_evacuate_plan | selectattr('name', 'equalto', 'rwo-roll') | first).selector == 'app=rwo-roll,tier=x'
+          - >-
+            (node_evacuate_plan | selectattr('name', 'equalto', 'alertmanager-monitoring-alertmanager') | first).pods
+            == ['alertmanager-monitoring-alertmanager-0']
+        fail_msg: "{{ actions | to_json }}"
+        quiet: true
+      vars:
+        node_evacuate_read_cmd: {stdout: "{{ {'items': items} | to_json }}"}
+        actions: "{{ node_evacuate_plan | items2dict(key_name='name', value_name='action') }}"
+        expected:
+          mainbus-ui: surge
+          forgejo: restart
+          rwo-roll: delete
+          rwx-roll: surge
+          mu-one: restart
+          mu-half: surge
+          authentik-server: skip
+          paused: skip
+          alertmanager-monitoring-alertmanager: delete
+          three: skip
+          exprs: skip
+          canal: skip
+          job: skip
+          platform: skip
+          bare: skip
+
+    - name: Surges first, then the restarts, in the order read
+      ansible.builtin.assert:
+        that:
+          - >-
+            node_evacuate_moves | map(attribute='name') | list
+            == ['mainbus-ui', 'rwx-roll', 'mu-half', 'forgejo', 'rwo-roll', 'mu-one',
+                'alertmanager-monitoring-alertmanager']
+        fail_msg: "{{ node_evacuate_moves | map(attribute='name') | list | to_json }}"
+        quiet: true
+      vars:
+        node_evacuate_read_cmd: {stdout: "{{ {'items': items} | to_json }}"}
+
+    - name: Nothing on the node, nothing to move
+      ansible.builtin.assert:
+        that:
+          - node_evacuate_plan == []
+          - node_evacuate_moves == []
+        quiet: true
+      vars:
+        node_evacuate_read_cmd: {stdout: '{"apiVersion": "v1", "kind": "List", "items": []}'}
+
+    - name: Ready elsewhere
+      ansible.builtin.assert:
+        that: node_evacuate_ready_elsewhere | bool
+        quiet: true
+      vars:
+        node_evacuate_pods_cmd:
+          stdout: >-
+            {{ {'items': [{'metadata': {'name': 'a', 'deletionTimestamp': 'x'}, 'spec': {'nodeName': 'mainbus-node-2'},
+                           'status': {'conditions': ready}},
+                          {'metadata': {'name': 'b'}, 'spec': {'nodeName': 'mainbus-node-3'},
+                           'status': {'conditions': ready}}]} | to_json }}
+
+    - name: Not Ready elsewhere yet
+      ansible.builtin.assert:
+        that: not node_evacuate_ready_elsewhere | bool
+        fail_msg: "{{ case | to_json }}"
+        quiet: true
+      loop:
+        - [{metadata: {name: a}, spec: {nodeName: mainbus-node-2}, status: {conditions: "{{ ready }}"}}]
+        - [{metadata: {name: a}, spec: {nodeName: mainbus-node-3},
+            status: {conditions: [{type: Ready, status: "False"}]}}]
+        - [{metadata: {name: a}, spec: {}, status: {}}]
+        - []
+      loop_control:
+        loop_var: case
+      vars:
+        node_evacuate_pods_cmd: {stdout: "{{ {'items': case} | to_json }}"}

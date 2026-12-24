@@ -1,0 +1,27 @@
+---
+# The customer gateway's S3 endpoint:
+# http://customer-backup-gateway.mainbus-backup.svc:8080, for the Barman
+# Cloud plugin's sidecar in customer database instances. Only pods use it,
+# by DNS, so the address is not pinned. The one platform endpoint customer
+# pods may reach for their backups (the boundary's exception
+# customer-backup-gateway, ADR-0045), on the port s3 only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: customer-backup-gateway
+  namespace: mainbus-backup
+  labels:
+    app.kubernetes.io/name: customer-backup-gateway
+    app.kubernetes.io/part-of: backup
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: customer-backup-gateway
+  # Two replicas (deployment.yaml): a multipart upload's parts must reach
+  # the replica that started it, as on the platform gateway.
+  sessionAffinity: ClientIP
+  ports:
+    - name: s3
+      port: 8080
+      targetPort: s3
+      protocol: TCP

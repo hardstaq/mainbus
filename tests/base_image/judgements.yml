@@ -1,0 +1,188 @@
+---
+# Offline checks of base_image: what happens to a base volume already in the
+# pool (upload, keep, replace, stop), the check after an upload, and
+# files/volume-sha256.sh with a stub virsh first on PATH. Fixtures shaped
+# like the registered output in (the script module keeps the newlines
+# around the digest), the expected decision out. Run by
+# `mainbus test` with the libvirt sample's inventory; needs no libvirt.
+- name: Base volume decisions
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/base_image/vars/main.yml
+  vars:
+    release_sha256: "{{ release.nodes.os.sha256 }}"
+    wrong_sha256: "{{ 'partial upload' | hash('sha256') }}"
+    node1: "{{ groups['mainbus_nodes'][0] }}"
+    # virsh vol-list --pool, as it prints it.
+    only_base:
+      stdout_lines:
+        - " Name                                         Path"
+        - "-------------------------------------------------------------------------------"
+        - " {{ mainbus_base_volume }}   /var/lib/libvirt/images/mainbus/{{ mainbus_base_volume }}"
+        - ""
+    with_nodes:
+      stdout_lines:
+        - " Name                                         Path"
+        - "-------------------------------------------------------------------------------"
+        - " {{ mainbus_base_volume }}   /var/lib/libvirt/images/mainbus/{{ mainbus_base_volume }}"
+        - " {{ node1 }}-data.qcow2   /var/lib/libvirt/images/mainbus/{{ node1 }}-data.qcow2"
+        - " {{ node1 }}-root.qcow2   /var/lib/libvirt/images/mainbus/{{ node1 }}-root.qcow2"
+        - " unrelated.qcow2   /var/lib/libvirt/images/mainbus/unrelated.qcow2"
+        - ""
+  tasks:
+    - name: A missing volume is uploaded
+      ansible.builtin.assert:
+        that:
+          - base_image_action == 'upload'
+        fail_msg: "{{ base_image_action }}"
+        quiet: true
+      vars:
+        base_image_present: {rc: 1}
+        base_image_volume_hash: {skipped: true}
+        base_image_pool_volumes: "{{ with_nodes }}"
+
+    - name: The release image is kept, also with node disks on it
+      ansible.builtin.assert:
+        that:
+          - base_image_action == 'keep'
+        fail_msg: "{{ base_image_action }}"
+        quiet: true
+      vars:
+        base_image_present: {rc: 0}
+        base_image_volume_hash: {stdout: "\n{{ release_sha256 }}\n"}
+        base_image_pool_volumes: "{{ with_nodes }}"
+
+    - name: Another image with no node disks on it is replaced
+      ansible.builtin.assert:
+        that:
+          - base_image_node_volumes == []
+          - base_image_action == 'replace'
+        fail_msg: "{{ base_image_node_volumes }} {{ base_image_action }}"
+        quiet: true
+      vars:
+        base_image_present: {rc: 0}
+        base_image_volume_hash: {stdout: "\n{{ wrong_sha256 }}\n"}
+        base_image_pool_volumes: "{{ only_base }}"
+
+    - name: Another image with node disks on it stops the run, naming the volume
+      ansible.builtin.assert:
+        that:
+          - base_image_node_volumes | sort == [node1 ~ '-data.qcow2', node1 ~ '-root.qcow2']
+          - base_image_action == 'stop'
+          - mainbus_base_volume in base_image_stop_msg
+          - wrong_sha256 in base_image_stop_msg
+          - release_sha256 in base_image_stop_msg
+          - "'mainbus down' in base_image_stop_msg"
+        fail_msg: "{{ base_image_node_volumes }} {{ base_image_action }} {{ base_image_stop_msg | default('') }}"
+        quiet: true
+      vars:
+        base_image_present: {rc: 0}
+        base_image_volume_hash: {stdout: "\n{{ wrong_sha256 }}\n"}
+        base_image_pool_volumes: "{{ with_nodes }}"
+
+    - name: An upload that gives the release image passes
+      ansible.builtin.assert:
+        that:
+          - base_image_upload_problems == []
+        fail_msg: "{{ base_image_upload_problems }}"
+        quiet: true
+      vars:
+        base_image_uploaded_hash: {stdout: "\n{{ release_sha256 }}\n"}
+
+    - name: An upload that gives another image fails
+      ansible.builtin.assert:
+        that:
+          - base_image_upload_problems | length == 1
+          - mainbus_base_volume in base_image_upload_problems[0]
+          - wrong_sha256 in base_image_upload_problems[0]
+        fail_msg: "{{ base_image_upload_problems }}"
+        quiet: true
+      vars:
+        base_image_uploaded_hash: {stdout: "\n{{ wrong_sha256 }}\n"}
+
+- name: Hash of a volume streamed through a FIFO
+  hosts: localhost
+  gather_facts: false
+  vars:
+    script: "{{ playbook_dir }}/../../ansible/roles/base_image/files/volume-sha256.sh"
+    stub_dir: "{{ stub.path }}"
+    stub_path: "{{ stub_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
+    # Several pipe buffers of known bytes, so the reader really drains the FIFO.
+    content: "{{ 'mainbus base image test bytes\n' * 10000 }}"
+  tasks:
+    - name: Create a directory for the virsh stub
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: -virsh-stub
+      register: stub
+
+    - name: Write the known bytes next to the stub
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/content"
+        content: "{{ content }}"
+        mode: "0644"
+
+    # vol-download's last argument is the file to write. The mode picks
+    # what the stub does: all the bytes, part of them then exit 1, or exit 1
+    # before opening the file at all.
+    - name: Create the virsh stub
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/virsh"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          printf '%s\n' "$*" >>"{{ stub_dir }}/calls"
+          out=${!#}
+          case "$STUB_VIRSH_MODE" in
+            full) cat "{{ stub_dir }}/content" >"$out" ;;
+            partial) head -c 1000 "{{ stub_dir }}/content" >"$out"; exit 1 ;;
+            refuse) echo "error: failed to get vol" >&2; exit 1 ;;
+          esac
+
+    - name: Hash with a virsh that writes the whole volume
+      ansible.builtin.command:
+        cmd: bash {{ script }} qemu:///test pool vol
+      environment:
+        PATH: "{{ stub_path }}"
+        STUB_VIRSH_MODE: full
+      register: full
+      changed_when: false
+      timeout: 30
+
+    - name: The script prints the sha256 of exactly those bytes and calls vol-download
+      ansible.builtin.assert:
+        that:
+          - full.stdout == content | hash('sha256')
+          - calls is match('--connect qemu:///test vol-download --pool pool vol /')
+        fail_msg: "{{ full.stdout }} {{ calls }}"
+        quiet: true
+      vars:
+        calls: "{{ lookup('ansible.builtin.file', stub_dir ~ '/calls') }}"
+
+    - name: Hash with a virsh that fails after part of the volume, or before any
+      ansible.builtin.command:
+        cmd: bash {{ script }} qemu:///test pool vol
+      environment:
+        PATH: "{{ stub_path }}"
+        STUB_VIRSH_MODE: "{{ item }}"
+      loop: [partial, refuse]
+      register: broken
+      changed_when: false
+      failed_when: false
+      timeout: 30
+
+    # No rc at all: the run timed out (a reader left blocked on the FIFO).
+    - name: A failed virsh exits non-zero and prints no digest
+      ansible.builtin.assert:
+        that:
+          - broken.results | map(attribute='rc', default=0) | select('equalto', 0) | list == []
+          - broken.results | map(attribute='stdout', default='') | select | list == []
+        fail_msg: "{{ broken.results | map(attribute='rc', default='timeout') }}
+          {{ broken.results | map(attribute='stdout', default='') }}"
+        quiet: true
+
+    - name: Remove the stub
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

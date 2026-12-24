@@ -1,0 +1,35 @@
+---
+# Monitoring scrapes CDI. cdi-operator writes its own ServiceMonitor
+# (cdi/service-monitor-cdi) and PrometheusRule (cdi/prometheus-cdi-rules);
+# the ServiceMonitor authenticates with the token in the Secret
+# cdi-metrics-reader-token, which Alloy, the only collector, must read.
+# Alloy has no Secret access outside its own namespace
+# (platform/monitoring-metrics/README.md), so this grants get on that one Secret.
+# Without it Alloy logs "cannot get resource secrets", up{namespace="cdi"}
+# is missing, and CDI's rules (`or vector(0)`) fire CDIOperatorDown and
+# CDINoDefaultStorageClass. Here, with KubeVirt, not in monitoring-collector:
+# monitoring does not depend on an add-on, and the grant goes with CDI.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: monitoring-scrape-cdi
+  namespace: cdi
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["cdi-metrics-reader-token"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: monitoring-scrape-cdi
+  namespace: cdi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: monitoring-scrape-cdi
+subjects:
+  - kind: ServiceAccount
+    name: alloy
+    namespace: mainbus-monitoring

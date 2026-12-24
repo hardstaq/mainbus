@@ -1,0 +1,22 @@
+---
+# What this role's absent would refuse, judged by mainbus purge
+# (roles/aws_teardown) before anything changes, as on hcloud: a purge
+# mainbus reserve would refuse calls nothing, and never ends halfway with
+# the instances gone and the stack left. Without aws_reserve_purge_described:
+# the environment, before any call. With it (DescribeStacks' mainbus_aws
+# result): the stack, before any write.
+- name: Stop unless mainbus reserve's absent, which purge runs, would take the environment
+  ansible.builtin.assert:
+    that: aws_reserve_problems | length == 0
+    fail_msg: "{{ aws_reserve_problems | join(' ') }} Nothing was called."
+    quiet: true
+  when: aws_reserve_purge_described is not defined
+
+- name: Stop unless mainbus reserve's absent, which purge runs, would take the stack
+  ansible.builtin.assert:
+    that: aws_reserve_purge_judged.action != 'refuse'
+    fail_msg: "{{ aws_reserve_purge_judged.refusal }}"
+    quiet: true
+  vars:
+    aws_reserve_purge_judged: "{{ aws_reserve_purge_described | aws_reserve_judge(aws_reserve_env, 'absent') }}"
+  when: aws_reserve_purge_described is defined

@@ -1,0 +1,27 @@
+---
+# `mainbus drift -e <env>` on AWS (ADR-0046; https://docs.hardstaq.com/mainbus/aws.html#status-drift-and-failover):
+# mainbus reserve's plan (a change set of the rendered template,
+# never executed), CloudFormation's drift detection (resources changed behind
+# the stack's back), the instances against the inventory, and provider.yml
+# against the stack's Outputs, with the cluster_read key. Fails listing every
+# difference; prints "no drift" otherwise. bin/mainbus takes no lock.
+- name: AWS, what differs from the code
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  tasks:
+    - name: Stop unless the environment is on AWS
+      ansible.builtin.assert:
+        that: mainbus_provider == 'aws'
+        fail_msg: >-
+          aws-drift.yml is for an environment on AWS, and {{ mainbus_env_file }} is on
+          {{ mainbus_provider or 'no single provider' }} (ADR-0046). Nothing was called.
+        quiet: true
+
+    - name: The drift
+      ansible.builtin.include_role:
+        name: aws_ops
+        tasks_from: drift

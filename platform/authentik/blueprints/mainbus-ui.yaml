@@ -1,0 +1,93 @@
+---
+# The MainBus UI (platform/mainbus-ui) signs in through authentik over OIDC: a
+# confidential client with PKCE (S256), like wg-portal. Any authentik user may
+# open it: it shows links to the tools, each of which checks its own access.
+# The client side is platform/mainbus-ui/deployment.yaml.
+#
+# The client secret comes from the worker's environment
+# (MAINBUS_UI_CLIENT_SECRET, Secret authentik-client-mainbus-ui); if it is
+# missing the blueprint fails as a whole and nothing is changed. No user is
+# created here.
+version: 1
+metadata:
+  name: MainBus - MainBus UI
+  labels:
+    blueprints.goauthentik.io/description: >-
+      OIDC provider and application for the MainBus UI. Managed in Git
+      (platform/authentik/blueprints); changes made in the UI are reverted.
+entries:
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: Default - Provider authorization flow (implicit consent)
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: Default - Invalidation flow
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: System - OAuth2 Provider - Scopes
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: MainBus - Claims
+      required: true
+
+  - model: authentik_providers_oauth2.oauth2provider
+    id: mainbus-ui-provider
+    state: present
+    identifiers:
+      name: mainbus-ui
+    attrs:
+      # A first-party platform tool: no consent screen.
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      # "Sign out" ends the authentik session too (the UI's logout sends here):
+      # authentik's default-invalidation-flow has the UserLogoutStage;
+      # default-provider-invalidation-flow only says "You've logged out" and
+      # leaves the authentik session, so the next visit signed in silently.
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-invalidation-flow]]
+      client_type: confidential
+      client_id: mainbus-ui
+      client_secret: !Env MAINBUS_UI_CLIENT_SECRET
+      grant_types:
+        - authorization_code
+      redirect_uris:
+        # rust/src/ui: <external URL>/auth/callback; make test checks both agree.
+        - matching_mode: strict
+          url: https://${mainbus_ui_host}/auth/callback
+      sub_mode: hashed_user_id
+      issuer_mode: per_provider
+      # The UI reads name, e-mail and groups from the ID token
+      # (rust/src/oidc.rs), which it gets from the token endpoint directly.
+      include_claims_in_id_token: true
+      # authentik's default, one hour, written out: the ID token's exp is
+      # this value in authentik 2026.11.0, and the backups pages send that
+      # token to the API server (ADR-0017).
+      # Written although it is the default: a blueprint that leaves the
+      # key out would keep another value where one had been applied.
+      # mainbus test checks
+      # the value.
+      access_token_validity: hours=1
+      signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+      property_mappings:
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "MainBus: OpenID 'profile'"]]
+
+  - model: authentik_core.application
+    id: mainbus-ui-application
+    state: present
+    identifiers:
+      slug: mainbus-ui
+    attrs:
+      name: MainBus
+      group: MainBus
+      meta_icon: /static/dist/assets/branding/mainbus-icon.svg
+      provider: !KeyOf mainbus-ui-provider
+      meta_launch_url: https://${mainbus_ui_host}/
+      meta_description: Your tools and support
+      policy_engine_mode: any

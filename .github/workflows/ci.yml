@@ -1,0 +1,56 @@
+---
+# The checks of every push and pull request to the public repository:
+# mainbus lint (yamllint, ansible-lint, cargo fmt, clippy and the
+# dependency licence check, scripts/licence_check.py) and every offline
+# suite of mainbus test, in two jobs side by side. GitHub's hosted runners
+# only, for every event: the job is guarded by github.repository, so a fork
+# or another copy of this file runs nothing unless it is the public
+# repository. Third-party actions are pinned to full commit SHAs, the same
+# as release.yml.
+name: ci
+
+"on":
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint and licences (mainbus lint)
+    if: github.repository == 'hardstaq/mainbus'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      # The pinned kubectl, sops and Rust (checksummed downloads): lint
+      # needs Rust (cargo fmt, clippy, cargo metadata for the licence check).
+      - name: Pinned tools
+        run: bin/mainbus tools
+      - name: Lint and licences
+        run: bin/mainbus lint
+
+  test:
+    name: Every suite of mainbus test
+    if: github.repository == 'hardstaq/mainbus'
+    runs-on: ubuntu-latest
+    steps:
+      # Full history and every tag: mainbus test checks that a certified
+      # release file is unchanged since its tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      - name: Pinned tools
+        run: bin/mainbus tools
+      # Ubuntu 24.04 runners restrict unprivileged user namespaces through
+      # AppArmor; the render suite loads the node firewall's rulesets into
+      # the kernel inside `unshare -r -n` (as in release.yml).
+      - name: Allow unprivileged user namespaces for the firewall check
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Every suite of mainbus test
+        run: 'bin/mainbus test --jobs $(nproc)'

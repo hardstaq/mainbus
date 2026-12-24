@@ -1,0 +1,9 @@
+---
+# The preflight's objectstore group (roles/preflight): read only, every
+# problem into the preflight's one message. object_store_check_problems.
+- name: Read the buckets
+  ansible.builtin.include_tasks: read.yml
+
+- name: Keep the judgement for the preflight
+  ansible.builtin.set_fact:
+    object_store_check_problems: "{{ object_store_problems }}"

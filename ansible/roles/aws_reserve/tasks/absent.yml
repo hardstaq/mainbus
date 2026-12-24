@@ -1,0 +1,156 @@
+---
+# mainbus purge's part of mainbus reserve (roles/aws_teardown runs it after
+# the instances are gone): refused while an instance of the environment, or
+# any instance in its VPC, exists; then the VPN's Elastic IP disassociated
+# (keepalived associated it, not the stack), termination protection lifted,
+# the stack deleted and waited for, provider.yml deleted, and what is still
+# tagged for the environment listed: an address, an interface or a load
+# balancer left fails the run, since AWS keeps billing an address.
+- name: The stack's outputs
+  ansible.builtin.set_fact:
+    aws_reserve_outputs: "{{ aws_reserve_judged.stack | aws_reserve_outputs }}"
+
+- name: Look up the environment's instances, and any in its VPC
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: ec2
+    action: DescribeInstances
+    params:
+      Filter: "{{ [item] }}"
+    paginate: true
+  register: aws_reserve_instances
+  loop: >-
+    {{ [{'Name': 'tag:mainbus/env', 'Value': [aws_reserve_env]}]
+       + ([{'Name': 'vpc-id', 'Value': [aws_reserve_outputs.VpcId]}]
+          if aws_reserve_outputs.VpcId | default('') | length > 0 else []) }}
+  loop_control:
+    label: "{{ item.Name }}"
+
+- name: Stop while instances are there
+  ansible.builtin.assert:
+    that: left | length == 0
+    fail_msg: >-
+      mainbus purge deletes the stack only once no instance of {{ aws_reserve_env }} and none in its VPC is left, and
+      found {{ left | join(', ') }}. Run mainbus down -e {{ aws_reserve_env }} first (an instance not of the
+      environment: delete it in the console). Nothing was changed.
+    quiet: true
+  vars:
+    left: >-
+      {{ aws_reserve_instances.results | map(attribute='result') | aws_reserve_live_instances
+         | map(attribute='instanceId') | unique | list }}
+
+- name: Look up the VPN's Elastic IP
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: ec2
+    action: DescribeAddresses
+    params:
+      AllocationId: ["{{ aws_reserve_outputs.VpnAllocationId }}"]
+    allow_errors: [InvalidAllocationID.NotFound]
+  register: aws_reserve_vpn_address
+  when: aws_reserve_outputs.VpnAllocationId | default('') | length > 0
+
+- name: Disassociate the VPN's Elastic IP, which keepalived associated
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: ec2
+    action: DisassociateAddress
+    params:
+      AssociationId: "{{ item.associationId }}"
+    allow_errors: [InvalidAssociationID.NotFound]
+  loop: >-
+    {{ (aws_reserve_vpn_address.result.addressesSet | default([]))
+       | selectattr('associationId', 'defined') | selectattr('associationId') | list }}
+  loop_control:
+    label: "{{ item.publicIp }}"
+  when: aws_reserve_judged.action == 'delete'
+
+- name: Lift termination protection
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: cloudformation
+    action: UpdateTerminationProtection
+    params:
+      StackName: "{{ aws_reserve_judged.stack.StackId }}"
+      EnableTerminationProtection: false
+  when:
+    - aws_reserve_judged.action == 'delete'
+    - aws_reserve_judged.stack.EnableTerminationProtection | string | lower == 'true'
+
+- name: Delete the stack
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: cloudformation
+    action: DeleteStack
+    params:
+      StackName: "{{ aws_reserve_judged.stack.StackId }}"
+      ClientRequestToken: "{{ aws_reserve_token }}-delete"
+  when: aws_reserve_judged.action == 'delete'
+
+- name: Wait for the stack's delete
+  ansible.builtin.include_tasks: wait.yml
+  vars:
+    aws_reserve_wait_id: "{{ aws_reserve_judged.stack.StackId }}"
+    aws_reserve_wait_done: DELETE_COMPLETE
+    aws_reserve_wait_fix: >-
+      Run mainbus purge -e {{ aws_reserve_env }} again; if it fails the same way, delete the resource the reason
+      names in the console (termination protection is off now), then run it again.
+  when: aws_reserve_judged.action == 'delete'
+
+- name: Delete provider.yml
+  ansible.builtin.file:
+    path: "{{ aws_reserve_provider_file }}"
+    state: absent
+
+- name: List the Elastic IPs still tagged for the environment
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: ec2
+    action: DescribeAddresses
+    params:
+      Filter: [{Name: "tag:mainbus/env", Value: ["{{ aws_reserve_env }}"]}]
+  register: aws_reserve_left_addresses
+
+- name: List the network interfaces still tagged for the environment
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: ec2
+    action: DescribeNetworkInterfaces
+    params:
+      Filter: [{Name: "tag:mainbus/env", Value: ["{{ aws_reserve_env }}"]}]
+    paginate: true
+  register: aws_reserve_left_interfaces
+
+- name: Look for the environment's load balancer
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: elasticloadbalancing
+    action: DescribeLoadBalancers
+    params:
+      Names: ["{{ aws_reserve_stack }}"]
+    allow_errors: [LoadBalancerNotFound]
+  register: aws_reserve_left_balancers
+
+- name: Stop when an address, an interface or the load balancer is left
+  ansible.builtin.assert:
+    that: left | length == 0
+    fail_msg: >-
+      mainbus purge left objects of {{ aws_reserve_env }} that AWS keeps billing or that hold its addresses:
+      {{ left | join(', ') }}. Run mainbus purge -e {{ aws_reserve_env }} again; if they stay, delete them in the
+      console (an associated Elastic IP is disassociated first).
+    quiet: true
+  vars:
+    left: >-
+      {{ (aws_reserve_left_addresses.result.addressesSet | default([]) | map(attribute='publicIp')
+          | map('regex_replace', '^', 'Elastic IP ') | list)
+         + (aws_reserve_left_interfaces.result.networkInterfaceSet | default([]) | map(attribute='networkInterfaceId')
+            | map('regex_replace', '^', 'network interface ') | list)
+         + (aws_reserve_left_balancers.result.LoadBalancers | default([]) | map(attribute='LoadBalancerName')
+            | map('regex_replace', '^', 'load balancer ') | list) }}
+
+- name: The stable objects are gone
+  ansible.builtin.debug:
+    msg: >-
+      {{ ('Deleted the stack ' ~ aws_reserve_stack) if aws_reserve_judged.action == 'delete'
+         else 'No stack ' ~ aws_reserve_stack }}; {{ aws_reserve_provider_file }} removed; nothing tagged
+      mainbus/env={{ aws_reserve_env }} holds an address.

@@ -1,0 +1,78 @@
+---
+# Who may reach the platform CA's key, the Secret cert-manager/mainbus-ca
+# (README.md). Not a manifest: kustomization.yaml does not list it, nothing
+# applies it. scripts/ca-key-readers.py (mainbus ca-key-readers) compares a
+# running cluster's RBAC with it and fails on any subject missing here;
+# mainbus test runs the same judgement on fixtures and on the repository's own
+# RBAC. Adding a subject is a reviewed decision, with its reason.
+#
+# read: get, list or watch on Secrets in cert-manager.
+# indirect: no read, but a way around it (create pods or workloads there,
+# exec, mint a token, nodes/proxy, impersonate, bind or escalate roles).
+# Subjects are as the script prints them: "ServiceAccount <ns>/<name>",
+# "User <name>", "Group <name>".
+read:
+  # Cluster administrators, by design.
+  Group system:masters: Kubernetes' superuser group; RKE2's admin kubeconfig (break glass).
+  Group oidc:mainbus-admins: the operators, cluster-admin through authentik (ADR-0017, platform/cluster-access).
+  # The CA's own user.
+  ServiceAccount cert-manager/cert-manager: cert-manager's controller signs with the key (ClusterIssuer mainbus-ca).
+  ServiceAccount cert-manager/cert-manager-cainjector: injects CA bundles from Secrets; the one it needs (the
+    webhook's CA) is in cert-manager itself, so no narrower scope keeps it off the key.
+  # GitOps: Flux applies the whole platform, so it can do anything anyway.
+  ServiceAccount flux-system/kustomize-controller: cluster-admin, applies every Kustomization (ADR-0003).
+  ServiceAccount flux-system/helm-controller: cluster-admin, installs every HelmRelease.
+  ServiceAccount flux-system/flux-operator: cluster-admin, installs Flux itself.
+  ServiceAccount flux-system/source-controller: Flux's crd-controller role, reads the Secret a source names in any
+    namespace.
+  ServiceAccount flux-system/notification-controller: Flux's crd-controller role (Provider and Receiver Secrets).
+  ServiceAccount flux-system/image-reflector-controller: Flux's crd-controller role (registry credentials).
+  ServiceAccount flux-system/image-automation-controller: Flux's crd-controller role (Git credentials).
+  ServiceAccount flux-system/source-watcher: Flux's crd-controller role.
+  # RKE2: its helm-controller installs each packaged chart with a Job bound to cluster-admin.
+  ServiceAccount kube-system/helm-rke2-canal: RKE2's chart install Job, cluster-admin by RKE2's design.
+  ServiceAccount kube-system/helm-rke2-coredns: RKE2's chart install Job, cluster-admin by RKE2's design.
+  ServiceAccount kube-system/helm-rke2-metrics-server: RKE2's chart install Job, cluster-admin by RKE2's design.
+  ServiceAccount kube-system/helm-rke2-multus: RKE2's chart install Job, cluster-admin by RKE2's design.
+  ServiceAccount kube-system/helm-rke2-runtimeclasses: RKE2's chart install Job, cluster-admin by RKE2's design.
+  ServiceAccount kube-system/helm-rke2-snapshot-controller: RKE2's chart install Job, cluster-admin by RKE2's design.
+  ServiceAccount kube-system/helm-rke2-snapshot-controller-crd: RKE2's chart install Job, cluster-admin by RKE2's
+    design.
+  ServiceAccount kube-system/helm-rke2-traefik: RKE2's chart install Job, cluster-admin by RKE2's design.
+  ServiceAccount kube-system/helm-rke2-traefik-crd: RKE2's chart install Job, cluster-admin by RKE2's design.
+  # Kubernetes' control plane.
+  User system:kube-controller-manager: the controller manager itself.
+  ServiceAccount kube-system/generic-garbage-collector: deletes any object, Secrets included.
+  ServiceAccount kube-system/namespace-controller: empties a namespace being deleted.
+  ServiceAccount kube-system/resourcequota-controller: counts Secrets for quotas.
+  # The edge.
+  ServiceAccount kube-system/rke2-traefik: serves every Ingress's TLS Secret, in any namespace, customer namespaces
+    c-* included (ADR-0024); Traefik scopes only to a fixed namespace list (README.md).
+  # Upstream operators, cluster-wide by their charts (README.md).
+  ServiceAccount cnpg-system/cloudnative-pg: CloudNativePG manages the Secrets of a Cluster in any namespace.
+  ServiceAccount longhorn-system/longhorn-service-account: Longhorn reads backup target and volume encryption Secrets
+    in any namespace.
+  ServiceAccount longhorn-system/longhorn-support-bundle: Longhorn's support bundle, cluster-admin by Longhorn's chart.
+indirect:
+  # Kubernetes' controllers: they create the pods of every workload.
+  ServiceAccount kube-system/cronjob-controller: creates Jobs.
+  ServiceAccount kube-system/daemon-set-controller: creates pods.
+  ServiceAccount kube-system/deployment-controller: creates ReplicaSets.
+  ServiceAccount kube-system/job-controller: creates pods.
+  ServiceAccount kube-system/persistent-volume-binder: creates recycler pods.
+  ServiceAccount kube-system/replicaset-controller: creates pods.
+  ServiceAccount kube-system/replication-controller: creates pods.
+  ServiceAccount kube-system/statefulset-controller: creates pods.
+  ServiceAccount kube-system/clusterrole-aggregation-controller: fills in aggregated ClusterRoles (escalate).
+  User kube-apiserver: system:kubelet-api-admin, the API server's own client to the kubelets (nodes/proxy).
+  User system:rke2-controller: RKE2's supervisor, mints service account tokens.
+  User rke2-cloud-controller-manager: RKE2's cloud controller, writes DaemonSets of its own.
+  # KubeVirt (platform/vms): KubeVirt and CDI create the pods of VMs and imports in any namespace.
+  ServiceAccount kubevirt/kubevirt-operator: KubeVirt's operator, cluster-wide by its manifests.
+  ServiceAccount kubevirt/kubevirt-controller: creates virt-launcher pods.
+  ServiceAccount cdi/cdi-operator: CDI's operator, cluster-wide by its manifests.
+  ServiceAccount cdi/cdi-sa: creates importer and upload pods.
+  # Customer namespaces (platform/customer-namespaces): binds admin, which reads Secrets; its
+  # ValidatingAdmissionPolicy allows that only in c-* namespaces, to authentik's customer-* groups.
+  ServiceAccount flux-system/customer-objects: applies the customer repository; RBAC lets it bind admin anywhere, the
+    policy mainbus-customer-objects narrows it.

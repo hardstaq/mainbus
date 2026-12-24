@@ -1,0 +1,354 @@
+---
+# Runs node_rebuild against stub kubectl and virsh (no cluster, no libvirt):
+# - a rebuild of a Ready node changes nothing before every check passed,
+#   then cordons, moves its single replica (node_evacuate), drains, has Longhorn hold its volumes elsewhere (waiting
+#   while a replica is rebuilt on another node), powers the VM off, removes
+#   the etcd member, deletes the Node and its password, Longhorn's replicas
+#   and node, then the VM and its three disks, in that order;
+# - a node that is not Ready is not drained, the rest is the same; its VM
+#   has no images disk (created before every node got one), which is fine;
+# - only one healthy server besides the node: refused, nothing changed;
+# - a domain that is gone already ("Domain not found"): removed from the
+#   cluster, no destroy or undefine;
+# - a domain without MainBus's metadata: refused, nothing changed;
+# - virsh cannot read the domain for another reason: refused, nothing changed;
+# - the way back (tasks/back.yml) passes on a healthy cluster.
+- name: Rebuild with stub commands
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    calls: "{{ stub_dir }}/calls"
+    state: "{{ stub_dir }}/state"
+    node: "{{ groups['rke2_servers'][1] }}"
+    s1: "{{ groups['rke2_servers'][0] }}"
+    s3: "{{ groups['rke2_servers'][2] }}"
+    mainbus_rebuild_node: "{{ node }}"
+    node_rebuild_kubectl: "{{ stub_dir }}/kubectl"
+    node_rebuild_virsh: "{{ stub_dir }}/virsh"
+    node_rebuild_poll_delay: 0
+    node_rebuild_read_retries: 1
+    node_rebuild_longhorn_retries: 5
+    node_rebuild_release_retries: 2
+    node_rebuild_back_retries: 2
+    # As the API returns it: more keys than type and status.
+    ready: [{type: Ready, status: "True", reason: KubeletReady, message: kubelet is posting ready status,
+             lastHeartbeatTime: "2026-11-03T09:14:08Z", lastTransitionTime: "2026-11-03T08:29:54Z"}]
+    not_ready: [{type: Ready, status: Unknown}]
+    nodes_ok:
+      items:
+        - {metadata: {name: "{{ s1 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        - {metadata: {name: "{{ node }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        - {metadata: {name: "{{ s3 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+    members:
+      members:
+        - {ID: 1, name: "{{ s1 }}-443f4696", clientURLs: ["https://10.77.0.11:2379"]}
+        - {ID: 3735928559, name: "{{ node }}-e458e28b", clientURLs: ["https://10.77.0.12:2379"]}
+        - {ID: 3, name: "{{ s3 }}-0b0d6851", clientURLs: ["https://10.77.0.13:2379"]}
+    health_ok:
+      - {endpoint: "https://10.77.0.11:2379", health: true}
+      - {endpoint: "https://10.77.0.12:2379", health: true}
+      - {endpoint: "https://10.77.0.13:2379", health: true}
+    volumes:
+      items:
+        - {metadata: {namespace: longhorn-system, name: pvc-a}, spec: {numberOfReplicas: 2, nodeID: "{{ s1 }}"},
+           status: {robustness: healthy, state: attached, currentNodeID: "{{ s1 }}"}}
+    at: "2026-10-29T10:00:00Z"
+    r1:
+      metadata: {name: pvc-a-r-1}
+      spec: {volumeName: pvc-a, nodeID: "{{ s1 }}", healthyAt: "{{ at }}", failedAt: ""}
+    r2:
+      metadata: {name: pvc-a-r-2}
+      spec: {volumeName: pvc-a, nodeID: "{{ node }}", healthyAt: "{{ at }}", failedAt: ""}
+    r3_building:
+      metadata: {name: pvc-a-r-3}
+      spec: {volumeName: pvc-a, nodeID: "{{ s3 }}", healthyAt: "", failedAt: ""}
+    r3:
+      metadata: {name: pvc-a-r-3}
+      spec: {volumeName: pvc-a, nodeID: "{{ s3 }}", healthyAt: "{{ at }}", failedAt: ""}
+    # Replicas as Longhorn shows them on each read: before the eviction,
+    # while pvc-a-r-3 is rebuilt, and once it is healthy.
+    replicas_reads:
+      - {items: ["{{ r1 }}", "{{ r2 }}"]}
+      - {items: ["{{ r1 }}", "{{ r2 }}", "{{ r3_building }}"]}
+      - {items: ["{{ r1 }}", "{{ r2 }}", "{{ r3 }}"]}
+    lhnode_ready:
+      metadata: {name: "{{ node }}"}
+      spec: {allowScheduling: true}
+      status: {conditions: [{type: Ready, status: "True", reason: KubeletReady}, {type: Schedulable, status: "True"}]}
+    lhnode_gone:
+      metadata: {name: "{{ node }}"}
+      spec: {allowScheduling: false}
+      status: {conditions: [{type: Ready, status: "False", reason: KubernetesNodeGone}]}
+    ours: >-
+      <domain type='kvm'><name>{{ node }}</name><metadata><mainbus:node xmlns:mainbus='{{ mainbus_vm_namespace }}'>
+      <mainbus:environment>{{ mainbus_environment }}</mainbus:environment></mainbus:node></metadata></domain>
+    # Every call that changes something (kubectl, etcdctl, virsh).
+    writes: >-
+      ^(-n [a-z-]+ )?(cordon|drain|patch|delete|rollout restart) |etcdctl .* member remove
+      |^(destroy|undefine|vol-delete) [^ ]
+    # One single-replica Deployment on the node, then (after its rollout
+    # restart) on another one: node_evacuate's reads.
+    web_deploy: {kind: Deployment, metadata: {namespace: tools, name: web},
+                 spec: {replicas: 1, selector: {matchLabels: {app: web}}}}
+    web_rs: {kind: ReplicaSet, metadata: {namespace: tools, name: web-1,
+                                          ownerReferences: [{kind: Deployment, name: web, controller: true}]}}
+    web_pod_owner: [{kind: ReplicaSet, name: web-1, controller: true}]
+    workloads_on:
+      items:
+        - "{{ web_deploy }}"
+        - "{{ web_rs }}"
+        - {kind: Pod, metadata: {namespace: tools, name: web-1-a, ownerReferences: "{{ web_pod_owner }}"},
+           spec: {nodeName: "{{ node }}"}, status: {phase: Running}}
+    workloads_moved:
+      items:
+        - "{{ web_deploy }}"
+        - "{{ web_rs }}"
+        - {kind: Pod, metadata: {namespace: tools, name: web-1-b, ownerReferences: "{{ web_pod_owner }}"},
+           spec: {nodeName: "{{ s3 }}"}, status: {phase: Running}}
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-rebuild-test-
+      register: stub_tmp
+
+    # kubectl answers from files in the state directory, and records every
+    # call without its own path. The Longhorn node reads "gone" once the
+    # Node is deleted; Longhorn's volumes and replicas, read together,
+    # advance one fixture per read. The workloads read on node_evacuate's
+    # first read have a pod on the node, later reads have it elsewhere.
+    - name: Write the stub kubectl and virsh
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/{{ item.key }}"
+        mode: "0755"
+        content: "{{ item.value }}"
+      loop: "{{ stubs | dict2items }}"
+      vars:
+        stubs:
+          kubectl: |
+            #!/bin/bash
+            echo "$*" >> "{{ calls }}"
+            s="{{ state }}"
+            case "$*" in
+              "get nodes -o json") cat "$s/nodes.json" ;;
+              *"etcdctl"*"member list"*) cat "$s/members.json" ;;
+              *"etcdctl"*"endpoint health"*) cat "$s/health.json" ;;
+              *"etcdctl"*"member remove"*) echo "Member removed" ;;
+              "get crd volumes.longhorn.io"*) echo customresourcedefinition.apiextensions.k8s.io/volumes.longhorn.io ;;
+              *"get volumes.longhorn.io,replicas.longhorn.io -o json")
+                n=$(cat "$s/longhorn-reads" 2>/dev/null || echo 0)
+                f="$s/longhorn-$n.json"; [ -e "$f" ] || f="$s/longhorn-last.json"
+                echo $((n + 1)) > "$s/longhorn-reads"; cat "$f" ;;
+              *"get engines.longhorn.io"*) echo '{"items": []}' ;;
+              *"get nodes.longhorn.io"*)
+                if [ -e "$s/node-deleted" ]; then cat "$s/lhnode-gone.json"; else cat "$s/lhnode.json"; fi ;;
+              "get pods,replicasets,deployments,statefulsets,persistentvolumeclaims --all-namespaces -o json")
+                if [ -e "$s/workloads-read" ]; then cat "$s/workloads-moved.json"
+                else touch "$s/workloads-read"; cat "$s/workloads.json"; fi ;;
+              "-n tools rollout restart deployment/web") echo restarted ;;
+              "-n tools rollout status deployment/web "*) echo "successfully rolled out" ;;
+              "-n tools get pod web-1-a --ignore-not-found -o name") ;;
+              "delete node "*) touch "$s/node-deleted" ;;
+              cordon*|drain*|*patch*|*delete*) echo ok ;;
+              *) echo "unexpected kubectl $*" >&2; exit 2 ;;
+            esac
+          virsh: |
+            #!/bin/bash
+            echo "$*" >> "{{ calls }}"
+            case "$1" in
+              dumpxml)
+                if [ -s "{{ state }}/dumpxml-error" ]; then cat "{{ state }}/dumpxml-error" >&2; exit 1; fi
+                cat "{{ state }}/domain.xml" ;;
+              vol-delete)
+                for v in $(cat "{{ state }}/missing-volumes"); do
+                  case "$4" in "$v")
+                    echo "error: failed to get vol '$4'" >&2
+                    echo "error: Storage volume not found: no storage vol with matching path '$4'" >&2
+                    exit 1 ;;
+                  esac
+                done
+                echo ok ;;
+              destroy|undefine) echo ok ;;
+              *) echo "unexpected virsh $*" >&2; exit 2 ;;
+            esac
+
+    # ------------------------------------------------ a Ready node, in order
+    - name: Set up a healthy cluster
+      ansible.builtin.include_tasks: stub_state.yml
+      vars:
+        nodes: "{{ nodes_ok }}"
+        health: "{{ health_ok }}"
+        domain: "{{ ours }}"
+
+    - name: Rebuild a Ready node
+      ansible.builtin.include_role:
+        name: node_rebuild
+
+    - name: Read the calls of the rebuild of a Ready node
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_ready
+
+    - name: Everything is read and checked before the first change
+      vars:
+        lines: "{{ (calls_ready.content | b64decode).splitlines() }}"
+        changed: "{{ lines | select('search', writes) | list }}"
+        reads_before: "{{ lines[: lines.index(changed[0])] }}"
+      ansible.builtin.assert:
+        that:
+          - "'dumpxml ' ~ node in reads_before"
+          - "'get nodes -o json' in reads_before"
+          - reads_before | select('search', 'etcdctl .* member list') | list | length == 1
+          - reads_before | select('search', 'etcdctl .* endpoint health') | list | length == 1
+          - reads_before | select('search', 'get volumes.longhorn.io,replicas.longhorn.io') | list | length == 1
+          - changed[6] is search('exec etcd-' ~ s1 ~ ' -- etcdctl .* member remove deadbeef$')
+          # Read until pvc-a-r-3 was healthy (before, rebuilding, healthy): only then the VM went off.
+          - >-
+            lines[:lines.index('destroy ' ~ node)] | select('search', 'get volumes.longhorn.io,replicas.longhorn.io')
+            | list | length == 3
+        fail_msg: "{{ lines }}"
+        quiet: true
+
+    - name: Each write is the expected one
+      vars:
+        lines: "{{ (calls_ready.content | b64decode).splitlines() }}"
+        changed: "{{ lines | select('search', writes) | list }}"
+      ansible.builtin.assert:
+        that:
+          - changed[0] is search('cordon ' ~ node ~ '$')
+          # node_evacuate cordons too (idempotent), then moves the single replica.
+          - changed[1] is search('cordon ' ~ node ~ '$')
+          - changed[2] == '-n tools rollout restart deployment/web'
+          - changed[3] is search('^drain ' ~ node ~ ' ')
+          - >-
+            changed[4] is search('patch nodes.longhorn.io ' ~ node
+                                 ~ ' .*"allowScheduling": false, "evictionRequested": true')
+          - changed[5] == 'destroy ' ~ node
+          - changed[6] is search('member remove deadbeef$')
+          - changed[7] is search('^delete node ' ~ node ~ ' ')
+          - changed[8] is search('delete secret ' ~ node ~ '.node-password.rke2 ')
+          - changed[9] is search('delete --ignore-not-found replicas.longhorn.io pvc-a-r-2$')
+          - changed[10] is search('delete nodes.longhorn.io ' ~ node ~ ' ')
+          - changed[11] == 'undefine ' ~ node
+          - changed[12] == 'vol-delete --pool ' ~ mainbus_pool.name ~ ' ' ~ node ~ '-root.qcow2'
+          - changed[13] == 'vol-delete --pool ' ~ mainbus_pool.name ~ ' ' ~ node ~ '-data.qcow2'
+          - changed[14] == 'vol-delete --pool ' ~ mainbus_pool.name ~ ' ' ~ node ~ '-images.qcow2'
+          - changed | length == 15
+          # The rollout was waited for before the drain.
+          - lines.index('-n tools rollout status deployment/web --timeout=900s') < lines.index(changed[3])
+        fail_msg: "{{ changed }}"
+        quiet: true
+
+    # ------------------------------------- a node that is not Ready: no drain
+    - name: Set up a cluster whose node is down
+      ansible.builtin.include_tasks: stub_state.yml
+      vars:
+        nodes:
+          items:
+            - {metadata: {name: "{{ s1 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+            - {metadata: {name: "{{ node }}"}, spec: {}, status: {conditions: "{{ not_ready }}"}}
+            - {metadata: {name: "{{ s3 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+        health:
+          - {endpoint: "https://10.77.0.11:2379", health: true}
+          - {endpoint: "https://10.77.0.12:2379", health: false, error: "context deadline exceeded"}
+          - {endpoint: "https://10.77.0.13:2379", health: true}
+        domain: "{{ ours }}"
+        # Created before every node got an images disk.
+        missing_volumes: ["{{ node }}-images"]
+
+    - name: Rebuild a node that is not Ready
+      ansible.builtin.include_role:
+        name: node_rebuild
+
+    - name: Read the calls of the rebuild of a node that is down
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_down
+
+    - name: A node that is down is cordoned, not drained, and removed the same way
+      vars:
+        changed: "{{ (calls_down.content | b64decode).splitlines() | select('search', writes) | list }}"
+      ansible.builtin.assert:
+        that:
+          - changed[0] is search('cordon ' ~ node ~ '$')
+          - changed | select('match', '^drain') | list | length == 0
+          - changed[-1] is search(node ~ '-images.qcow2$')
+          - changed | length == 12
+        fail_msg: "{{ changed }}"
+        quiet: true
+
+    # ------------------- the domain is gone already: no destroy, no undefine
+    # virsh's words for a domain that does not exist, as libvirt prints them.
+    - name: Set up a cluster whose node has no domain any more
+      ansible.builtin.include_tasks: stub_state.yml
+      vars:
+        nodes: "{{ nodes_ok }}"
+        health: "{{ health_ok }}"
+        domain: ""
+        dumpxml_error: |
+          error: failed to get domain '{{ node }}'
+          error: Domain not found: no domain with matching name '{{ node }}'
+
+    - name: Rebuild a node whose domain is gone
+      ansible.builtin.include_role:
+        name: node_rebuild
+
+    - name: Read the calls of the rebuild of a node without a domain
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_gone
+
+    - name: A node without a domain is removed from the cluster, nothing is destroyed or undefined
+      vars:
+        changed: "{{ (calls_gone.content | b64decode).splitlines() | select('search', writes) | list }}"
+      ansible.builtin.assert:
+        that:
+          - changed | select('match', '^(destroy|undefine) ') | list == []
+          - changed | select('search', 'member remove deadbeef$') | list | length == 1
+          - changed | select('match', '^vol-delete ') | list | length == 3
+        fail_msg: "{{ changed }}"
+        quiet: true
+
+    # -------------------------------------------------- refusals change nothing
+    - name: Refusals
+      ansible.builtin.include_tasks: stub_refusal.yml
+      loop:
+        - name: only one healthy server besides the node
+          nodes:
+            items:
+              - {metadata: {name: "{{ s1 }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+              - {metadata: {name: "{{ node }}"}, spec: {}, status: {conditions: "{{ ready }}"}}
+              - {metadata: {name: "{{ s3 }}"}, spec: {}, status: {conditions: "{{ not_ready }}"}}
+          domain: "{{ ours }}"
+          says: "only 1 healthy server would remain"
+        - name: a domain MainBus did not create
+          nodes: "{{ nodes_ok }}"
+          domain: "<domain type='kvm'><name>{{ node }}</name></domain>"
+          says: "has no MainBus metadata"
+        # libvirt did not answer: the domain may well be there and running,
+        # and its kubelet would register the Node again.
+        - name: virsh cannot read the domain
+          nodes: "{{ nodes_ok }}"
+          domain: "{{ ours }}"
+          dumpxml_error: "error: failed to connect to the hypervisor"
+          says: "Cannot read the domain .*failed to connect to the hypervisor"
+      loop_control:
+        loop_var: case
+        label: "{{ case.name }}"
+
+    # ------------------------------------------------------------ the way back
+    - name: Set up the cluster with the new node joined
+      ansible.builtin.include_tasks: stub_state.yml
+      vars:
+        nodes: "{{ nodes_ok }}"
+        health: "{{ health_ok }}"
+        domain: "{{ ours }}"
+
+    - name: Wait for the new node
+      ansible.builtin.include_role:
+        name: node_rebuild
+        tasks_from: back
+      vars:
+        node_rebuild_peer: "{{ s1 }}"
+        node_rebuild_longhorn: true

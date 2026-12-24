@@ -1,0 +1,299 @@
+---
+# Offline checks of node_base on a Hetzner Cloud node (ADR-0038),
+# with examples/environments/hcloud-sample's inventory: the disks found by
+# label (present, absent, a legacy node), the root size check left out, the
+# packages, the choice of the private interface from facts shaped like a
+# CPX server's, keepalived's priorities and peers, the failover token's
+# check, the order of tasks/hcloud.yml (the token before keepalived and
+# the timer), and the images disk judged by its label after a reboot. Run by mainbus
+# test (SUITE=node_base); needs no node.
+- name: Judgements of node_base on hcloud
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/node_base/defaults/main.yml
+    - ../../ansible/roles/node_base/vars/main.yml
+  vars:
+    node: mainbus-node-2
+    gib: 1073741824
+    # The by-label link (lnk_source is what it resolves to), as on a
+    # server with its Volumes attached.
+    label_there: {stat: {exists: true, islnk: true, lnk_source: /dev/sdc}}
+    # What lsblk prints for the device mounted for RKE2's images.
+    node_base_images_mount_label: {stdout: "rke2-images\n"}
+    root_mount: {mount: /, device: /dev/sda3, fstype: btrfs, size_total: "{{ 300 * gib }}",
+                 size_available: "{{ 280 * gib }}"}
+    # Facts of a CPX server: enp1s0 public (the Primary IPv4), enp7s0 the
+    # private Network's, before and after the keyfile, and what RKE2 adds
+    # later (veths, flannel's WireGuard), which have no pciid.
+    public: {device: enp1s0, type: ether, pciid: "0000:01:00.0", macaddress: "96:00:00:00:00:02",
+             ipv4: {address: "{{ hostvars[node].ansible_host }}", netmask: 255.255.255.255}}
+    private: {device: enp7s0, type: ether, pciid: "0000:07:00.0", macaddress: "86:00:00:00:00:02"}
+    cali: {device: cali1234abcd, type: ether, macaddress: "ee:ee:ee:ee:ee:ee"}
+    wg: {device: flannel-wg, type: unknown, ipv4: {address: 10.42.1.0, netmask: 255.255.255.255}}
+    hcloud_tasks: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/node_base/tasks/hcloud.yml')
+                      | from_yaml }}"
+    main_tasks: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/node_base/tasks/main.yml')
+                    | from_yaml }}"
+  tasks:
+    # Above the role's files (vars_files win over play vars): judged as
+    # mainbus-node-2.
+    - name: Judge as one of the servers
+      ansible.builtin.set_fact:
+        node_base_node: "{{ node }}"
+        mainbus_node_ip: "{{ hostvars[node].mainbus_node_ip }}"
+        ansible_host: "{{ hostvars[node].ansible_host }}"
+
+    - name: The provider is hcloud, the disks by label
+      ansible.builtin.assert:
+        that:
+          - mainbus_provider == 'hcloud'
+          - node_base_data_disk == '/dev/disk/by-label/longhorn'
+          - node_base_images_disk == '/dev/disk/by-label/rke2-images'
+          - node_base_images_disk | basename == node_base_images_label
+          - node_base_install_packages == node_base_packages + ['keepalived', 'jq', 'curl']
+        fail_msg: >-
+          {{ mainbus_provider }} {{ node_base_data_disk }} {{ node_base_images_disk }}
+          {{ node_base_install_packages }}
+        quiet: true
+
+    - name: Both Volumes labelled, before RKE2, is a new node, with no root size check
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'new'
+          - node_base_images_refusals == []
+          - node_base_data_disk_refusals == []
+          - node_base_root_problems == []
+        fail_msg: "{{ node_base_images_state }} {{ node_base_images_refusals }} {{ node_base_root_problems }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: "{{ label_there }}"
+        node_base_data_disk_stat: "{{ label_there }}"
+        node_base_rke2_images_entries: {skipped: true}
+        # A small /: on libvirt that would be "did not grow"; hcloud has no
+        # volume size to compare with.
+        ansible_facts: {mounts: ["{{ root_mount | combine({'size_total': 10 * gib}) }}"]}
+
+    - name: No images Volume label on a node that never ran RKE2 is refused, with the hcloud fix
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'missing'
+          - node_base_images_refusals | length == 1
+          - node_base_images_refusals[0] is search('no disk for container images at /dev/disk/by-label/rke2-images')
+          - node_base_images_refusals[0] is search('images Volume with an XFS filesystem labelled rke2-images')
+          - node_base_images_refusals[0] is search('mainbus rebuild --node ')
+          - node_base_images_refusals[0] is not search('serial')
+        fail_msg: "{{ node_base_images_refusals }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: {stat: {exists: false}}
+        node_base_rke2_images_entries: {skipped: true}
+        ansible_facts: {mounts: ["{{ root_mount }}"]}
+
+    - name: No data Volume label is refused, with the hcloud fix
+      ansible.builtin.assert:
+        that:
+          - node_base_data_disk_refusals | length == 1
+          - node_base_data_disk_refusals[0] is search('no disk for Longhorn at /dev/disk/by-label/longhorn')
+          - node_base_data_disk_refusals[0] is search('data Volume with an ext4 filesystem labelled longhorn')
+        fail_msg: "{{ node_base_data_disk_refusals }}"
+        quiet: true
+      vars:
+        node_base_data_disk_stat: {stat: {exists: false}}
+
+    - name: A node whose RKE2 ran with its images on / is left as it is
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'legacy'
+          - node_base_images_refusals == []
+          - node_base_images_problems == []
+        fail_msg: "{{ node_base_images_state }} {{ node_base_images_refusals }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: {stat: {exists: false}}
+        node_base_rke2_images_entries: {matched: 14}
+        ansible_facts: {mounts: ["{{ root_mount }}"]}
+
+    - name: A mounted images Volume found by its label passes
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'mounted'
+          - node_base_images_problems == []
+        fail_msg: "{{ node_base_images_problems }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: "{{ label_there }}"
+        node_base_rke2_images_entries: {matched: 14}
+        node_base_images_xfs_info: {stdout: "naming   =version 2   bsize=4096   ascii-ci=0, ftype=1, parent=0"}
+        ansible_facts:
+          mounts:
+            - "{{ root_mount }}"
+            - {mount: /var/lib/rancher/rke2/agent/containerd, device: /dev/sdc, fstype: xfs,
+               size_total: "{{ 40 * gib }}", size_available: "{{ 30 * gib }}"}
+
+    # >>> The private interface >>>
+    - name: The private interface is the NIC that does not hold ansible_host, whatever RKE2 added
+      ansible.builtin.assert:
+        that:
+          - node_base_private_nic_problems == []
+          - node_base_private_nic.device == 'enp7s0'
+          - node_base_private_nic.macaddress == '86:00:00:00:00:02'
+        fail_msg: "{{ node_base_private_nic_problems }} {{ node_base_private_nic }}"
+        quiet: true
+      loop: [before, after]
+      vars:
+        ansible_facts:
+          interfaces: [lo, enp1s0, enp7s0, cali1234abcd, flannel-wg]
+          lo: {device: lo, type: loopback, ipv4: {address: 127.0.0.1}}
+          enp1s0: "{{ public }}"
+          enp7s0: >-
+            {{ private if item == 'before'
+               else private | combine({'ipv4': {'address': hostvars[node].mainbus_node_ip}}) }}
+          cali1234abcd: "{{ cali }}"
+          flannel_wg: "{{ wg }}"
+
+    - name: A server not attached to the Network, or with a third NIC, is refused
+      ansible.builtin.assert:
+        that:
+          - node_base_private_nic_problems | length == 1
+          - node_base_private_nic_problems[0] is search(expected[item])
+        fail_msg: "{{ item }}: {{ node_base_private_nic_problems }}"
+        quiet: true
+      loop: [one, three, nohost]
+      vars:
+        expected:
+          one: no second network interface for the private Network
+          three: 'more than one interface could be the private one: enp7s0, enp8s0'
+          nohost: no network interface holds ansible_host
+        ansible_facts:
+          interfaces: "{{ {'one': ['lo', 'enp1s0'], 'three': ['lo', 'enp1s0', 'enp7s0', 'enp8s0'],
+                          'nohost': ['lo', 'enp7s0']}[item] }}"
+          lo: {device: lo, type: loopback}
+          enp1s0: "{{ public }}"
+          enp7s0: "{{ private }}"
+          enp8s0: "{{ private | combine({'device': 'enp8s0', 'pciid': '0000:08:00.0'}) }}"
+
+    # A keyfile change on a running node is reapplied in place, not taken
+    # down with `up` on every server of the run at once; `up` only for a new
+    # node, an inactive profile or a refused reapply.
+    - name: The private interface is reconfigured only on a change or a missing address
+      ansible.builtin.assert:
+        that:
+          - (node_base_private_reconfigure | bool) == item.expect
+        fail_msg: "{{ item }}: {{ node_base_private_reconfigure }}"
+        quiet: true
+      loop:
+        - {changed: false, out: "3: enp7s0    inet 10.0.1.12/32 scope global noprefixroute enp7s0", expect: false}
+        - {changed: true, out: "3: enp7s0    inet 10.0.1.12/32 scope global noprefixroute enp7s0", expect: true}
+        - {changed: false, out: "", expect: true}
+        - {changed: false, out: "3: enp7s0    inet 10.0.1.120/32 scope global enp7s0", expect: true}
+      vars:
+        node_base_nm_keyfile_written: {changed: "{{ item.changed }}"}
+        node_base_private_address_before: {stdout: "{{ item.out }}"}
+
+    - name: A changed keyfile is reapplied before any `up`, and `up` runs only when the reapply did not
+      ansible.builtin.assert:
+        that:
+          - names.index('Load the keyfile') < names.index('Apply the changed keyfile in place')
+          - names.index('Apply the changed keyfile in place') < names.index(up_name)
+          - reapply.when is contains('node_base_private_address_held | bool')
+          - reapply.failed_when is sameas false
+          - up.when is contains('node_base_private_reapply is skipped or node_base_private_reapply.rc != 0')
+        fail_msg: "{{ names }}"
+        quiet: true
+      vars:
+        names: "{{ hcloud_tasks | map(attribute='name') | list }}"
+        reapply: "{{ hcloud_tasks | selectattr('name', 'equalto', 'Apply the changed keyfile in place') | first }}"
+        up_name: Bring the private interface up with the keyfile
+        up: "{{ hcloud_tasks | selectattr('name', 'equalto', up_name) | first }}"
+
+    # >>> keepalived >>>
+    - name: Priorities by inventory order, the other servers as peers, etcd on the private address
+      ansible.builtin.assert:
+        that:
+          - node_base_vrrp_priority | int == 199
+          - node_base_vrrp_peers == ['10.0.1.11', '10.0.1.13']
+          - node_base_etcd_health_url == 'http://10.0.1.12:2381/health'
+          - mainbus_hcloud_gateway == '10.0.0.1'
+          - mainbus_hcloud_vpn_floating_ip == 'mainbus-hcloud-sample-vpn'
+          - mainbus_addresses.vpn == '203.0.113.20'
+        fail_msg: >-
+          {{ node_base_vrrp_priority }} {{ node_base_vrrp_peers }} {{ node_base_etcd_health_url }}
+          {{ mainbus_hcloud_gateway }} {{ mainbus_hcloud_vpn_floating_ip }}
+        quiet: true
+
+    # >>> The failover token >>>
+    - name: The token is written with no_log, root only, before keepalived and the timer start
+      ansible.builtin.assert:
+        that:
+          - token_write.no_log is sameas true
+          - token_write.diff is sameas false
+          - token_write['ansible.builtin.copy'].mode == '0400'
+          - token_write['ansible.builtin.copy'].dest is search('node_base_failover_token_file')
+          - names.index('Check that the run was given the failover token') < names.index('Write the failover token')
+          - names.index('Write the failover token') < names.index('Enable and start keepalived')
+          - names.index('Write the failover token') < names.index('Enable and start the reconcile\'s timer')
+          - servers_block.when == "inventory_hostname in groups['rke2_servers']"
+        fail_msg: "{{ names }}"
+        quiet: true
+      vars:
+        servers_block: "{{ hcloud_tasks | selectattr('block', 'defined') | first }}"
+        names: "{{ servers_block.block | map(attribute='name') | list }}"
+        token_write: "{{ servers_block.block | selectattr('name', 'equalto', 'Write the failover token') | first }}"
+
+    # >>> The images disk after the reboot >>>
+    # On Hetzner the reboot into the new snapshot swapped the two Volumes'
+    # names (sdb and sdc). The mount is judged by its
+    # label, so a name read before the reboot never matters.
+    - name: The images Volume under another name after a reboot passes, by its label
+      ansible.builtin.assert:
+        that:
+          - node_base_images_state == 'mounted'
+          - node_base_images_problems == []
+        fail_msg: "{{ node_base_images_problems }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: "{{ label_there }}"
+        node_base_rke2_images_entries: {matched: 0}
+        node_base_images_mount_label: {stdout: "rke2-images\n"}
+        node_base_images_xfs_info: {stdout: "naming   =version 2   bsize=4096   ascii-ci=0, ftype=1, parent=0"}
+        ansible_facts:
+          mounts:
+            - "{{ root_mount }}"
+            - {mount: /var/lib/rancher/rke2/agent/containerd, device: /dev/sdb, fstype: xfs,
+               size_total: "{{ 40 * gib }}", size_available: "{{ 39 * gib }}"}
+
+    - name: The longhorn Volume mounted for RKE2's images is refused, by its label
+      ansible.builtin.assert:
+        that:
+          - node_base_images_problems | length >= 1
+          - node_base_images_problems[0] is search('mounted from /dev/sdc, labelled longhorn, not from the images disk')
+        fail_msg: "{{ node_base_images_problems }}"
+        quiet: true
+      vars:
+        node_base_images_disk_stat: "{{ label_there }}"
+        node_base_rke2_images_entries: {matched: 0}
+        node_base_images_mount_label: {stdout: "longhorn\n"}
+        node_base_images_xfs_info: {stdout: "naming   =version 2   bsize=4096   ascii-ci=0, ftype=1, parent=0"}
+        ansible_facts:
+          mounts:
+            - "{{ root_mount }}"
+            - {mount: /var/lib/rancher/rke2/agent/containerd, device: /dev/sdc, fstype: xfs,
+               size_total: "{{ 100 * gib }}", size_available: "{{ 99 * gib }}"}
+
+    - name: The label is read with the mounts, after the reboot and before the check
+      ansible.builtin.assert:
+        that:
+          - names.index('Read the mounts again') < names.index(read_name)
+          - names.index(read_name) < names.index('Check the images disk')
+          - read.register == 'node_base_images_mount_label'
+          - read['ansible.builtin.command'].argv[0] == 'lsblk'
+        fail_msg: "{{ names }}"
+        quiet: true
+      vars:
+        read_name: Read the label of what is mounted for RKE2's images
+        images_block: >-
+          {{ main_tasks | selectattr('block', 'defined')
+             | selectattr('name', 'equalto', "Put RKE2's images on their own disk") | first }}
+        names: "{{ images_block.block | map(attribute='name') | list }}"
+        read: "{{ images_block.block | selectattr('name', 'equalto', read_name) | first }}"

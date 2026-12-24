@@ -1,0 +1,16 @@
+---
+# The first-boot script of one node (templates/combustion.sh.j2), rendered
+# into the fact first_boot_script for the caller to deliver: libvirt_vm in
+# fw_cfg (its own wrapper, combustion-fwcfg.sh.j2), hcloud_nodes on a seed
+# Volume labelled combustion (ADR-0038, "Servers, image and first boot").
+# The same script on both providers: hostname, root's key, sshd keys only,
+# no self-update. It holds no secret: root's public key only.
+- name: Stop without the node's name
+  ansible.builtin.assert:
+    that: first_boot_node | length > 0
+    fail_msg: first_boot renders the first-boot script of one node; set first_boot_node.
+    quiet: true
+
+- name: Render the first-boot script of {{ first_boot_node }}
+  ansible.builtin.set_fact:
+    first_boot_script: "{{ lookup('ansible.builtin.template', 'combustion.sh.j2') }}"

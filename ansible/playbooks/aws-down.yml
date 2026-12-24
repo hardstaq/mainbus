@@ -1,0 +1,30 @@
+---
+# `mainbus down -e <env>` and `mainbus purge -e <env>` on AWS (ADR-0046;
+# https://docs.hardstaq.com/mainbus/aws.html#mainbus-down-and-mainbus-purge): the environment's
+# instances terminated with their volumes, the stack, the addresses and the
+# AMI kept; with -e mainbus_purge=true also the stack (every address), the
+# AMIs, the snapshots and the generated secrets (with
+# -e mainbus_purge_age_key=true the age key too). Never a bucket. Run by
+# bin/mainbus after the typed code (-e mainbus_down_confirmed=true), which
+# holds the environment's lock and hands the cluster_write key to this
+# process only.
+- name: Tear down the environment on AWS
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  tasks:
+    - name: Stop unless the environment is on AWS
+      ansible.builtin.assert:
+        that: mainbus_provider == 'aws'
+        fail_msg: >-
+          aws-down.yml is mainbus down and mainbus purge on AWS, and {{ mainbus_env_file }} is on
+          {{ mainbus_provider or 'no single provider' }}: run mainbus down -e {{ mainbus_environment }}, which picks
+          the provider's playbook (ADR-0046). Nothing was changed.
+        quiet: true
+
+    - name: Remove the environment's AWS objects
+      ansible.builtin.include_role:
+        name: aws_teardown

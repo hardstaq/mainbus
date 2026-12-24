@@ -1,0 +1,25 @@
+{% if mainbus_provider == 'aws' %}
+# Managed by MainBus (node_base, ADR-0046 "VPN address"). Changes here are
+# overwritten.
+#
+# The reconcile every {{ node_base_vpn_address_interval }}: on the MASTER one DescribeAddresses of the
+# VPN's Elastic IP, elsewhere no API call at all.
+[Unit]
+Description=MainBus: reconcile the VPN Elastic IP every {{ node_base_vpn_address_interval }}
+{% else %}
+# Managed by MainBus (node_base, ADR-0038 "Addresses"). Changes here are
+# overwritten.
+#
+# The reconcile every {{ node_base_vpn_address_interval }}: on the MASTER one GET of the Floating IP
+# (240 an hour of the project's 3600), elsewhere no API call at all.
+[Unit]
+Description=MainBus: reconcile the VPN Floating IP every {{ node_base_vpn_address_interval }}
+{% endif %}
+
+[Timer]
+OnActiveSec={{ node_base_vpn_address_interval }}
+OnUnitActiveSec={{ node_base_vpn_address_interval }}
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

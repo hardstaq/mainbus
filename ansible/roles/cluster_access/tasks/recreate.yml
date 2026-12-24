@@ -1,0 +1,42 @@
+---
+# Recreates this server's API server pod (tasks/main.yml says why): the
+# kubelet starts the static pod again from its unchanged manifest, with a
+# new copy of the node's /etc/hosts. The other servers' API servers serve
+# meanwhile; the cluster is checked before and after, so a problem stops
+# the run on this server (serial: 1).
+- name: Check that the cluster is healthy before recreating the API server of {{ inventory_hostname }}
+  ansible.builtin.include_tasks: health.yml
+
+- name: Remove the API server's pod sandbox
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      ids=$({{ cluster_access_crictl }} pods --name '^kube-apiserver-' --state ready -q)
+      [ -n "$ids" ] || { echo "no running kube-apiserver pod" >&2; exit 1; }
+      for id in $ids; do {{ cluster_access_crictl }} stopp "$id" && {{ cluster_access_crictl }} rmp "$id"; done
+    executable: /bin/bash
+  changed_when: true
+
+- name: Wait for the API server to see the platform names
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      pid=$(pgrep -xo kube-apiserver) && grep -qxF -- {{ cluster_access_hosts_block | quote }} /proc/$pid/root/etc/hosts
+    executable: /bin/bash
+  register: cluster_access_recreated
+  until: cluster_access_recreated.rc == 0
+  retries: "{{ cluster_access_ready_retries }}"
+  delay: 5
+  changed_when: false
+
+- name: Wait for the recreated API server to be ready
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} get --raw /readyz"
+  register: cluster_access_recreated_readyz
+  until: cluster_access_recreated_readyz.rc == 0
+  retries: "{{ cluster_access_ready_retries }}"
+  delay: 5
+  changed_when: false
+
+- name: Check that the cluster is healthy after recreating the API server of {{ inventory_hostname }}
+  ansible.builtin.include_tasks: health.yml

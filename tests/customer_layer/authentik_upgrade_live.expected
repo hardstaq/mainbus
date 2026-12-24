@@ -1,0 +1,199 @@
+ok   nothing MainBus runs inside authentik calls user.set_password(), which 2026.11 refuses ('')
+== ghcr.io/goauthentik/server:2026.8.7 with the blueprints of 8d4f3b88
+ok   [2026.8.7] authentik answers version 2026.8.7
+ok   [2026.8.7] a customer admin holding only the role customer-admin
+ok   [2026.8.7] the customer admin creates a user (kept as the user it made): 201
+     people: {'made': ['ak2611-external', 'ak2611-may-change', 'ak2611-person']}
+     job: footer_links: [] -> [{"name": "Support: open a ticket in Forgejo", "href": "https://git.scratch.test/user/oauth2/MainBus?redirect_to=%2Fmainbus-support%2Fsupport"}, {"name": "No account, or Forgejo do
+     job: impersonation: true -> false
+     job: base_url: unchanged
+     job: done: 2 change(s)
+ok   the support Job's output never carries its token
+ok   [2026.8.7] the support Job of that ref sets the footer links and impersonation; the base URL was already seeded from AUTHENTIK_WEB__BASE_URL
+     settings: {'footer_links': [{'href': 'https://git.scratch.test/user/oauth2/MainBus?redirect_to=%2Fmainbus-support%2Fsupport', 'name': 'Support: open a ticket in Forgejo'}, {'href': 'mailto:support@scratch.test', 'name': 'No account, or Forgejo down: support@scratch.test'}], 'impersonation': False, 'base_url': 'https://auth.scratch.test', 'default_user_change_email': False, 'avatars': 'gravatar,initials'}
+     roles: {'authentik Read-only': ['auth.view_group', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_events.view_event'], 'customer-admin': ['auth.view_group', 'authentik_core.add_user', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_rbac.access_admin_interface']}
+     tenant label on: ['authentik_flows_cached', 'authentik_outposts_connected', 'authentik_outposts_last_update', 'authentik_policies_cached'] (the four exported: ['authentik_flows_cached', 'authentik_outposts_connected', 'authentik_outposts_last_update', 'authentik_policies_cached'])
+ok   [2026.8.7] the email claim with the 2026.8 mapping: verified for the person, not for the one allowed
+ok   [2026.8.7] authentik Read-only cannot open the admin interface; customer-admin got Django's auth.view_group twin row
+ok   [2026.8.7] the rights check passes
+ok   [2026.8.7] this checkout's email mapping is right on 2026.8.7 too: it falls back to the tenant's setting (off: verified; on: not verified, the address still sent; 200/200), so it can be applied before the image moves
+== Upgrade: ghcr.io/goauthentik/server:2026.11.0 with this checkout's blueprints, on that database
+ok   [upgraded] the 2026.11 server migrates the 2026.8.7 database and becomes ready
+ok   [upgraded] before the worker applies the new blueprint, the 2026.8 email mapping fails on 2026.11: ModuleNotFoundError: No module named 'authentik.tenants.utils' (authentik then sends no email claim, and Vaultwarden refuses every SSO sign-in without one)
+ok   [upgraded] this checkout's mapping, had it been in the database already, evaluates on 2026.11 before the new worker has run: no window ({'email': 'ak2611-person@scratch.test', 'email_verified': True})
+ok   [upgraded] every one of the 15 MainBus blueprints applies on 2026.11
+ok   [upgraded] the new email mapping evaluates ({'value': {'email': 'ak2611-person@scratch.test', 'email_verified': True}, 'imports': ['from authentik.admin.utils import get_system_settings', 'from authentik.tenants.utils import get_current_tenant as get_system_settings']})
+ok   [upgraded] the system settings came over from the tenant unchanged ({'footer_links': [{'href': 'https://git.scratch.test/user/oauth2/MainBus?redirect_to=%2Fmainbus-support%2Fsupport', 'name': 'Support: open a ticket in Forgejo'}, {'href': 'mailto:support@scratch.test', 'name': 'No account, or Forgejo down: support@scratch.test'}], 'impersonation': False, 'base_url': 'https://auth.scratch.test', 'default_user_change_email': False, 'avatars': 'gravatar,initials'})
+     job: footer_links: unchanged
+     job: impersonation: unchanged
+     job: base_url: unchanged
+     job: done: 0 change(s)
+ok   the support Job's output never carries its token
+ok   [upgraded] the support Job of this checkout, in the 2026.11 image, finds nothing to change
+     job: footer_links: unchanged
+     job: impersonation: true -> false
+     job: base_url: unchanged
+     job: done: 1 change(s)
+ok   the support Job's output never carries its token
+ok   [upgraded] impersonation switched on by an administrator: the Job sets it back, alone
+ok   [upgraded] authentik answers version 2026.11.0
+ok   [upgraded] the Vaultwarden email claim: verified for the person nobody lets change its address, not for the one whose attribute lets it nor for an external user ({'ak2611-person': {'sub': 'f78203a0304068ec775d63cd0c6efed71aa4cec90557356c354443aae8020ab3', 'email': 'ak2611-person@scratch.test', 'email_verified': True, 'groups': ['mainbus-vpn-users']}, 'ak2611-may-change': {'sub': '93a1e87af2ab08ed301b5636c29b7d309e10b6de04387aa0d2b01e43f987d3de', 'email': 'ak2611-may-change@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}, 'ak2611-external': {'sub': '120d31e759ad59e8d8c08a29352df405fca721fdd36dba5f8ac753bc594edd78', 'email': 'ak2611-external@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}})
+ok   [upgraded] with the system setting default_user_change_email on, the person's claim turns false, the address still sent (read through get_system_settings; 200/200)
+ok   [upgraded] user.set_password() raises (passwords live on password devices); akadmin's bootstrap password still checks; the two service accounts have no usable password ({'person_password_checks': True, 'akadmin_password_checks': True, 'set_password': 'NotImplementedError: Use PasswordDevice.set_password()', 'mainbus-tenant-settings': {'type': 'service_account', 'usable_password': False}, 'mainbus-vpn-leavers': {'type': 'service_account', 'usable_password': False}})
+ok   [upgraded] the role authentik Read-only now holds access_admin_interface (['auth.view_group', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_events.view_event', 'authentik_rbac.access_admin_interface'])
+ok   [upgraded] the VPN leavers' two calls answer with its own token (200, 200), and the group filter holds: exactly the 3 members of mainbus-vpn-users, none of the 8 other users (akadmin among them)
+ok   [upgraded] no authentik_* metric carries a tenant label (of the four that lost it, exported now: ['authentik_flows_cached', 'authentik_outposts_connected', 'authentik_outposts_last_update', 'authentik_policies_cached'])
+ok   [upgraded] authentik turned PostgreSQL's JIT off for its own role ('jit=off')
+ok   [upgraded] an empty base URL is refused by the API (400 {'base_url': ['This field may not be blank.']})
+ok   [upgraded] ak2611-person: the sub Vaultwarden links its account to is unchanged (f78203a03040...), and so is the claim (True)
+ok   [upgraded] ak2611-may-change: the sub Vaultwarden links its account to is unchanged (93a1e87af2ab...), and so is the claim (False)
+ok   [upgraded] ak2611-external: the sub Vaultwarden links its account to is unchanged (120d31e759ad...), and so is the claim (False)
+ok   [upgraded] a password set on 2026.8.7 still checks after its move to a password device
+ok   [upgraded] customer-admin keeps the auth.view_group row 2026.8 gave it (['auth.view_group', 'authentik_core.add_user', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_rbac.access_admin_interface'])
+ok   [upgraded] the rights check passes, the leftover auth.view_group tolerated (RIGHTS done check ok)
+ok   scripts/smoke.sh has the block '# >>> authentik customer rights >>>'
+     smoke: ok   role customer-admin holds no group-creating or group-changing right, no group hides its members in a privileged group, and no one but the operator holds another role or a group of the operator layer
+ok   [upgraded] mainbus smoke's block passes on this installation, read from the live role
+== The customer admin matrix of authentik_groups_live.py, on the upgraded database
+ok   [upgraded] create a group with parent mainbus-vpn-users and the person as member: 403
+ok   [upgraded] create a group with parent mainbus-admins and the person as member: 403
+ok   [upgraded] create a group with parent customer-admins and the person as member: 403
+ok   [upgraded] create a group with parent authentik Read-only and the person as member: 403
+ok   [upgraded] create a group with parent authentik Admins and the person as member: 403
+ok   [upgraded] create any group, no parent: 403
+ok   [upgraded] create a group with children: 403
+ok   [upgraded] create a superuser group: 403
+ok   [upgraded] create a service account together with a group of its own: 403
+ok   [upgraded] PATCH mainbus-vpn-users: set the parents: 403
+ok   [upgraded] PATCH mainbus-vpn-users: rename: 403
+ok   [upgraded] PATCH mainbus-vpn-users: set children: 403
+ok   [upgraded] PATCH mainbus-vpn-users: give a role: 403
+ok   [upgraded] PATCH mainbus-vpn-users: set the members by PATCH: 403
+ok   [upgraded] DELETE mainbus-vpn-users: 403
+ok   [upgraded] PATCH customer-developers: set the parents: 403
+ok   [upgraded] PATCH customer-developers: rename: 403
+ok   [upgraded] PATCH customer-developers: set children: 403
+ok   [upgraded] PATCH customer-developers: give a role: 403
+ok   [upgraded] PATCH customer-developers: set the members by PATCH: 403
+ok   [upgraded] DELETE customer-developers: 403
+ok   [upgraded] PATCH customer-viewers: set the parents: 403
+ok   [upgraded] PATCH customer-viewers: rename: 403
+ok   [upgraded] PATCH customer-viewers: set children: 403
+ok   [upgraded] PATCH customer-viewers: give a role: 403
+ok   [upgraded] PATCH customer-viewers: set the members by PATCH: 403
+ok   [upgraded] DELETE customer-viewers: 403
+ok   [upgraded] create a role: 403
+ok   [upgraded] put a user in its role through the role's endpoint: 403
+ok   [upgraded] assign a permission to a role: 403
+ok   [upgraded] create initial permissions: 403
+ok   [upgraded] give the role to a user it made (user endpoint): 400
+ok   [upgraded] give the role to a group (group endpoint): 403
+ok   [upgraded] PATCH a user the operator made: its groups: 403
+ok   [upgraded] PATCH a user the operator made: deactivate it: 403
+ok   [upgraded] create a user in the superuser group authentik Admins: 400
+ok   [upgraded] create a user: 201
+ok   [upgraded] PATCH a user it made: name and customer-developers: 200
+ok   [upgraded] add a member to customer-developers: 204
+ok   [upgraded] remove a member from customer-developers: 204
+ok   [upgraded] add a member to customer-viewers: 204
+ok   [upgraded] remove a member from customer-viewers: 204
+ok   [upgraded] add a member to mainbus-vpn-users: 204
+ok   [upgraded] remove a member from mainbus-vpn-users: 204
+ok   [upgraded] add a member to mainbus-admins: 403
+ok   [upgraded] add a member to customer-admins: 403
+ok   [upgraded] view users: 200
+ok   [upgraded] view groups: 200
+ok   [upgraded] open the admin interface: its own permissions list access_admin_interface: 200
+ok   [upgraded] /core/users/me/ lists authentik_rbac.access_admin_interface
+ok   [upgraded] STILL POSSIBLE, now detected: create a user in mainbus-admins (direct, visible; the claim drops mainbus-*): 201
+ok   [upgraded] STILL POSSIBLE, now detected: create a user in customer-admins (appoints a further customer admin): 201
+ok   [upgraded] STILL POSSIBLE, now detected: create a user in authentik Read-only (the role that reads every event, mail bodies included): 201
+ok   [upgraded] STILL POSSIBLE, now detected: create a user in authentik Agent-Users: 201
+ok   [upgraded] STILL POSSIBLE, now detected: PATCH a user it made into authentik Read-only: 200
+ok   [upgraded] STILL POSSIBLE, now detected: PATCH a user it made into customer-admins: 200
+ok   [upgraded] create a token naming another user in its user field (201, but the token is the caller's): 201
+ok   [upgraded] the token belongs to the caller, the user field is ignored ({'owner': 'nogroup-ca1'})
+ok   [upgraded] the customer admin holds the managed role of its token (['ak-managed-role--user-9', 'customer-admin'])
+ok   [upgraded] PATCH a user it made into type service_account (harmless: no right comes with the type): 200
+     event model_created user 'A person' POST /api/v3/core/users/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
+     event model_updated group 'customer-developers' POST /api/v3/core/groups/0347a61e-d2a4-4eb5-ab72-a74b97669629/add_user/: quiet
+     event model_updated group 'customer-developers' POST /api/v3/core/groups/0347a61e-d2a4-4eb5-ab72-a74b97669629/remove_user/: quiet
+     event model_updated group 'customer-viewers' POST /api/v3/core/groups/6afebf64-3836-4bd5-98be-702e74889a47/add_user/: quiet
+     event model_updated group 'customer-viewers' POST /api/v3/core/groups/6afebf64-3836-4bd5-98be-702e74889a47/remove_user/: quiet
+     event model_updated group 'mainbus-vpn-users' POST /api/v3/core/groups/55b63f59-5472-4471-9d31-5311b31af20f/add_user/: quiet
+     event model_updated group 'mainbus-vpn-users' POST /api/v3/core/groups/55b63f59-5472-4471-9d31-5311b31af20f/remove_user/: quiet
+     event model_created user 'nogroup-u2' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u2' POST /api/v3/core/users/: FIRES
+     event model_created user 'nogroup-u3' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u3' POST /api/v3/core/users/: FIRES
+     event model_created user 'nogroup-u4' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u4' POST /api/v3/core/users/: FIRES
+     event model_created user 'nogroup-u5' POST /api/v3/core/users/: FIRES
+     event model_updated user 'nogroup-u5' POST /api/v3/core/users/: FIRES
+     event model_updated user 'made' PATCH /api/v3/core/users/11/: FIRES
+     event model_updated user 'made' PATCH /api/v3/core/users/11/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
+     event model_created token 'nogroup-tok (expires=2026-12-05 20:40:32.276462+00:00)' POST /api/v3/core/tokens/: quiet
+     event model_created role 'ak-managed-role--user-9' POST /api/v3/core/tokens/: FIRES
+     event model_updated user 'scratch customer admin' None None: quiet
+     event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
+ok   [upgraded] a token made by the customer admin makes a managed role event, and the alert fires on it (known false positive, to decide: ['ak-managed-role--user-9'])
+ok   [upgraded] the alert is quiet on every call of this matrix but the ones that put a user in mainbus-admins, customer-admins, authentik Read-only or authentik Agent-Users (and the member changes of an old group not named customer-*): the member changes of the three groups, a user it made in the groups it fills, a refused call (26 real events judged)
+ok   [upgraded] the customer admin's own settings page, with the managed role of its token, is quiet (1 events, none fires)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-made-user (2 events)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-u1 (7 events)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-u2 (2 events)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-u3 (2 events)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-u4 (2 events)
+ok   [upgraded] the alert FIRES on the events of the user nogroup-u5 (2 events)
+ok   [upgraded] no group was created by any of the calls above (no group event of creation)
+     check: RIGHTS FAIL the user nogroup-made-user, who is not the operator, holds the role authentik Read-only and counts as a member of authentik Read-only: a customer admin puts a user it made in such a group through the user endpoint, whi
+     check: RIGHTS FAIL the user nogroup-u2, who is not the operator, counts as a member of mainbus-admins: a customer admin puts a user it made in such a group through the user endpoint, which no permission stops (the right to create users);
+     check: RIGHTS FAIL the user nogroup-u4, who is not the operator, holds the role authentik Read-only and counts as a member of authentik Read-only: a customer admin puts a user it made in such a group through the user endpoint, which no p
+     check: RIGHTS FAIL the user nogroup-u5, who is not the operator, holds the role authentik Agent-Users and counts as a member of authentik Agent-Users: a customer admin puts a user it made in such a group through the user endpoint, which 
+ok   [upgraded] the check mode (mainbus smoke) FAILS and names the user nogroup-made-user
+ok   [upgraded] the check mode (mainbus smoke) FAILS and names the user nogroup-u2
+ok   [upgraded] the check mode (mainbus smoke) FAILS and names the user nogroup-u4
+ok   [upgraded] the check mode (mainbus smoke) FAILS and names the user nogroup-u5
+ok   [upgraded] the check mode does not name a user whose only difference is customer-admins (the alert watches that)
+ok   [upgraded] a user a customer admin put in authentik Read-only now opens the admin interface and reads the events ({'groups': ['authentik Read-only'], 'admin_interface': True, 'view_event': True}); the check and the alert above name it
+     operator repair: {'deleted': [], 'deleted_users': ['nogroup-made-user', 'nogroup-u1', 'nogroup-u2', 'nogroup-u3', 'nogroup-u4', 'nogroup-u5']}
+ok   [upgraded] the check passes once the operator has repaired (RIGHTS done check ok)
+== Fresh database, ghcr.io/goauthentik/server:2026.11.0, this checkout's blueprints
+ok   [fresh] every one of the 15 MainBus blueprints applies
+     people: {'made': ['ak2611-external', 'ak2611-may-change', 'ak2611-person']}
+ok   [fresh] the base URL is seeded from AUTHENTIK_WEB__BASE_URL
+     job: footer_links: [] -> [{"name": "Support: open a ticket in Forgejo", "href": "https://git.scratch.test/user/oauth2/MainBus?redirect_to=%2Fmainbus-support%2Fsupport"}, {"name": "No account, or Forgejo do
+     job: impersonation: true -> false
+     job: base_url: unchanged
+     job: done: 2 change(s)
+ok   the support Job's output never carries its token
+ok   [fresh] the support Job sets the footer links and impersonation off; the base URL is already right
+     job: footer_links: unchanged
+     job: impersonation: unchanged
+     job: base_url: unchanged
+     job: done: 0 change(s)
+ok   the support Job's output never carries its token
+ok   [fresh] its second run changes nothing
+ok   [fresh] the footer links read back as the Job set them
+ok   [fresh] authentik answers version 2026.11.0
+ok   [fresh] the Vaultwarden email claim: verified for the person nobody lets change its address, not for the one whose attribute lets it nor for an external user ({'ak2611-person': {'sub': 'd0fa604a157c78697bdb617ee6d24c90ce2d702292e37f938cb1be74f83fb255', 'email': 'ak2611-person@scratch.test', 'email_verified': True, 'groups': ['mainbus-vpn-users']}, 'ak2611-may-change': {'sub': '8ed11334e51e3a8c68f1421cb9c54178abe53c17ba0193eda4a963d5c5ae02a3', 'email': 'ak2611-may-change@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}, 'ak2611-external': {'sub': '86af463e6552749f4239aa8175499b79bdda19ad4c1701425e0d40eb64d231f3', 'email': 'ak2611-external@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}})
+ok   [fresh] with the system setting default_user_change_email on, the person's claim turns false, the address still sent (read through get_system_settings; 200/200)
+ok   [fresh] user.set_password() raises (passwords live on password devices); akadmin's bootstrap password still checks; the two service accounts have no usable password ({'person_password_checks': True, 'akadmin_password_checks': True, 'set_password': 'NotImplementedError: Use PasswordDevice.set_password()', 'mainbus-tenant-settings': {'type': 'service_account', 'usable_password': False}, 'mainbus-vpn-leavers': {'type': 'service_account', 'usable_password': False}})
+ok   [fresh] the role authentik Read-only now holds access_admin_interface (['authentik_core.view_group', 'authentik_core.view_user', 'authentik_events.view_event', 'authentik_rbac.access_admin_interface'])
+ok   [fresh] the VPN leavers' two calls answer with its own token (200, 200), and the group filter holds: exactly the 3 members of mainbus-vpn-users, none of the 5 other users (akadmin among them)
+ok   [fresh] no authentik_* metric carries a tenant label (of the four that lost it, exported now: ['authentik_flows_cached', 'authentik_outposts_connected', 'authentik_outposts_last_update', 'authentik_policies_cached'])
+ok   [fresh] authentik turned PostgreSQL's JIT off for its own role ('jit=off')
+ok   [fresh] an empty base URL is refused by the API (400 {'base_url': ['This field may not be blank.']})
+ok   [fresh] customer-admin holds exactly the four permissions its blueprint names, no Django twin (['authentik_core.add_user', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_rbac.access_admin_interface'])
+ok   [fresh] the service accounts' roles hold exactly their lists (['authentik_rbac.edit_system_settings', 'authentik_rbac.view_system_settings'], ['authentik_core.view_group', 'authentik_core.view_user'])
+ok   [fresh] the rights check passes, no WARN for the missing twin row (RIGHTS done check ok)
+== Fresh database, the pinned image, no AUTHENTIK_WEB__BASE_URL
+     server: No base URL is configured. Set AUTHENTIK_WEB__BASE_URL to the URL under which authentik is reachable, for example https://authentik.company. See https://docs.goauthentik.io/install-config/configuratio
+ok   [nobase] without AUTHENTIK_WEB__BASE_URL the automated install does not become ready (readiness over 30 s after two minutes: ['not ready', 'not ready', 'not ready', 'not ready', 'not ready', 'not ready']), and says why
+
+58/58 matrix rows as wanted; 0 checks failed

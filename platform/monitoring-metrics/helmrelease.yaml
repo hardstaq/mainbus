@@ -1,0 +1,1230 @@
+---
+# Prometheus, Alertmanager, Grafana and kube-state-metrics (ADR-0012).
+#
+# ADR-0012 makes Grafana Alloy the only collector, for metrics and logs. So:
+# - Prometheus stores, evaluates rules and alerts, but scrapes nothing: its
+#   monitor selectors match a label nothing carries, and it accepts samples
+#   through remote write from Alloy only.
+# - The ServiceMonitors this chart ships stay, as the standard way to declare
+#   scrape targets; Alloy reads them (prometheus.operator.servicemonitors).
+# - No node-exporter DaemonSet: Alloy's built-in unix exporter replaces it,
+#   labelled job="node-exporter" so the chart's rules and dashboards work.
+# - kube-state-metrics stays: it is not a collector but the only source of
+#   kube_* object metrics, one Deployment, scraped by Alloy like anything else.
+#
+# Sizing is for the 36 GiB local lab (local choice, revisit per environment).
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: kube-prometheus-stack
+  namespace: mainbus-monitoring
+spec:
+  interval: 30m
+  # Helm waits this long for the release's pods Ready, then remediation
+  # acts (an install uninstalled, an upgrade rolled back) before the next
+  # of its 3 retries. Grafana's pods wait for db, which has its own 20
+  # minutes, then may restart with up to 5 minutes of back-off and run
+  # their migrations (about 200 s): 30 minutes covers that path
+  # (README.md, "Start order"). Below the Kustomization's 35.
+  timeout: 30m
+  chart:
+    spec:
+      chart: kube-prometheus-stack
+      # Must match releases/<version>.yaml (monitoring.kube_prometheus_stack).
+      version: 94.4.2
+      sourceRef:
+        kind: HelmRepository
+        name: prometheus-community
+  install:
+    crds: CreateReplace
+    remediation:
+      retries: 3
+  upgrade:
+    crds: CreateReplace
+    remediation:
+      retries: 3
+  # >>> Who reads Secrets (platform/mainbus-ca/README.md) >>>
+  # The operator's ClusterRole without Secrets and StatefulSets; it gets
+  # both in mainbus-monitoring only, from the Role monitoring-operator (rbac.yaml),
+  # since every Prometheus and Alertmanager it manages is there (the
+  # *InstanceNamespaces values below). The test ops make an upgrade that
+  # reorders the chart's rules fail loudly instead of patching the wrong
+  # rule: read the new ClusterRole and move the indexes. Rule 5 is patched
+  # before rule 4 is removed, so neither index shifts under the other.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: ClusterRole
+              name: monitoring-operator
+            patch: |
+              - op: test
+                path: /rules/5/resources
+                value: [configmaps, secrets]
+              - op: test
+                path: /rules/5/apiGroups
+                value: [""]
+              - op: replace
+                path: /rules/5/resources
+                value: [configmaps]
+              - op: test
+                path: /rules/4/resources
+                value: [statefulsets]
+              - op: test
+                path: /rules/4/apiGroups
+                value: [apps]
+              - op: remove
+                path: /rules/4
+  # <<< Who reads Secrets <<<
+  values:
+    # Short resource names: monitoring-prometheus, monitoring-alertmanager, ...
+    fullnameOverride: monitoring
+
+    # Scrape authentication for the control-plane ServiceMonitors. They point
+    # at Alloy's own service account token (platform/monitoring-collector), not at
+    # Prometheus's, because Alloy is the one scraping. etcd and kube-proxy
+    # serve plain HTTP, so no token is sent to them at all.
+    kubeApiServer:
+      serviceMonitor:
+        authorization:
+          credentials:
+            name: alloy-token
+            key: token
+    kubelet:
+      serviceMonitor:
+        authorization:
+          credentials:
+            name: alloy-token
+            key: token
+    coreDns:
+      serviceMonitor:
+        authorization:
+          credentials:
+            name: alloy-token
+            key: token
+    # RKE2 runs these as static pods labelled component=<name>. Their
+    # metrics are exposed by the rke2_server role (config.yaml.j2).
+    kubeControllerManager:
+      serviceMonitor:
+        authorization:
+          credentials:
+            name: alloy-token
+            key: token
+    kubeScheduler:
+      serviceMonitor:
+        authorization:
+          credentials:
+            name: alloy-token
+            key: token
+    kubeEtcd:
+      serviceMonitor:
+        authorization: null
+    kubeProxy:
+      service:
+        selector:
+          component: kube-proxy
+      serviceMonitor:
+        authorization: null
+
+    defaultRules:
+      rules:
+        windows: false
+      # >>> Alerts (https://docs.hardstaq.com/mainbus/alerts.html) >>>
+      # No additionalRuleLabels: this chart writes them over the rules' own
+      # labels, which took verb off the apiserver burnrate and availability
+      # recording rules, so read and write collided and Prometheus refused
+      # them (PrometheusRuleFailures). The chart's alerts
+      # carry no audience and Alertmanager routes them to the operator
+      # (alertmanager.config below; https://docs.hardstaq.com/mainbus/alerts.html).
+      # Customer namespaces (c-*) are left out of the chart's app and volume
+      # rules: their crash loops and full volumes are MainBus's own
+      # customer alerts (platform/monitoring-alerts), which name the customer.
+      appNamespacesOperator: "!~"
+      appNamespacesTarget: "c-.+"
+      # Replaced by platform/monitoring-alerts: MainBusKubernetesAPIDown, and
+      # MainBusCustomerQuotaNearlyFull (only customer namespaces have
+      # quotas, and those alerts are both's, not the operator's alone).
+      disabled:
+        KubeAPIDown: true
+        KubeQuotaAlmostFull: true
+        KubeQuotaFullyUsed: true
+        KubeQuotaExceeded: true
+        # Read the kubelet's certificate manager (kubelet_certificate_manager_*,
+        # kubelet_server_expiration_renew_errors), which RKE2 does not use: it
+        # writes the kubelet's certificates as files and renews them when it
+        # starts. No such series exists, so these can never fire. Replaced by MainBusRKE2CertificateExpiringSoon, which
+        # reads the kubelet's serving certificate on port 10250 and the rest of
+        # RKE2's (platform/monitoring-alerts); its client certificate is in the
+        # chart's KubeClientCertificateExpiration.
+        KubeletClientCertificateExpiration: true
+        KubeletServerCertificateExpiration: true
+        KubeletClientCertificateRenewalErrors: true
+        KubeletServerCertificateRenewalErrors: true
+      # <<< Alerts <<<
+    windowsMonitoring:
+      enabled: false
+
+    # Replaced by Alloy's unix exporter. The node dashboards are still
+    # deployed, since the same metrics arrive under job="node-exporter".
+    nodeExporter:
+      enabled: false
+      forceDeployDashboards: true
+      operatingSystems:
+        aix:
+          enabled: false
+        darwin:
+          enabled: false
+
+    kube-state-metrics:
+      fullnameOverride: kube-state-metrics
+      # No kube_secret_* metrics: no rule, dashboard or alert of the chart
+      # uses them (grep of kube-prometheus-stack 92.3.1 and 94.4.2), and the collector
+      # needs list and watch on every Secret in the cluster, the CA's key
+      # included (platform/mainbus-ca/README.md).
+      collectorsExclude:
+        - secrets
+      # kube_node_labels exports no label unless allowed. KubeVirt's
+      # KubeVirtNoAvailableNodesToRunVMs counts nodes whose
+      # kubevirt.io/schedulable is true and fires at 0 without this (three
+      # nodes with KVM).
+      metricLabelsAllowlist:
+        - nodes=[kubevirt.io/schedulable]
+      # The platform database's Cluster as metrics (kube-state-metrics custom resource
+      # state), for the platform database dashboard's "Instances ready X / Y"
+      # (README.md, "the platform database degraded"): spec.instances is what it asks
+      # for, status.readyInstances what is ready. The instances' own
+      # cnpg_* metrics cannot say that: one that is Pending, or on a node
+      # that is down, exports nothing. Keys of kube-state-metrics v2.20
+      # (customresourcestate-metrics.md in its docs, metrics/extend); the
+      # metric names are <metricNamePrefix>_<name>.
+      # The customers' backups too (ADR-0045, the dashboard Customer backups
+      # and the alerts of mainbus.customer-data): Longhorn's Volumes and
+      # Backups, CloudNativePG's Clusters and Backups, Barman's ObjectStores
+      # and the VolumeSnapshots. How a value is read (kube-state-metrics
+      # v2.20.0, pkg/customresourcestate/registry_factory.go, toFloat64):
+      # "True" and "False" are 1 and 0, an RFC 3339
+      # string is its Unix time, a quantity ("10Gi", "1073741824") its
+      # number; nil is 0 with nilIsZero and no series without it. An empty
+      # string is none of these, so a field Longhorn leaves empty (a volume
+      # never backed up, a backup in progress) has no series and logs an
+      # error, kept at verbosity 4 (errorLogV) so the log stays readable.
+      customResourceState:
+        enabled: true
+        config:
+          kind: CustomResourceStateMetrics
+          spec:
+            resources:
+              - groupVersionKind:
+                  group: postgresql.cnpg.io
+                  version: v1
+                  kind: Cluster
+                metricNamePrefix: kube_cnpg_cluster
+                labelsFromPath:
+                  namespace: [metadata, namespace]
+                  cluster: [metadata, name]
+                metrics:
+                  - name: spec_instances
+                    help: Instances the Cluster asks for (spec.instances).
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [spec, instances]
+                  # Left out of the status at 0 (omitempty), hence
+                  # nilIsZero; the dashboard also reads a missing series
+                  # as 0.
+                  - name: status_ready_instances
+                    help: Ready instances (status.readyInstances).
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, readyInstances]
+                        nilIsZero: true
+                  - name: info
+                    help: The Cluster's phase and primaries (status).
+                    each:
+                      type: Info
+                      info:
+                        labelsFromPath:
+                          phase: [status, phase]
+                          current_primary: [status, currentPrimary]
+                          target_primary: [status, targetPrimary]
+                  # One series per condition, 1 when True:
+                  # ContinuousArchiving is False while the WAL archive fails
+                  # (MainBusCustomerDatabaseArchiveFailing).
+                  - name: condition
+                    help: The Cluster's conditions (status.conditions), 1 when True, by type.
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, conditions]
+                        labelsFromPath:
+                          type: [type]
+                        valueFrom: [status]
+                  - name: created_timestamp_seconds
+                    help: When the Cluster was created (metadata.creationTimestamp), Unix time.
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [metadata, creationTimestamp]
+              # CloudNativePG's base backups, one Backup each (a
+              # ScheduledBackup's or one by hand). The Cluster's own
+              # status.lastSuccessfulBackup is not set for backup plugins
+              # (deprecated in the CRD), hence the Backups.
+              - groupVersionKind:
+                  group: postgresql.cnpg.io
+                  version: v1
+                  kind: Backup
+                metricNamePrefix: kube_cnpg_backup
+                labelsFromPath:
+                  namespace: [metadata, namespace]
+                  backup: [metadata, name]
+                  cluster: [spec, cluster, name]
+                  phase: [status, phase]
+                  method: [spec, method]
+                metrics:
+                  - name: stopped_timestamp_seconds
+                    help: When the base backup ended (status.stoppedAt), Unix time; 0 while it runs.
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, stoppedAt]
+                        nilIsZero: true
+                  - name: created_timestamp_seconds
+                    help: When the Backup was created (metadata.creationTimestamp), Unix time.
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [metadata, creationTimestamp]
+              # Barman Cloud's ObjectStores: the recovery window of each
+              # server (a Cluster's serverName) that archives into it, read
+              # from the map status.serverRecoveryWindow, its key the label
+              # server.
+              - groupVersionKind:
+                  group: barmancloud.cnpg.io
+                  version: v1
+                  kind: ObjectStore
+                metricNamePrefix: kube_barman_objectstore
+                labelsFromPath:
+                  namespace: [metadata, namespace]
+                  objectstore: [metadata, name]
+                metrics:
+                  - name: first_recoverability_point_timestamp_seconds
+                    help: The oldest point a server can be recovered to (firstRecoverabilityPoint), Unix time.
+                    errorLogV: 4
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, serverRecoveryWindow]
+                        labelFromKey: server
+                        valueFrom: [firstRecoverabilityPoint]
+                  - name: last_successful_backup_timestamp_seconds
+                    help: A server's newest successful base backup (lastSuccessfulBackupTime), Unix time.
+                    errorLogV: 4
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, serverRecoveryWindow]
+                        labelFromKey: server
+                        valueFrom: [lastSuccessfulBackupTime]
+              # VolumeSnapshots (customers make them, ADR-0045): ready, their
+              # size, an error and its time.
+              - groupVersionKind:
+                  group: snapshot.storage.k8s.io
+                  version: v1
+                  kind: VolumeSnapshot
+                metricNamePrefix: kube_volumesnapshot
+                labelsFromPath:
+                  namespace: [metadata, namespace]
+                  volumesnapshot: [metadata, name]
+                  pvc: [spec, source, persistentVolumeClaimName]
+                  class: [spec, volumeSnapshotClassName]
+                metrics:
+                  - name: ready
+                    help: 1 when the snapshot can be restored from (status.readyToUse).
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, readyToUse]
+                        nilIsZero: true
+                  - name: restore_size_bytes
+                    help: The size a claim restored from it needs (status.restoreSize), bytes.
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, restoreSize]
+                        nilIsZero: true
+                  - name: error_timestamp_seconds
+                    help: When the snapshot last failed (status.error.time), Unix time; 0 without an error.
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, error, time]
+                        nilIsZero: true
+                  - name: created_timestamp_seconds
+                    help: When the VolumeSnapshot was created (metadata.creationTimestamp), Unix time.
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [metadata, creationTimestamp]
+              # Longhorn's volumes, for MainBusLonghornVolumeDegraded and
+              # MainBusLonghornVolumeFaulted (https://docs.hardstaq.com/mainbus/alerts.html): the
+              # robustness longhorn-manager writes into each Volume's status
+              # (healthy, degraded, faulted, unknown when detached), with the
+              # claim it backs. Read here and not scraped from the manager:
+              # its metrics share port 9500 with Longhorn's API, which the
+              # chart's NetworkPolicy longhorn-manager admits from Longhorn's
+              # own pods only, and opening it to Alloy's host network would
+              # open the storage API to every pod (platform/longhorn/README.md,
+              # "Monitoring"). A StateSet: one series per state, 1 for the
+              # current one.
+              - groupVersionKind:
+                  group: longhorn.io
+                  version: v1beta2
+                  kind: Volume
+                metricNamePrefix: kube_longhorn_volume
+                labelsFromPath:
+                  volume: [metadata, name]
+                  pvc: [status, kubernetesStatus, pvcName]
+                  pvc_namespace: [status, kubernetesStatus, namespace]
+                metrics:
+                  - name: robustness
+                    help: The volume's robustness (status.robustness).
+                    each:
+                      type: StateSet
+                      stateSet:
+                        labelName: robustness
+                        path: [status, robustness]
+                        list: [healthy, degraded, faulted, unknown]
+                  # The volume's newest backup (status.lastBackupAt, RFC 3339;
+                  # empty, so no series, before the first) and whether the
+                  # nightly RecurringJobs back it up: backup_group is
+                  # "enabled" in the group backup (platform/longhorn/README.md,
+                  # "Backups by class"). On this metric and the next, not on
+                  # every volume metric, so the robustness alerts keep their
+                  # labels.
+                  - name: last_backup_timestamp_seconds
+                    help: The volume's newest backup (status.lastBackupAt), Unix time.
+                    errorLogV: 4
+                    labelsFromPath:
+                      backup_group: [metadata, labels, recurring-job-group.longhorn.io/backup]
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, lastBackupAt]
+                        nilIsZero: true
+                  - name: created_timestamp_seconds
+                    help: When the volume was created (metadata.creationTimestamp), Unix time.
+                    labelsFromPath:
+                      backup_group: [metadata, labels, recurring-job-group.longhorn.io/backup]
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [metadata, creationTimestamp]
+                  - name: state
+                    help: The volume's state (status.state); attached while a pod uses it.
+                    each:
+                      type: StateSet
+                      stateSet:
+                        labelName: state
+                        path: [status, state]
+                        list: [creating, attached, detached, attaching, detaching, deleting]
+              # Longhorn's backups in the backup target, one Backup each (the
+              # RecurringJobs' and a VolumeSnapshot's of the class
+              # longhorn-offsite), by volume.
+              - groupVersionKind:
+                  group: longhorn.io
+                  version: v1beta2
+                  kind: Backup
+                metricNamePrefix: kube_longhorn_backup
+                labelsFromPath:
+                  backup: [metadata, name]
+                  volume: [status, volumeName]
+                metrics:
+                  - name: size_bytes
+                    help: The backup's size (status.size), bytes.
+                    errorLogV: 4
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, size]
+                        nilIsZero: true
+                  - name: created_timestamp_seconds
+                    help: When the backup's upload finished (status.backupCreatedAt), Unix time.
+                    errorLogV: 4
+                    each:
+                      type: Gauge
+                      gauge:
+                        path: [status, backupCreatedAt]
+                        nilIsZero: true
+                  # Three of Longhorn's states only (one series each per
+                  # backup, a few hundred backups): Pending, Unknown and
+                  # Deleting are all 0.
+                  - name: state
+                    help: The backup's state (status.state), InProgress, Completed or Error.
+                    each:
+                      type: StateSet
+                      stateSet:
+                        labelName: state
+                        path: [status, state]
+                        list: [InProgress, Completed, Error]
+      # What the custom resource state needs besides the chart's rule on
+      # CustomResourceDefinitions (list and watch): the Clusters, which
+      # hold no secret (credentials are in Secrets the Cluster names), and
+      # Longhorn's Volumes, which hold none either. The four kinds after
+      # them (ADR-0045) hold none either: a Backup and an ObjectStore name
+      # their Secrets, a VolumeSnapshot names a claim. No Secret is read.
+      rbac:
+        extraRules:
+          - apiGroups: [postgresql.cnpg.io]
+            resources: [clusters]
+            verbs: [list, watch]
+          - apiGroups: [longhorn.io]
+            resources: [volumes]
+            verbs: [list, watch]
+          - apiGroups: [longhorn.io]
+            resources: [backups]
+            verbs: [list, watch]
+          - apiGroups: [postgresql.cnpg.io]
+            resources: [backups]
+            verbs: [list, watch]
+          - apiGroups: [barmancloud.cnpg.io]
+            resources: [objectstores]
+            verbs: [list, watch]
+          - apiGroups: [snapshot.storage.k8s.io]
+            resources: [volumesnapshots]
+            verbs: [list, watch]
+      resources:
+        requests:
+          cpu: ${sizing_monitoring_metrics_kube_state_metrics_requests_cpu:=10m}
+          memory: ${sizing_monitoring_metrics_kube_state_metrics_requests_memory:=64Mi}
+        limits:
+          memory: ${sizing_monitoring_metrics_kube_state_metrics_limits_memory:=256Mi}
+
+    prometheusOperator:
+      # Every Prometheus, Alertmanager and their Secrets are in
+      # mainbus-monitoring, so the operator watches Secrets and ConfigMaps there
+      # only (prometheus-operator v0.94.1: the secret informers follow the
+      # instance and AlertmanagerConfig allow lists, not --namespaces).
+      # ServiceMonitors and PrometheusRules are still read in every
+      # namespace. Its Secrets and StatefulSets RBAC is the Role in
+      # rbac.yaml.
+      prometheusInstanceNamespaces: [mainbus-monitoring]
+      alertmanagerInstanceNamespaces: [mainbus-monitoring]
+      alertmanagerConfigNamespaces: [mainbus-monitoring]
+      thanosRulerInstanceNamespaces: [mainbus-monitoring]
+      resources:
+        requests:
+          cpu: ${sizing_monitoring_metrics_prometheus_operator_requests_cpu:=20m}
+          memory: ${sizing_monitoring_metrics_prometheus_operator_requests_memory:=64Mi}
+        limits:
+          memory: ${sizing_monitoring_metrics_prometheus_operator_limits_memory:=256Mi}
+      # config-reloader and init-config-reloader in the Prometheus and
+      # Alertmanager pods (the operator's flags; 0, no limit, where unset).
+      # Median working set 21 MiB, under 1m CPU over 6 h, rounded up.
+      prometheusConfigReloader:
+        resources:
+          requests:
+            cpu: ${sizing_monitoring_metrics_config_reloader_requests_cpu:=5m}
+            memory: ${sizing_monitoring_metrics_config_reloader_requests_memory:=32Mi}
+      # The Jobs that create and patch the admission webhook's certificate:
+      # seconds long and deleted, so nothing was measured.
+      admissionWebhooks:
+        patch:
+          resources:
+            requests:
+              cpu: ${sizing_monitoring_metrics_admission_webhooks_requests_cpu:=10m}
+              memory: ${sizing_monitoring_metrics_admission_webhooks_requests_memory:=32Mi}
+
+    prometheus:
+      serviceAccount:
+        # Prometheus scrapes nothing, so it needs no token for scraping.
+        createTokenSecret: false
+      # Two replicas (below): Grafana's data source is this Service, and
+      # each Grafana pod sticks to one replica (by its pod address, 3 h, the
+      # chart's timeout), so a graph never mixes the two replicas' small
+      # differences (a gap one of them has, an evaluation a few seconds
+      # apart). If that replica goes, the next query lands on the other.
+      service:
+        sessionAffinity: ClientIP
+      # The PDB keeps one replica up through a drain; ADR-0032's test
+      # checks the replicas above it.
+      podDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+      prometheusSpec:
+        # Alloy writes to each replica by its pod's name, not through the
+        # Service, which would split the samples between them
+        # (platform/monitoring-collector/config.alloy).
+        enableRemoteWriteReceiver: true
+        # Prometheus does not scrape (ADR-0012: Alloy is the only collector).
+        # These selectors match a label that no object carries; do not add it.
+        serviceMonitorSelector:
+          matchLabels:
+            mainbus.hardstaq.com/scraped-by: prometheus
+        podMonitorSelector:
+          matchLabels:
+            mainbus.hardstaq.com/scraped-by: prometheus
+        probeSelector:
+          matchLabels:
+            mainbus.hardstaq.com/scraped-by: prometheus
+        scrapeConfigSelector:
+          matchLabels:
+            mainbus.hardstaq.com/scraped-by: prometheus
+        # Rules from every namespace, not only this release's.
+        ruleSelectorNilUsesHelmValues: false
+        ruleNamespaceSelector: {}
+        # Which installation an alert comes from (https://docs.hardstaq.com/mainbus/alerts.html#customer-environment):
+        # Prometheus adds these to every alert it sends to
+        # Alertmanager (and would to remote write or federation; it does
+        # neither), not to the series it stores or the queries Grafana runs.
+        # One receiver for several environments tells them apart by them.
+        # authentik's alerts, sent to Alertmanager directly, carry the same
+        # two labels from its blueprint (platform/authentik/blueprints/
+        # authentik-alerts.yaml).
+        externalLabels:
+          mainbus_environment: ${mainbus_environment}
+          mainbus_stage: ${mainbus_stage}
+        # Matches Alloy's scrape interval; rules are written for it.
+        scrapeInterval: 30s
+        evaluationInterval: 30s
+        # Per environment (environment.yml metrics, https://docs.hardstaq.com/mainbus/environments.html;
+        # README.md, "Retention"): how long, and the size limit, 80% of the
+        # volume, derived in ansible/inventory/group_vars/all.yml. Whichever
+        # comes first deletes the oldest blocks; MainBusMetricsRetentionCutBySize
+        # says when the size did (https://docs.hardstaq.com/mainbus/alerts.html).
+        retention: ${prometheus_retention}
+        retentionSize: ${prometheus_retention_size}
+        # >>> log gates: query limits (README.md, "Query limits") >>>
+        # What one query may cost, so that a reader with Explore cannot
+        # exhaust a replica (3Gi). timeout: 30 s, the same as Grafana's data
+        # proxy and data source (Prometheus' own default is 2 minutes);
+        # maxSamples: 20 million samples in memory at once, 40% of the
+        # default 50 million (about 16 bytes each: 320 MB of a 3Gi replica);
+        # maxConcurrency and lookbackDelta are Prometheus' defaults, written
+        # down so a chart change cannot move them. tests/render/validate.py
+        # ("log gates: query limits") holds the ceilings.
+        query:
+          timeout: 30s
+          maxSamples: 20000000
+          maxConcurrency: 20
+          lookbackDelta: 5m
+        # <<< log gates <<<
+        # Two (ADR-0032, https://docs.hardstaq.com/mainbus/replication.html), each with all the
+        # series and its own volume: the operator adds the external label
+        # prometheus_replica (the pod's name) and drops it from the alerts
+        # it sends (alert_relabel_configs, labeldrop), so both replicas'
+        # alerts are the same alert and Alertmanager, which both send to,
+        # notifies once. Never both on one node; the PDB above keeps one.
+        replicas: 2
+        podAntiAffinity: hard
+        podAntiAffinityTopologyKey: kubernetes.io/hostname
+        # Under a 300-person load on Hetzner Cloud, one replica
+        # peaked at 1912 MiB of working set against the 2Gi limit (93%),
+        # 1757 MiB resident, 1637 MiB of Go heap, 210 k head series, 7.7 k
+        # samples/s, no restart; at rest it holds about 680 MiB. Prometheus
+        # 3 sets GOMEMLIMIT to 90% of the limit (auto-gomemlimit), so at
+        # 2Gi the collector was already working at its ceiling. 3Gi puts
+        # that peak at 57% of the limit and GOMEMLIMIT at 2.7 GiB: room
+        # for half again the series (more customer pods, a load twice the
+        # test's) before the collector presses. The request is the
+        # replica at rest, rounded up. CPU: 115m median, 2.6 cores peak
+        # (compaction, the load's queries); no limit. Request 150m: at rest
+        # the p95 was 130m.
+        resources:
+          requests:
+            cpu: ${sizing_monitoring_metrics_prometheus_requests_cpu:=150m}
+            memory: ${sizing_monitoring_metrics_prometheus_requests_memory:=768Mi}
+          limits:
+            memory: ${sizing_monitoring_metrics_prometheus_limits_memory:=3Gi}
+        # Rebuilt, never backed up (longhorn-nobackup, ADR-0031). The size is
+        # the environment's metrics.volume_gib. A claim template never resizes
+        # a claim that exists: README.md, "Retention", has the steps.
+        storageSpec:
+          volumeClaimTemplate:
+            spec:
+              storageClassName: longhorn-nobackup
+              accessModes: ["ReadWriteOnce"]
+              resources:
+                requests:
+                  storage: ${prometheus_volume}
+
+    # Alertmanager routes alerts (https://docs.hardstaq.com/mainbus/alerts.html#routing): critical and
+    # warning to the environment's operator receiver, a webhook or Discord
+    # (environment.yml alerting.webhook or alerting.discord); info, Watchdog
+    # and audience customer to "null".
+    alertmanager:
+      # >>> Mail (ADR-0018, platform/mail-relay) >>>
+      # Global SMTP settings only, merged by Helm into the chart's default
+      # config (its global.resolve_timeout stays). A mail receiver is one
+      # change: a receiver with email_configs: [{to: <address>}], which
+      # inherits these. Keys of Alertmanager v0.34.1 (config/config.go,
+      # GlobalConfig): smtp_require_tls defaults to true and is turned off,
+      # since the relay offers no STARTTLS inside the cluster; no
+      # smtp_auth_*, the relay needs none.
+      config:
+        global:
+          smtp_smarthost: mail-relay.mainbus-mail-relay.svc:587
+          smtp_from: ${mail_from}
+          smtp_hello: alertmanager.${mainbus_domain}
+          smtp_require_tls: false
+        # <<< Mail <<<
+        # >>> Alerts (https://docs.hardstaq.com/mainbus/alerts.html#routing) >>>
+        # Helm merges maps and replaces lists: route's group_wait,
+        # group_interval and repeat_interval, inhibit_rules and templates
+        # stay the chart's. tests/alerts/test_alerts.py runs `amtool config
+        # routes test` on this for every kind of alert.
+        route:
+          receiver: "null"
+          # mainbus_environment too (the external label above): one
+          # notification never mixes two installations, even through a
+          # receiver or an Alertmanager shared by several, and the payload's
+          # groupLabels name the installation.
+          group_by: [alertname, namespace, mainbus_environment]
+          routes:
+            # The always-firing heartbeat, for an outside dead-man's switch
+            # (ADR-0020).
+            - receiver: "null"
+              matchers: ['alertname = "Watchdog"']
+            # Labelled, so that a customer's receiver can be routed to.
+            - receiver: "null"
+              matchers: ['audience = "customer"']
+            - receiver: operator
+              matchers: ['severity =~ "critical|warning"']
+        receivers:
+          - name: "null"
+          # How it reaches the operator is the environment's (https://docs.hardstaq.com/mainbus/alerts.html#receivers):
+          # the Component the Flux Kustomization
+          # monitoring-metrics selects, components: [webhook] or [discord]
+          # (alerting_receiver), adds its webhook_configs or discord_configs
+          # here and the Secret it reads to alertmanagerSpec.secrets.
+          - name: operator
+        # <<< Alerts <<<
+      podDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+      alertmanagerSpec:
+        # The externalURL of every webhook payload, which the chart otherwise
+        # sets to the in-cluster Service (the same in every installation):
+        # this installation's Grafana, whose Alertmanager data source shows
+        # the alerts and silences, through the VPN. Only links use it: the
+        # operator still serves Alertmanager under the route prefix /
+        # (prometheus-operator v0.94.1, pkg/alertmanager/statefulset.go,
+        # web.route-prefix and the probes), so the probes and Prometheus's
+        # and Grafana's in-cluster URLs are unchanged.
+        externalUrl: https://${monitoring_metrics_host}
+        # secrets: the receiver's Secret, mounted at
+        # /etc/alertmanager/secrets/<name>/ (the operator's convention), is
+        # added by the receiver's Component (webhook/ or discord/): an
+        # environment never mounts a Secret it has not got.
+        # Two (ADR-0032, https://docs.hardstaq.com/mainbus/replication.html): the operator joins them in a
+        # gossip cluster on port 9094 (silences and the notification log
+        # replicated, a notification sent once) and Prometheus sends to
+        # both. Required anti-affinity by hostname: never both on one node.
+        # The PDB (alertmanager.podDisruptionBudget) keeps one up. Gossip
+        # is admitted by platform/monitoring-alerts/networkpolicy.yaml.
+        replicas: 2
+        podAntiAffinity: hard
+        podAntiAffinityTopologyKey: kubernetes.io/hostname
+        retention: 120h
+        resources:
+          requests:
+            cpu: ${sizing_monitoring_metrics_alertmanager_requests_cpu:=10m}
+            memory: ${sizing_monitoring_metrics_alertmanager_requests_memory:=32Mi}
+          limits:
+            memory: ${sizing_monitoring_metrics_alertmanager_limits_memory:=128Mi}
+        # Silences and the notification log: rebuilt, never backed up
+        # (longhorn-nobackup, ADR-0031).
+        storage:
+          volumeClaimTemplate:
+            spec:
+              storageClassName: longhorn-nobackup
+              accessModes: ["ReadWriteOnce"]
+              resources:
+                requests:
+                  storage: 1Gi
+
+    grafana:
+      fullnameOverride: grafana
+      # The admin password is generated by the chart into Secret
+      # mainbus-monitoring/grafana (key admin-password) on first install and kept on
+      # upgrades. People sign in through authentik over OIDC (ADR-0012, below);
+      # this local account is the break-glass login while authentik is down.
+      # Grafana sets it only when it creates the admin, in an empty database
+      # (README.md, "Grafana's database").
+      adminUser: admin
+      # >>> Two replicas on the platform database (ADR-0032; README.md,
+      # "Grafana's database") >>>
+      # Grafana's state is in the database grafana on the platform database
+      # (platform/db/db-grafana.yaml), shared by both replicas: sessions,
+      # users and their preferences, the alerting state, the remote cache.
+      # Grafana's own condition for more than one instance ("For high
+      # availability, you must use a shared database", Set up for high
+      # availability). With an SQLite file on the
+      # pod's disk, rebuilt at every new pod, and one replica, under
+      # a load test of 300 people the pod held 211 SQLite
+      # connections in use, 310 requests in flight, was OOM killed at its
+      # 1Gi limit and left no ready pod, every
+      # request in that time a 503 from Traefik (README.md, "Under load").
+      # No volume: dashboards and data sources come from Git; the pod keeps
+      # only its search index and plugin files, in an emptyDir.
+      persistence:
+        enabled: false
+      replicas: 2
+      # The PDB keeps one; ADR-0032's test checks replicas above it.
+      podDisruptionBudget:
+        minAvailable: 1
+      # One per node, required. The chart passes this as written, so the
+      # selector is Grafana's own labels (the chart's selectorLabels: name
+      # and instance, the HelmRelease's name).
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: grafana
+              app.kubernetes.io/instance: kube-prometheus-stack
+      # No surge pod: a third pod would open its two pools beyond the
+      # role's connection limit (platform/db/README.md, "Grafana's bound").
+      # One pod at a time is replaced while the other serves.
+      deploymentStrategy:
+        type: RollingUpdate
+        rollingUpdate:
+          maxSurge: 0
+          maxUnavailable: 1
+      # The alerting peers find each other through it (grafana.ini
+      # unified_alerting below): port 9094, which the chart already opens on
+      # the container, TCP and UDP.
+      headlessService: true
+      # Waits until the platform database's primary accepts connections
+      # (platform/db/README.md, "Start order"), so after a cold start
+      # Grafana does not exit on "connection refused" and back off. Grafana's
+      # image is distroless (no shell), so the wait runs in the chart's
+      # sidecar image, which the pod pulls anyway (Python on Alpine, pinned
+      # by the chart, through tpl like extraContainers below). mainbus test
+      # checks it.
+      extraInitContainers:
+        - name: wait-for-database
+          # yamllint disable-line rule:line-length
+          image: "{{ .Values.sidecar.image.registry }}/{{ .Values.sidecar.image.repository }}:{{ .Values.sidecar.image.tag }}{{ with .Values.sidecar.image.sha }}@sha256:{{ . }}{{ end }}"
+          command:
+            - python
+            - -c
+            - |
+              import socket, time
+              while True:
+                  try:
+                      socket.create_connection(("platform-rw.mainbus-db.svc", 5432), 2).close()
+                      break
+                  except OSError:
+                      print("waiting for platform-rw.mainbus-db.svc:5432", flush=True)
+                      time.sleep(2)
+          resources:
+            requests:
+              cpu: ${sizing_monitoring_metrics_wait_for_database_requests_cpu:=10m}
+              memory: ${sizing_monitoring_metrics_wait_for_database_requests_memory:=16Mi}
+            limits:
+              memory: ${sizing_monitoring_metrics_wait_for_database_limits_memory:=48Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+      # <<< Two replicas <<<
+      # A new database runs about 814 migrations (Grafana 13.2.4, unified
+      # storage included), measured at about 200 s on the local environment
+      # while the node was busy: on the first start on the platform
+      # database and after an upgrade, no longer at every new pod. The
+      # chart's liveness probe alone (60 s delay, then 10 failures 10 s
+      # apart) allowed about 160 s and killed Grafana halfway through its
+      # migrations. The startup probe allows 600 s (60 x 10 s, three times
+      # the measured start, the same budget as authentik's), holds off the
+      # liveness and readiness probes until Grafana answers, and lets the
+      # pod become Ready at most 10 s after it starts listening. A pod that
+      # finds the other holding the migration lock does not wait: Grafana
+      # exits and the kubelet starts it again (README.md, "Migrations").
+      startupProbe:
+        httpGet:
+          path: /api/health
+          port: grafana
+        periodSeconds: 10
+        timeoutSeconds: 5
+        failureThreshold: 60
+      # Readiness asks the database (/api/health runs SELECT 1, its answer
+      # cached for 5 s, pkg/api/health.go): a pod that cannot reach it
+      # leaves the Service. 5 s instead of the chart's 1 s: with
+      # the pod busy, the 1 s probe failed 296 times and took the only pod
+      # out of the Service while it was still answering.
+      readinessProbe:
+        httpGet:
+          path: /api/health
+          port: grafana
+        periodSeconds: 10
+        timeoutSeconds: 5
+        failureThreshold: 3
+      # Liveness without the database (as authentik's): /healthz answers
+      # while Grafana's web server runs, and never touches the database
+      # (pkg/api/http_server.go, healthzHandler), so a slow or switching
+      # database never restarts both replicas. The chart's
+      # liveness on /api/health restarted Grafana while its database
+      # was blocked. 60 s without an answer is a hung process.
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: grafana
+        periodSeconds: 10
+        timeoutSeconds: 10
+        failureThreshold: 6
+      testFramework:
+        enabled: false
+      # Per pod, for 50 people, with room for 300 (README.md, "Sizing").
+      # Idle: about 280 MiB RSS and 130 MiB of Go heap. The memory under load
+      # is requests in flight, each holding
+      # its query's response: 310 in flight took the heap to 805 MiB, about
+      # 2.2 MiB each, and the 1Gi limit was hit 5 times in 10 hours, at
+      # the 300-person company's normal hour (22 dashboard viewers, 15 panel
+      # queries/s) with SQLite queueing every request. The request covers
+      # idle plus 50 people's few queries in flight; the limit is 1.5 times
+      # the old one, for 300 people split over two pods and one pod alone
+      # while the other is replaced. CPU: about 270m median at the
+      # 300-person hour on one pod, 1/6 of that for 50 people; no CPU limit.
+      # Measured under load: working set up to 1460 MiB; the load tests' estimate for 50
+      # people is 40m and 624 MiB. Request 640Mi; limit 2Gi, 40%
+      # above the highest seen (about 260 more requests in flight at
+      # 2.2 MiB each), as the load tests' 1920 MiB rounded up. CPU 120m: p95 115m at
+      # rest and 121 to 123m under load, flat with the load.
+      resources:
+        requests:
+          cpu: ${sizing_monitoring_metrics_grafana_requests_cpu:=120m}
+          memory: ${sizing_monitoring_metrics_grafana_requests_memory:=640Mi}
+        limits:
+          memory: ${sizing_monitoring_metrics_grafana_limits_memory:=2Gi}
+      # >>> Who reads Secrets (platform/mainbus-ca/README.md) >>>
+      # The sidecars load dashboards and datasources from ConfigMaps in
+      # mainbus-monitoring only: every one of them is there (27 dashboards and
+      # monitoring-grafana-datasource, all ConfigMaps). The
+      # chart's own rule would add Secrets, in every namespace without
+      # rbac.namespaced; the Role grafana-sidecar (rbac.yaml) is ConfigMaps
+      # in mainbus-monitoring. A dashboard shipped in another namespace needs that
+      # namespace in rbac.namespaces, in searchNamespace and a Role there.
+      rbac:
+        namespaced: true
+        useExistingRole: grafana-sidecar
+      sidecar:
+        dashboards:
+          searchNamespace: mainbus-monitoring
+          resource: configmap
+          # The MainBus dashboards (dashboards/, README.md) go into the
+          # folder their ConfigMap's grafana_folder names; the chart's own,
+          # without it, stay in General. Read-only as provisioned: saving
+          # from the UI is refused (allowUiUpdates false, the chart's
+          # default, written down so mainbus test holds it); Save as (Admins
+          # only: customers are Viewers) makes a copy, kept in Grafana's
+          # database, not in Git.
+          folderAnnotation: grafana_folder
+          provider:
+            foldersFromFilesStructure: true
+            allowUiUpdates: false
+        datasources:
+          searchNamespace: mainbus-monitoring
+          resource: configmap
+          # The Prometheus data source the chart provisions (log gates:
+          # README.md, "Query limits"): its requests give up after 30 s,
+          # as Prometheus' own query timeout does, and the data source says
+          # so to its queries (jsonData.timeout and queryTimeout).
+          timeout: 30
+          # >>> groups 1B: grafana-network >>>
+          # Through the data source filter (datasource-filter/, README.md,
+          # "The data source filter"), not to Prometheus: the policy of
+          # network/ refuses Grafana's pods at Prometheus itself.
+          url: http://datasource-filter.mainbus-monitoring.svc:9090/
+          # <<< groups 1B: grafana-network <<<
+          extraJsonData:
+            queryTimeout: 30s
+        resources:
+          requests:
+            cpu: ${sizing_monitoring_metrics_grafana_sidecar_requests_cpu:=10m}
+            memory: ${sizing_monitoring_metrics_grafana_sidecar_requests_memory:=64Mi}
+          limits:
+            memory: ${sizing_monitoring_metrics_grafana_sidecar_limits_memory:=128Mi}
+      # <<< Who reads Secrets <<<
+      # >>> Customer dashboards (ADR-0036; https://docs.hardstaq.com/mainbus/customer-manual.html) >>>
+      # Dashboards exist only as code: the operator's above, the
+      # customer's as ConfigMaps in their own namespaces, labelled
+      # mainbus.hardstaq.com/dashboard: "true". A third sidecar loads them,
+      # the chart's own image, resources and security context (Helm renders
+      # extraContainers through tpl, so a chart bump moves all three
+      # sidecars together), into a folder named after the ConfigMap's
+      # namespace (FOLDER_PER_NAMESPACE), with grafana_folder as a subfolder
+      # inside it. It writes into a volume of its own, read by a provider of
+      # its own (dashboardProviders): nothing it writes can land among the
+      # platform's files in /tmp/dashboards, whatever an annotation says
+      # (k8s-sidecar 2.14.1 takes an absolute grafana_folder as is). No
+      # reload call, so it holds no admin password: Grafana rereads the
+      # folder every 30 s. Its RBAC is the ClusterRole
+      # grafana-customer-dashboards (rbac.yaml): ConfigMaps in every
+      # namespace, no Secrets. What it may load is judged by the policy
+      # mainbus-customer-dashboards (platform/customer-namespaces/policy/
+      # dashboards.yaml): uids, keys, folder names.
+      extraContainers: |
+        - name: grafana-sc-customer-dashboards
+          {{- with .Values.sidecar.image }}
+          image: "{{ .registry }}/{{ .repository }}:{{ .tag }}{{ with .sha }}@sha256:{{ . }}{{ end }}"
+          {{- end }}
+          imagePullPolicy: {{ .Values.sidecar.imagePullPolicy }}
+          env:
+            - name: METHOD
+              value: WATCH
+            - name: LABEL
+              value: mainbus.hardstaq.com/dashboard
+            - name: LABEL_VALUE
+              value: "true"
+            - name: RESOURCE
+              value: configmap
+            - name: NAMESPACE
+              value: ALL
+            - name: FOLDER
+              value: /tmp/customer-dashboards
+            - name: FOLDER_PER_NAMESPACE
+              value: "true"
+            - name: FOLDER_ANNOTATION
+              value: grafana_folder
+            # The other two sidecars keep the default 8080.
+            - name: HEALTH_PORT
+              value: "8082"
+          resources:
+            {{- toYaml .Values.sidecar.resources | nindent 4 }}
+          securityContext:
+            {{- toYaml .Values.sidecar.securityContext | nindent 4 }}
+          volumeMounts:
+            - name: customer-dashboards
+              mountPath: /tmp/customer-dashboards
+      extraVolumes:
+        - name: customer-dashboards
+          emptyDir: {}
+      extraVolumeMounts:
+        - name: customer-dashboards
+          mountPath: /tmp/customer-dashboards
+          readOnly: true
+      dashboardProviders:
+        customer-dashboards.yaml:
+          apiVersion: 1
+          providers:
+            - name: customer
+              orgId: 1
+              type: file
+              disableDeletion: false
+              allowUiUpdates: false
+              updateIntervalSeconds: 30
+              options:
+                path: /tmp/customer-dashboards
+                foldersFromFilesStructure: true
+      # <<< Customer dashboards <<<
+      grafana.ini:
+        server:
+          root_url: https://${monitoring_metrics_host}
+        # >>> Grafana's database (README.md) >>>
+        # The platform database's primary, its own database and role
+        # (ADR-0010); the password from the environment (envValueFrom
+        # below). require: TLS without a certificate check, as Vaultwarden
+        # and wg-portal. Grafana 13.2.4 opens two pools from this section,
+        # the main store's and unified storage's
+        # (pkg/storage/unified/sql/db/dbimpl/dbimpl.go, getEngine), each
+        # bounded by max_open_conn (unbounded by default; a
+        # pool reached 211 under load): 2 pools x 5 x 2 pods under the role's
+        # connectionLimit (platform/db/README.md, "Grafana's bound"). A
+        # request that finds its pool busy waits in Grafana for a free
+        # connection.
+        database:
+          type: postgres
+          host: platform-rw.mainbus-db.svc:5432
+          name: grafana
+          user: grafana
+          ssl_mode: require
+          max_open_conn: 5
+          max_idle_conn: 2
+        # <<< Grafana's database <<<
+        # >>> log gates: the data proxy (README.md, "Query limits") >>>
+        # Every data source is reached through Grafana: a request to Loki or
+        # Prometheus gives up after 30 s (Grafana's default is 30 too, held
+        # here so that a change of it needs a commit) and an answer above
+        # 16 MiB is cut instead of held in the pod's memory (limit 2Gi;
+        # Grafana's default is no limit). response_limit is a string on
+        # purpose: Helm reads a YAML number as a float and the chart's ini
+        # template prints 16777216 as 1.6777216e+07, which Grafana does not
+        # parse as a number (rendered, chart 13.5.1).
+        dataproxy:
+          timeout: 30
+          response_limit: "16777216"
+        # <<< log gates <<<
+        # >>> groups 1B: grafana-network >>>
+        # Explore for every Viewer (dashboards and
+        # Explore, now). In Grafana 13.2.4 a Viewer
+        # has no datasources:explore; users.viewers_can_edit gives it
+        # (fixed:datasources:explorer: Explore and Drilldown), and nothing else
+        # that is stored: the Viewer's panel edits stay in the browser and
+        # cannot be saved. The key is deprecated upstream (Grafana logs a
+        # warning at every start) and global: every Viewer of the one
+        # organisation has Explore over every data source. The Editor role is
+        # never used for this: it adds contact points, alert rules and
+        # unmanaged dashboards. platform/monitoring-metrics/README.md, "Explore
+        # for Viewers", says what to do when Grafana removes the key.
+        users:
+          viewers_can_edit: true
+        # <<< groups 1B: grafana-network <<<
+        # >>> Alerting between the replicas >>>
+        # MainBus alerts through Prometheus and Alertmanager (https://docs.hardstaq.com/mainbus/alerts.html);
+        # Grafana provisions no alert rule and no contact point, but unified
+        # alerting stays on: its UI is where Alertmanager's data source shows
+        # the alerts and silences that every notification links to
+        # (alertmanagerSpec.externalUrl above). An Admin could still create a
+        # Grafana rule, so the two replicas gossip their alerting state
+        # (notification log, silences) as Grafana's high availability setup
+        # says, and one notification goes out, not two. ha_peers is the
+        # headless Service (headlessService above); each pod advertises its
+        # own address ($__env is Grafana's expansion, which Flux leaves
+        # alone); a peer that is gone is given up after 5 minutes (Grafana's
+        # default 6 h, which its comment says to keep short in Kubernetes).
+        unified_alerting:
+          ha_peers: grafana-headless.mainbus-monitoring.svc:9094
+          ha_listen_address: 0.0.0.0:9094
+          ha_advertise_address: $__env{POD_IP}:9094
+          ha_reconnect_timeout: 5m
+        # <<< Alerting between the replicas <<<
+        # >>> Mail (ADR-0018, platform/mail-relay) >>>
+        # Alert notifications and invitations. Through the Mail Relay inside
+        # the cluster, without credentials (no user, no password) and without
+        # TLS: keys of Grafana 13.2.4 (conf/defaults.ini [smtp],
+        # pkg/setting/setting_smtp.go); startTLS_policy NoStartTLS, so
+        # skip_verify does not apply. Grafana has no Reply-To setting.
+        smtp:
+          enabled: true
+          host: mail-relay.mainbus-mail-relay.svc:587
+          from_address: ${mail_from}
+          from_name: ${mail_from_name}
+          startTLS_policy: NoStartTLS
+          ehlo_identity: ${monitoring_metrics_host}
+        # <<< Mail <<<
+        # No phone-home (architecture.md: the customer can leave).
+        analytics:
+          reporting_enabled: false
+          check_for_updates: false
+          check_for_plugin_updates: false
+        # >>> authentik (ADR-0008 and ADR-0012): sign-in over OIDC >>>
+        # The client (provider, application, redirect URI) is a blueprint in
+        # platform/authentik/blueprints/grafana.yaml. Keys from Grafana's
+        # generic OAuth documentation and authentik's Grafana guide.
+        auth:
+          # Break-glass: the login form stays, so the local admin works
+          # while authentik is down (and auth.generic_oauth.auto_login stays at
+          # its default, false: no automatic redirect to authentik).
+          disable_login_form: false
+          signout_redirect_url: https://${authentik_host}/application/o/grafana/end-session/
+        auth.generic_oauth:
+          enabled: true
+          name: MainBus
+          client_id: grafana
+          # client_secret from the environment (envValueFrom below).
+          scopes: openid profile email
+          auth_url: https://${authentik_host}/application/o/authorize/
+          token_url: https://${authentik_host}/application/o/token/
+          api_url: https://${authentik_host}/application/o/userinfo/
+          use_pkce: true
+          # Grafana calls the token and userinfo endpoints itself, through
+          # Traefik, whose certificate is from mainbus-ca. That CA is the
+          # ca.crt of Grafana's own Ingress certificate (extraSecretMounts).
+          tls_client_ca: /etc/grafana/mainbus-ca/ca.crt
+          login_attribute_path: preferred_username
+          name_attribute_path: name
+          email_attribute_path: email
+          groups_attribute_path: groups
+          # platform/authentik/README.md, "Groups and roles": members of the
+          # authentik group mainbus-admins are Grafana Admins (the claim carries it
+          # only for the operator, ADR-0024), customer-admins, customer-developers
+          # and customer-viewers are Viewers (ADR-0036:
+          # dashboards exist only as code, so nothing a customer saves in the UI
+          # may look kept: the two groups
+          # of the people who build and who look); anyone else is refused
+          # (strict), not given a role: a person with mainbus-vpn-users alone
+          # has no Grafana. One exact name per line, no pattern: who has Grafana
+          # is read from this list. A mistake in this expression refuses
+          # everybody, so mainbus test evaluates it against every combination
+          # of these groups (tests/render/validate.py, "groups 1B: grafana-network").
+          role_attribute_path: >-
+            contains(groups[*], 'mainbus-admins') && 'Admin'
+            || contains(groups[*], 'customer-admins') && 'Viewer'
+            || contains(groups[*], 'customer-developers') && 'Viewer'
+            || contains(groups[*], 'customer-viewers') && 'Viewer'
+          role_attribute_strict: true
+          allow_sign_up: true
+        # <<< authentik <<<
+      # >>> authentik: the client secret, and the CA for the calls to authentik >>>
+      envValueFrom:
+        GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET:
+          secretKeyRef:
+            name: grafana-oauth
+            key: client-secret
+        # Grafana's database: the role's password and the key that encrypts
+        # what Grafana keeps secret in it, both generated by mainbus
+        # secrets-init into grafana-config (README.md, "Grafana's database").
+        # The same secret key on both replicas, or one cannot read what the
+        # other wrote; never changed once set.
+        GF_DATABASE_PASSWORD:
+          secretKeyRef:
+            name: grafana-config
+            key: database-password
+        GF_SECURITY_SECRET_KEY:
+          secretKeyRef:
+            name: grafana-config
+            key: secret-key
+      # cert-manager's CA issuer puts the issuing CA into every certificate
+      # Secret as ca.crt, so Grafana's own grafana-tls carries mainbus-ca in
+      # this namespace: no copy of the CA, no trust-manager.
+      extraSecretMounts:
+        - name: mainbus-ca
+          secretName: grafana-tls
+          mountPath: /etc/grafana/mainbus-ca
+          readOnly: true
+          defaultMode: 292  # 0444
+          items:
+            - key: ca.crt
+              path: ca.crt
+      # <<< authentik <<<
+      ingress:
+        enabled: true
+        ingressClassName: traefik
+        # No cert-manager.io/cluster-issuer annotation: grafana-tls is declared
+        # in certificate/ and applied before this release
+        # (monitoring-metrics-certificate), because the pod mounts its ca.crt.
+        annotations:
+          # exposure.monitoring_metrics in environment.yml (ADR-0026): vpn, or
+          # websecure,vpn.
+          traefik.ingress.kubernetes.io/router.entrypoints: ${monitoring_metrics_entrypoints}
+        hosts:
+          - ${monitoring_metrics_host}
+        tls:
+          - secretName: grafana-tls
+            hosts:
+              - ${monitoring_metrics_host}
+      # Prometheus and Alertmanager datasources are provisioned by the
+      # chart's sidecar; Loki is added here.
+      additionalDataSources:
+        - name: Loki
+          uid: loki
+          type: loki
+          access: proxy
+          # Through the data source filter (datasource-filter/, README.md,
+          # "The data source filter"), not to Loki: the policy of network/
+          # refuses Grafana's pods at Loki itself.
+          url: http://datasource-filter.mainbus-monitoring.svc:3100
+          editable: false
+          # What a query asks Loki for (README.md, "Query limits"): at most
+          # 1000 lines, within Loki's max_entries_limit_per_query, and 30 s
+          # (inside Loki's query_timeout of 60 s, platform/monitoring-logs).
+          jsonData:
+            maxLines: 1000
+            timeout: 30

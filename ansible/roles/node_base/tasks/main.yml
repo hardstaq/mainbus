@@ -1,0 +1,319 @@
+---
+# Node preparation on Leap Micro (ADR-0014): packages go through
+# transactional-update and take effect after a reboot; configuration lives in
+# the writable /etc and /var.
+
+- name: Check that the node runs Leap Micro
+  ansible.builtin.assert:
+    that: "'Leap Micro' in ansible_facts.distribution"
+    fail_msg: "Expected openSUSE Leap Micro, found {{ ansible_facts.distribution }}."
+    quiet: true
+
+# What node_base does with the images disk is decided here, before any
+# change (vars/main.yml, node_base_images_state).
+- name: Look for RKE2's images on the node
+  ansible.builtin.stat:
+    path: "{{ node_base_rke2_images_dir }}"
+    get_checksum: false
+  register: node_base_rke2_images
+
+- name: List what RKE2's containerd directory holds
+  ansible.builtin.find:
+    paths: "{{ node_base_rke2_images_dir }}"
+    file_type: any
+    hidden: true
+  register: node_base_rke2_images_entries
+  when: node_base_rke2_images.stat.isdir | default(false)
+
+- name: Look for the images disk
+  ansible.builtin.stat:
+    path: "{{ node_base_images_disk }}"
+    follow: false
+    get_checksum: false
+  register: node_base_images_disk_stat
+
+- name: Look for the data disk
+  ansible.builtin.stat:
+    path: "{{ node_base_data_disk }}"
+    get_checksum: false
+  register: node_base_data_disk_stat
+
+- name: Check the root filesystem's size and free space
+  ansible.builtin.assert:
+    that: node_base_root_problems | length == 0
+    fail_msg: "{{ node_base_root_problems | join('; ') }}"
+    quiet: true
+
+- name: Check where RKE2's images can go
+  ansible.builtin.assert:
+    that: node_base_images_refusals | length == 0
+    fail_msg: "Not touching {{ inventory_hostname }}: {{ node_base_images_refusals | join('; ') }}"
+    quiet: true
+
+- name: Check the data disk
+  ansible.builtin.assert:
+    that: node_base_data_disk_refusals | length == 0
+    fail_msg: "Not touching {{ inventory_hostname }}: {{ node_base_data_disk_refusals | join('; ') }}"
+    quiet: true
+
+# No node updates or reboots itself (ADR-0014). Leap Micro 6.2 enables, by
+# preset, transactional-update.timer (daily, randomised over two hours:
+# `transactional-update cleanup up reboot`) and rebootmgr, which reboots in a
+# 03:30 maintenance window. Left alone, every node would install updates and
+# reboot on its own in the same window, and three etcd members rebooting
+# together lose quorum. Updates and reboots instead go through `mainbus
+# maintain`, one node at a time with drain and health checks; that run is
+# what gets scheduled (https://docs.hardstaq.com/mainbus/maintenance.html).
+#
+# Set first, before any snapshot below exists, so every snapshot inherits it
+# from its base. On Leap Micro 6.2 /etc is a nested btrfs subvolume inside
+# each snapshot and is snapshotted with it (transactional-update 5.0.9,
+# doc/transactional-update.xml). A change made in the running /etc after a
+# new snapshot exists reaches that snapshot only at its first boot, replayed
+# by transactional-update-sync-etc-state in the initrd
+# (dracut/sync-etc-state.cpp), and only for paths the snapshot did not change
+# itself. Set first, nothing here depends on that replay. On a node created
+# by libvirt_vm, Combustion has already set the same in the first snapshot;
+# for other providers this is where it is set. check_no_self_update.yml
+# verifies it after every reboot.
+- name: Wait for an update already running to finish
+  ansible.builtin.command: systemctl is-active transactional-update.service  # noqa: command-instead-of-module
+  register: node_base_update_running
+  until: node_base_update_running.rc != 0
+  retries: 60
+  delay: 10
+  changed_when: false
+  failed_when: false
+
+- name: Stop if an update is still running
+  ansible.builtin.assert:
+    that: node_base_update_running.rc != 0
+    fail_msg: >-
+      transactional-update.service is still running after ten minutes (an
+      update the timer started before it was disabled). Check `journalctl -u
+      transactional-update.service`, let it finish, then decide about its
+      snapshot (see "A snapshot is pending" in https://docs.hardstaq.com/mainbus/maintenance.html).
+    quiet: true
+
+- name: Never let transactional-update reboot the node by itself
+  ansible.builtin.lineinfile:
+    path: /etc/transactional-update.conf
+    regexp: "^#?\\s*REBOOT_METHOD="
+    line: REBOOT_METHOD=none
+    create: true
+    mode: "0644"
+
+- name: Disable the per-node daily update
+  ansible.builtin.systemd_service:
+    name: transactional-update.timer
+    enabled: false
+    state: stopped
+
+- name: Read the installed services
+  ansible.builtin.service_facts:
+
+# Nothing asks rebootmgr for a reboot once REBOOT_METHOD is none; disabled as
+# well so no other path can schedule one.
+- name: Disable rebootmgr
+  ansible.builtin.systemd_service:
+    name: rebootmgr.service
+    enabled: false
+    state: stopped
+  when: "'rebootmgr.service' in ansible_facts.services"
+
+# `rpm -q` rather than package_facts: that module needs Python RPM bindings,
+# which Leap Micro does not guarantee.
+- name: Check which required packages are missing
+  ansible.builtin.command: rpm -q {{ item }}  # noqa: command-instead-of-module
+  loop: "{{ node_base_install_packages }}"
+  register: node_base_rpm
+  changed_when: false
+  failed_when: false
+
+- name: Install missing packages in a new snapshot
+  ansible.builtin.command:
+    cmd: >-
+      transactional-update --non-interactive pkg install --no-recommends
+      {{ node_base_rpm.results | rejectattr('rc', 'equalto', 0) | map(attribute='item') | join(' ') }}
+  when: node_base_rpm.results | rejectattr('rc', 'equalto', 0) | list | length > 0
+  register: node_base_install
+  changed_when: true
+
+# The packages only exist after the reboot, and the next tasks need them.
+- name: Reboot into the new snapshot
+  ansible.builtin.include_role:
+    name: node_reboot
+  when: node_base_install is not skipped
+
+- name: Check the update settings in the booted snapshot
+  ansible.builtin.include_tasks: check_no_self_update.yml
+
+- name: Enable iscsid, needed by Longhorn
+  ansible.builtin.systemd_service:
+    name: iscsid.service
+    enabled: true
+    state: started
+
+# multipathd grabs the iSCSI devices Longhorn attaches and breaks the
+# volumes. Leap Micro does not ship it by default; if it is there, keep it
+# off Longhorn's devices.
+- name: Check for multipathd
+  ansible.builtin.stat:
+    path: /usr/sbin/multipathd
+  register: node_base_multipathd
+
+- name: Keep multipathd away from Longhorn volumes
+  ansible.builtin.copy:
+    dest: /etc/multipath/conf.d/longhorn.conf
+    content: |
+      # Managed by MainBus: Longhorn attaches volumes as sd* iSCSI devices.
+      blacklist {
+          devnode "^sd[a-z0-9]+"
+      }
+    mode: "0644"
+  when: node_base_multipathd.stat.exists
+  notify: Restart multipathd
+
+# The VPN (ADR-0026, platform/wg-portal) runs kernel WireGuard in a pod. A
+# container cannot load a kernel module, so every node loads it, now and at
+# every boot. Leap Micro 6.2's kernel ships it (6.12.0-160000.35-default:
+# kernel/drivers/net/wireguard/wireguard.ko.zst, checked with modinfo on the
+# lab's nodes). /etc is writable on Leap Micro and carried
+# into later snapshots (see the comment on the update settings above).
+- name: Load the wireguard module at every boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/wireguard.conf
+    content: |
+      # Managed by MainBus: kernel WireGuard for the VPN (platform/wg-portal).
+      wireguard
+    mode: "0644"
+
+- name: Load the wireguard module now
+  community.general.modprobe:
+    name: wireguard
+    state: present
+
+- name: Create a filesystem on the data disk
+  community.general.filesystem:
+    dev: "{{ node_base_data_disk }}"
+    fstype: ext4
+    opts: -L longhorn
+
+- name: Mount the data disk for Longhorn
+  ansible.posix.mount:
+    path: /var/lib/longhorn
+    src: LABEL=longhorn
+    fstype: ext4
+    opts: defaults,noatime
+    state: mounted
+
+# The images disk (defaults, node_base_images_disk), mounted where RKE2's
+# containerd keeps its images before RKE2 first starts: rke2_server runs
+# after node_base, in mainbus up and in mainbus rebuild. Persisted in /etc/fstab
+# like the data disk (/etc is writable and carried into later snapshots).
+# A legacy node (images on /, vars/main.yml) is left as it is.
+- name: Put RKE2's images on their own disk
+  when: node_base_images_state != 'legacy'
+  block:
+    - name: Create a filesystem on the images disk
+      community.general.filesystem:
+        dev: "{{ node_base_images_disk }}"
+        fstype: xfs
+        opts: -L {{ node_base_images_label }} -n ftype=1
+
+    - name: Mount the images disk for RKE2's containerd
+      ansible.posix.mount:
+        path: "{{ node_base_rke2_images_dir }}"
+        src: LABEL={{ node_base_images_label }}
+        fstype: xfs
+        opts: defaults,noatime,nofail
+        state: mounted
+
+    # No SELinux label here: the policy that gives containerd's directory its
+    # label comes with rke2-selinux, installed later, and rke2_server labels
+    # the directory before RKE2's first start.
+
+    - name: Create rke2-server's drop-in directory
+      ansible.builtin.file:
+        path: "{{ node_base_rke2_dropin | dirname }}"
+        state: directory
+        mode: "0755"
+
+    - name: Start RKE2 only with its images disk mounted
+      ansible.builtin.copy:
+        dest: "{{ node_base_rke2_dropin }}"
+        content: |
+          # Managed by MainBus (node_base): RKE2's images are on their own
+          # disk; without it, RKE2 stays down instead of filling /.
+          [Unit]
+          RequiresMountsFor={{ node_base_rke2_images_dir }}
+        mode: "0644"
+      notify: Reload systemd
+
+    - name: Read the mounts again
+      ansible.builtin.setup:
+        gather_subset: ['!all', '!min', mounts]
+
+    # The label of the device mounted there, the check's proof that it is
+    # the images disk (vars/main.yml): kernel names change between boots.
+    - name: Read the label of what is mounted for RKE2's images
+      ansible.builtin.command:
+        argv: [lsblk, --noheadings, --nodeps, --output, LABEL, "{{ node_base_images_mount.device }}"]
+      register: node_base_images_mount_label
+      changed_when: false
+      failed_when: false
+      when: node_base_images_mount | length > 0
+
+    - name: Read the images filesystem's geometry
+      ansible.builtin.command:
+        cmd: xfs_info {{ node_base_rke2_images_dir }}
+      register: node_base_images_xfs_info
+      changed_when: false
+      failed_when: false
+
+    - name: Check the images disk
+      ansible.builtin.assert:
+        that: node_base_images_problems | length == 0
+        fail_msg: "{{ node_base_images_problems | join('; ') }}"
+        quiet: true
+
+- name: Say that this node still keeps its images on /
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ inventory_hostname }} has no disk for container images (a VM created before
+      MainBus gave every node one): RKE2's images stay on /, next to etcd, and can fill it. Left
+      as it is; move it with mainbus rebuild --node {{ inventory_hostname }}, one node at a time
+      (https://docs.hardstaq.com/mainbus/maintenance.html#rebuild-a-node).
+  when: node_base_images_state == 'legacy'
+
+# The platform's names on the node, before RKE2's first start: the API
+# server's pod gets a copy of /etc/hosts when it is created
+# (group_vars mainbus_node_hosts_block). cluster_access writes the same
+# block again later, with the same marker.
+- name: Give the node the platform's names
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "{{ mainbus_node_hosts_marker }}"
+    block: "{{ mainbus_node_hosts_block }}"
+    mode: "0644"
+
+# How a hung node comes back: the hung task detector always, its panic and
+# the hardware watchdog with environment.yml's node_recovery (group_vars
+# mainbus_node_recovery; https://docs.hardstaq.com/mainbus/maintenance.html#a-node-cut-off-from-the-network).
+# On every provider.
+- name: The node's recovery from a hang
+  ansible.builtin.include_tasks: recovery.yml
+
+# Hetzner Cloud: the private interface, the VPN Floating IP on lo, and on
+# the servers keepalived with its reconcile and the failover token
+# (ADR-0038, "Addresses"). Nothing of it on libvirt.
+- name: The provider's part on Hetzner Cloud
+  ansible.builtin.include_tasks: hcloud.yml
+  when: mainbus_provider == 'hcloud'
+
+# aws: the VPN's floating private address on lo, and on the servers
+# keepalived with its reconcile, signed with the instance profile's role
+# (ADR-0046, "VPN address"). No private interface, no token.
+- name: The provider's part on aws
+  ansible.builtin.include_tasks: aws.yml
+  when: mainbus_provider == 'aws'

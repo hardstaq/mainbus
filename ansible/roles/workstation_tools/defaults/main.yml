@@ -1,0 +1,11 @@
+---
+# Inputs the role reads from elsewhere, so they are not defaults of its own:
+#   release.toolchain.workstation  the release file's pinned tools: per tool the version, url, sha256 and binaries,
+#                                  and optionally unpack and install (Rust's standalone installer).
+#   mainbus_tools_dir              inventory group_vars: where each tool version is unpacked.
+#   mainbus_bin_dir                inventory group_vars: where the symlinks of the release land.
+# scripts/tools-bin.sh and the preflight use the same two directory variables, so they keep their names.
+# Only x86_64 is supported: the release file pins linux/amd64 binaries only.
+
+# Seconds each download of a pinned tool may take.
+workstation_tools_download_timeout: 300

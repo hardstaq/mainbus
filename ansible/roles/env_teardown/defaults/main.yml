@@ -1,0 +1,10 @@
+---
+# A teardown removes the domains and the node volumes (tasks/main.yml). A purge adds the base image volume, the pool
+# (only if empty), the network and the generated secrets (tasks/secrets.yml), but not the age key and the root CA
+# unless the age key is deleted too.
+# bin/mainbus sets it: `down <env> --purge` (or `mainbus purge`) passes the extra var mainbus_purge, and
+# `--delete-age-key` (only with --purge) passes mainbus_purge_age_key (cli/src/run/verbs.rs).
+env_teardown_purge: "{{ mainbus_purge | default(false) | bool }}"
+# Deleting the age key needs its own flag on top of purge: without the key
+# the committed *.sops.yaml files cannot be decrypted (https://docs.hardstaq.com/mainbus/secrets.html).
+env_teardown_purge_age_key: "{{ env_teardown_purge and (mainbus_purge_age_key | default(false) | bool) }}"

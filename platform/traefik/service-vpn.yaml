@@ -1,0 +1,45 @@
+---
+# The only way to Traefik's vpn entrypoint (ADR-0026). wg-portal (namespace
+# mainbus-vpn) sends VPN clients here, CoreDNS answers every platform
+# hostname with this address (coredns-helmchartconfig.yaml), and so does the
+# network's DNS for the nodes (mainbus_dns_hosts). Our own Service, not one
+# of the chart's additionalServices, which would be named rke2-traefik-<name>.
+#
+# The ClusterIP is pinned (mainbus_traefik_vpn_ip in
+# ansible/inventory/group_vars/all.yml, Flux variable ${traefik_vpn_ip}):
+# it is written outside the cluster, so it must survive the Service being
+# re-created. kube-apiserver accepts a requested ClusterIP only while it is
+# free; mainbus test keeps it in the static band of the service CIDR.
+apiVersion: v1
+kind: Service
+metadata:
+  name: traefik-vpn
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: traefik-vpn
+    app.kubernetes.io/part-of: networking
+spec:
+  type: ClusterIP
+  clusterIP: ${traefik_vpn_ip}
+  # To the Traefik pod on the caller's node (Traefik runs on every node).
+  # A node's own traffic to its pods is always admitted by NetworkPolicy, so
+  # the API servers (host network) reach authentik here without a rule for node
+  # addresses, which kube-proxy would masquerade to the tunnel address
+  # across nodes. The cost: while a node's Traefik restarts, callers on that
+  # node (wg-portal among them) wait for it.
+  internalTrafficPolicy: Local
+  # RKE2's Traefik pods (the chart's selector labels).
+  selector:
+    app.kubernetes.io/name: rke2-traefik
+    app.kubernetes.io/instance: rke2-traefik-kube-system
+  ports:
+    - name: https
+      port: 443
+      targetPort: vpn
+      protocol: TCP
+    # http:// typed on the VPN: the web entrypoint redirects to https on 443,
+    # the same host, which is this Service again.
+    - name: http
+      port: 80
+      targetPort: web
+      protocol: TCP

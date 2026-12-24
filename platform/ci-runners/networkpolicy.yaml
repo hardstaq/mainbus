@@ -1,0 +1,126 @@
+---
+# mainbus-ci's own NetworkPolicies (README.md, "Network"), after the
+# boundary (clusternetworkpolicy.yaml), which has already refused every
+# platform and customer pod. Nothing enters mainbus-ci but a job's runner to
+# the cache server, and Alloy scraping the spawner's ops port.
+#
+# Default deny, both ways, for every pod of the namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-ci-default-deny
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Every pod: cluster DNS (RKE2's CoreDNS), and Traefik for git.<domain>
+# (which CoreDNS answers with traefik-vpn's address, the vpn entrypoint)
+# and the customers' public applications (websecure). Any port of Traefik's
+# pods: the policy sees the pod's port after kube-proxy, and Traefik's own
+# NetworkPolicy admits mainbus-ci on its vpn entrypoint
+# (platform/traefik/networkpolicy.yaml).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-ci-dns-and-traefik
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rke2-traefik
+---
+# The job pods: the internet (third-party actions from data.forgejo.org,
+# base images, package registries), and the cache server. Every address:
+# the boundary has already refused the cluster's pods outside mainbus-ci,
+# the nodes and the private networks.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-ci-job
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ci-job
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+---
+# The cache server: from the job pods' runners only, on its port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-ci-cache
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: runner-cache
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ci-job
+      ports:
+        - protocol: TCP
+          port: 4000
+---
+# The spawner: the API server, and its ops port to Alloy, which scrapes
+# from the nodes' host network (per environment, so any source; it serves
+# counters and "ok" only). The API server runs on the nodes' host network,
+# whose addresses are per environment, so the rule names its port only, as
+# platform/mainbus-ui/networkpolicy.yaml does; the boundary lets the
+# spawner alone through on 6443 to the nodes and private networks
+# (clusternetworkpolicy.yaml, mainbus-ci-spawner-api). Its RBAC is a Role
+# in mainbus-ci (rbac.yaml).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-ci-spawner
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: runner-spawner
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 9090
+  egress:
+    - ports:
+        - protocol: TCP
+          port: 6443

@@ -1,0 +1,80 @@
+---
+# On every server at once: "Stop the RKE2 service on all server nodes"
+# (docs.rke2.io, "Backup and Restore", "Restoring Snapshots"), then etcd on
+# the other servers, which outlives the stop in its container. From here
+# the API is down until the first server is back. The first server's
+# clock is noted first: a node status from after it cannot be one the
+# snapshot held.
+
+- name: Note the first server's clock before the stop
+  ansible.builtin.command:
+    cmd: date -u +%Y-%m-%dT%H:%M:%SZ
+  register: release_drill_etcd_stop_clock
+  changed_when: false
+  when: inventory_hostname == groups['rke2_servers'] | first
+
+- name: Stop rke2-server
+  ansible.builtin.systemd_service:
+    name: rke2-server.service
+    state: stopped
+
+# The unit's ExecStopPost ends containerd and the kubelet; the containers
+# go on under their shims (KillMode=process), etcd's among them. Read for
+# the log.
+- name: Read what still runs of the control plane
+  ansible.builtin.command:
+    cmd: pgrep -a -x 'etcd|kube-apiserver'
+  register: release_drill_etcd_left_running
+  changed_when: false
+  failed_when: false
+
+- name: Show what still runs of the control plane
+  ansible.builtin.debug:
+    msg: "{{ release_drill_etcd_left_running.stdout_lines | default([]) or ['nothing'] }}"
+
+- name: Check that the stopped rke2-server left no containerd or kubelet
+  ansible.builtin.include_tasks: etcd_runtime_gone.yml
+  vars:
+    release_drill_etcd_runtime_why: after the stop
+
+# etcd on the other servers must be gone before the reset. Left running,
+# two of them keep quorum among themselves. A restore gives the first
+# server's member the same ID every time (etcd derives it from the peer URL
+# alone), so once a cluster has been restored, the next restore comes up
+# as a member of the very cluster the others still run: their leader is
+# ahead and sends it their newer data and membership, and the restore is
+# undone: the first server lists all three
+# old members again after the reset and the rejoin fails with "duplicate
+# node name found" (https://docs.hardstaq.com/mainbus/drills.html#etcd-rke2-cluster-reset-restore).
+# Only etcd: rke2-killall.sh would also end the Longhorn engines. Nothing
+# restarts it with the kubelet and containerd stopped; the rejoin's start
+# removes its pod.
+- name: End etcd on the other servers
+  ansible.builtin.command:
+    cmd: pkill -TERM -x etcd
+  register: release_drill_etcd_killed
+  changed_when: release_drill_etcd_killed.rc == 0
+  failed_when: release_drill_etcd_killed.rc > 1
+  when: inventory_hostname != groups['rke2_servers'] | first
+
+- name: Wait until no etcd runs on the other servers
+  ansible.builtin.command:
+    cmd: pgrep -a -x etcd
+  register: release_drill_etcd_peer_left
+  until: release_drill_etcd_peer_left.rc != 0
+  retries: "{{ release_drill_etcd_runtime_retries }}"
+  delay: 5
+  changed_when: false
+  failed_when: false
+  when: inventory_hostname != groups['rke2_servers'] | first
+
+- name: Check that no etcd runs on the other servers
+  ansible.builtin.assert:
+    that: release_drill_etcd_peer_left.rc == 1
+    fail_msg: >-
+      etcd still runs on {{ inventory_hostname }} after the stop:
+      {{ release_drill_etcd_peer_left.stdout_lines | default([]) | join(', ') or 'pgrep failed' }}.
+      Nothing is restored yet: start rke2-server on every server again
+      (https://docs.hardstaq.com/mainbus/drills.html#when-the-etcd-drill-stops).
+    quiet: true
+  when: inventory_hostname != groups['rke2_servers'] | first

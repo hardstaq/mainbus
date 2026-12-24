@@ -1,0 +1,57 @@
+---
+# The VPN pod's image on this server, before the pod needs it. When a node is
+# lost, wg-portal's replacement starts on another one, and a node that has
+# never run wg-portal would pull the image from ghcr.io first: the wait
+# counted in the VPN's outage, and an outage of the registry on top of the
+# node's (platform/wg-portal/README.md, "When the pod's node dies").
+#
+# RKE2's own crictl on the node's own containerd, the client of the kubelet
+# and of the existing tasks of this role (rke2_server_crictl): no new
+# component, no token (the image is public), nothing the play did not already
+# run as root. The image is the release file's pin, by digest, the one the
+# manifests run (mainbus test checks it), so what is here is exactly what the
+# pod asks for. One pull covers the pod's three containers.
+#
+# Best effort, so each attempt is bounded: `timeout`, because crictl pull has
+# no time limit (a registry that accepts and stalls would hold the run for
+# containerd's own progress timeout, 5 minutes, per attempt),
+# and three attempts in all (retries: 2 is the tries after the first one).
+# The Flux Kustomization wg-portal pulls it anyway when it
+# first runs, and a registry that does not answer must not stop the install
+# of RKE2: a run that could not pull says so and goes on. Not repeated when
+# the image is there (a rerun of `mainbus up` is cheap and needs no registry).
+# The kubelet's image garbage collection may delete it again on a node that
+# runs no wg-portal once its images disk passes the high threshold
+# (rke2_server_image_gc_high, image-gc.yaml.j2): then the next run of this
+# role pulls it again.
+
+- name: Look for the VPN pod's image on {{ inventory_hostname }}
+  ansible.builtin.command:
+    cmd: "{{ rke2_server_crictl }} inspecti {{ rke2_server_wg_portal_image }}"
+  register: rke2_server_wg_portal_image_found
+  changed_when: false
+  failed_when: false
+
+- name: Pull the VPN pod's image onto {{ inventory_hostname }}
+  ansible.builtin.command:
+    cmd: >-
+      timeout {{ rke2_server_wg_portal_image_pull_timeout }}
+      {{ rke2_server_crictl }} pull {{ rke2_server_wg_portal_image }}
+  register: rke2_server_wg_portal_image_pulled
+  when: rke2_server_wg_portal_image_found.rc != 0
+  until: rke2_server_wg_portal_image_pulled.rc == 0
+  retries: "{{ rke2_server_wg_portal_image_pull_retries }}"
+  delay: "{{ rke2_server_wg_portal_image_pull_delay }}"
+  changed_when: rke2_server_wg_portal_image_pulled.rc == 0
+  failed_when: false
+
+- name: Say that the VPN pod's image is not on {{ inventory_hostname }}
+  ansible.builtin.debug:
+    msg: >-
+      Could not pull {{ rke2_server_wg_portal_image }} onto {{ inventory_hostname }}
+      ({{ ('no answer in ' ~ rke2_server_wg_portal_image_pull_timeout ~ ' s')
+          if rke2_server_wg_portal_image_pulled.rc == 124
+          else (rke2_server_wg_portal_image_pulled.stderr | default('', true)) | trim | truncate(200) }}).
+      Not an error: the pod pulls it when it first runs here. Until then, the VPN's move to this server after
+      a node loss waits for the registry. `mainbus up` tries again.
+  when: rke2_server_wg_portal_image_pulled.rc | default(0) != 0

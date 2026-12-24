@@ -1,0 +1,63 @@
+---
+# Moves the single replicas off node_evacuate_node before its drain
+# (ADR-0032). A drain evicts a single pod and only then starts its
+# replacement: that is the outage. Here, with the node cordoned, each one is
+# started elsewhere first where the workload allows it (surge), or restarted
+# one at a time with its downtime measured (restart, delete). The judgements
+# are in vars/main.yml. Idempotent: what already runs elsewhere is not on the
+# node and is not in the plan. A workload not Ready elsewhere in time stops
+# the run, with the node cordoned.
+
+- name: Check that a node was named
+  ansible.builtin.assert:
+    that: node_evacuate_node | length > 0
+    quiet: true
+
+- name: Cordon {{ node_evacuate_node }}
+  ansible.builtin.command:
+    cmd: "{{ node_evacuate_kubectl }} cordon {{ node_evacuate_node }}"
+  delegate_to: "{{ node_evacuate_delegate }}"
+  register: node_evacuate_cordon
+  changed_when: "'already cordoned' not in node_evacuate_cordon.stdout"
+
+- name: Read the pods, their controllers and claims
+  ansible.builtin.include_tasks: read.yml
+
+- name: Plan for the single replicas on {{ node_evacuate_node }}
+  ansible.builtin.debug:
+    msg: >-
+      {% for e in node_evacuate_plan %}{{ e.action }} {{ e.kind }} {{ e.namespace }}/{{ e.name }}
+      ({{ e.reason }}){{ '; ' if not loop.last else '' }}{% else %}nothing runs there{% endfor %}
+
+- name: Reset the measured restarts
+  ansible.builtin.set_fact:
+    node_evacuate_timings: []
+
+# The loop is the plan read above; the pods are read again after it.
+- name: Move each single replica, one at a time
+  ansible.builtin.include_tasks: move.yml
+  loop: "{{ node_evacuate_moves }}"
+  loop_control:
+    loop_var: node_evacuate_item
+    label: >-
+      {{ node_evacuate_item.action }} {{ node_evacuate_item.kind }}
+      {{ node_evacuate_item.namespace }}/{{ node_evacuate_item.name }}
+
+- name: Read the pods again
+  ansible.builtin.include_tasks: read.yml
+
+- name: Check that no single replica is left on {{ node_evacuate_node }}
+  ansible.builtin.assert:
+    that: node_evacuate_moves | length == 0
+    fail_msg: >-
+      Still on {{ node_evacuate_node }} after the moves:
+      {{ node_evacuate_moves | map(attribute='name') | join(', ') }}. It stays cordoned.
+    quiet: true
+
+- name: Report the measured restarts
+  ansible.builtin.debug:
+    msg: >-
+      Moved with a restart:
+      {{ node_evacuate_timings | map(attribute='workload') | zip(node_evacuate_timings | map(attribute='seconds'))
+         | map('join', ' ') | map('regex_replace', '$', ' s') | join('; ') }}
+  when: node_evacuate_timings | length > 0

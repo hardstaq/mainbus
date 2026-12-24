@@ -1,0 +1,88 @@
+---
+# The operator's peer: one, found by its display name, owned by wg-portal's
+# local admin (the API's user). Its client file is fetched when the peer is
+# new or the file is missing; an existing file is left alone.
+
+- name: Check for the client file
+  ansible.builtin.stat:
+    path: "{{ vpn_operator_peer_conf }}"
+  register: vpn_operator_peer_conf_stat
+
+- name: Read the interface's peers
+  ansible.builtin.include_tasks: api.yml
+  vars:
+    vpn_operator_peer_method: GET
+    vpn_operator_peer_path: /peer/by-interface/{{ vpn_operator_peer_interface }}
+
+- name: Check the peer list
+  ansible.builtin.assert:
+    that: vpn_operator_peer_status == 200
+    fail_msg: "GET /peer/by-interface/{{ vpn_operator_peer_interface }} answered {{ vpn_operator_peer_status }}"
+    quiet: true
+
+- name: Find the operator's peer by its name
+  ansible.builtin.set_fact:
+    vpn_operator_peer_ids: >-
+      {{ vpn_operator_peer_body | from_json | selectattr('DisplayName', 'equalto', vpn_operator_peer_name)
+         | map(attribute='Identifier') | list }}
+    vpn_operator_peer_created: false
+  no_log: true
+
+- name: Create the operator's peer
+  when: vpn_operator_peer_ids | length == 0
+  block:
+    # The interface's defaults (endpoint, DNS, AllowedIPs, MTU), a fresh key
+    # pair and preshared key, the next free address. No expiry: the
+    # operator's access must not lapse unnoticed (README.md, "Peer expiry").
+    - name: Provision the peer
+      ansible.builtin.include_tasks: api.yml
+      vars:
+        vpn_operator_peer_method: POST
+        vpn_operator_peer_path: /provisioning/new-peer
+        vpn_operator_peer_request:
+          InterfaceIdentifier: "{{ vpn_operator_peer_interface }}"
+          DisplayName: "{{ vpn_operator_peer_name }}"
+
+    - name: Check the peer was created
+      ansible.builtin.assert:
+        that: vpn_operator_peer_status == 200
+        fail_msg: "POST /provisioning/new-peer answered {{ vpn_operator_peer_status }}"
+        quiet: true
+
+    - name: Remember the new peer
+      ansible.builtin.set_fact:
+        vpn_operator_peer_ids: ["{{ (vpn_operator_peer_body | from_json).Identifier }}"]
+        vpn_operator_peer_created: true
+      no_log: true
+
+- name: Write the client file
+  when: vpn_operator_peer_created or not vpn_operator_peer_conf_stat.stat.exists
+  block:
+    # The identifier is the peer's public key (+, / and =).
+    - name: Fetch the peer's configuration
+      ansible.builtin.include_tasks: api.yml
+      vars:
+        vpn_operator_peer_method: GET
+        vpn_operator_peer_path: >-
+          /provisioning/data/peer-config?PeerId={{ vpn_operator_peer_ids | first | urlencode }}
+
+    - name: Check the configuration was returned
+      ansible.builtin.assert:
+        that: vpn_operator_peer_status == 200
+        fail_msg: "GET /provisioning/data/peer-config answered {{ vpn_operator_peer_status }}"
+        quiet: true
+
+    - name: Write it next to the kubeconfig
+      ansible.builtin.copy:
+        content: "{{ vpn_operator_peer_body }}\n"
+        dest: "{{ vpn_operator_peer_conf }}"
+        mode: "0600"
+      no_log: true
+
+    - name: Say how to connect
+      ansible.builtin.debug:
+        msg: >-
+          The operator's WireGuard configuration is {{ vpn_operator_peer_conf }}.
+          Import it into NetworkManager with `mainbus vpn-import -e {{ mainbus_environment }}`
+          (again after every fresh install), then `mainbus vpn-up -e {{ mainbus_environment }}`
+          (platform/wg-portal/README.md, "Connecting as the operator").

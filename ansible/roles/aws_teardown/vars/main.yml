@@ -1,0 +1,29 @@
+---
+# What mainbus down and mainbus purge remove on aws, from the listings
+# tasks/main.yml registers (filter_plugins/aws_teardown.py, which
+# tests/aws_teardown checks on fixtures). Every listing asks for this
+# environment's tag, and every item's tags are checked again: nothing without
+# mainbus/env=<env> is ever terminated or deleted.
+aws_teardown_env: "{{ mainbus_environment }}"
+aws_teardown_nodes: "{{ groups['mainbus_nodes'] | default([]) }}"
+aws_teardown_tag_filter:
+  - Name: tag:mainbus/env
+    Value: ["{{ aws_teardown_env }}"]
+
+# The environment's VPC: the stack's output, else provider.yml's (a stack
+# deleted by hand leaves the file).
+aws_teardown_vpc: >-
+  {{ (aws_teardown_stack.result.Stacks | default([]) | first | default({})).Outputs | default([])
+     | selectattr('OutputKey', 'eq', 'VpcId') | map(attribute='OutputValue') | first
+     | default((mainbus_provider_aws | default({})).vpc_id | default('')) }}
+aws_teardown_judged: >-
+  {{ aws_teardown_instances.results | default([]) | map(attribute='result')
+     | aws_teardown_judge(aws_teardown_env, aws_teardown_vpc, aws_teardown_nodes) }}
+
+aws_teardown_refusals: >-
+  {{ ['The VPC ' ~ aws_teardown_vpc ~ ' of ' ~ aws_teardown_env ~ ' holds instances not tagged mainbus/env='
+      ~ aws_teardown_env ~ ': ' ~ aws_teardown_judged.foreign | map(attribute='id') | join(', ')
+      ~ '. mainbus down and mainbus purge change nothing while it does: such an instance is another'
+      ~ " environment's or made by hand, uses the environment's network and addresses, and is never ours to"
+      ~ ' terminate. Terminate it in the console or move it out, then run the command again. Nothing was changed.']
+     if aws_teardown_judged.foreign else [] }}

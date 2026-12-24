@@ -1,0 +1,13 @@
+---
+# The Flux Kustomizations of an environment on AWS (ADR-0046): the base,
+# plus Traefik and wg-portal with their aws Components (no LoadBalancer
+# Service: the Network Load Balancer and the VPN's Elastic IP on a floating
+# private address). No virtual machines: MainBus does not offer KubeVirt on
+# aws (ADR-0046). An environment's clusters/<env>/platform.yaml
+# applies it as ./layouts/aws (layouts/README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../base
+  - traefik.yaml
+  - wg-portal.yaml

@@ -1,0 +1,432 @@
+---
+# Runs the mainbus_image role itself against a stub kubectl
+# (stub_kubectl.py, whose port-forward serves a registry shaped like
+# Forgejo's) and a stub build (stub_build.py, a fixed OCI layout): before
+# Forgejo is Ready the role only waits; then it builds and pushes every blob
+# and the manifest by tag; a second run finds the digest and builds nothing;
+# a build whose digest differs from the pin stops before any push; a wrong
+# password stops at the check. Flux's mainbus_image (in the ConfigMap
+# mainbus-environment, where the flux role keeps the live image) moves to
+# the new image only once the registry has it: never before the push or
+# without it, and also when the digest was already there; the CI job image's
+# ci_job_image the same, after its own push. Then
+# flux_image.yml, the flux role's side. Run by `mainbus test`; needs no
+# cluster, no docker.
+- name: MainBus's image with a stub kubectl and build
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    calls: "{{ stub_dir }}/calls"
+    stub_digest: "{{ lookup('ansible.builtin.pipe', 'python3 ' ~ playbook_dir ~ '/stub_build.py --digest') }}"
+    # What the role is given; a block's vars change them for one case.
+    stub_pin: "{{ stub_digest }}"
+    stub_others: []
+    stub_account_cmd: "cat {{ stub_dir }}/account.yaml"
+    old_image: git.example.test/mainbus-operator/mainbus:v0.0.9@sha256:{{ '9' * 64 }}
+    new_image: git.example.test/mainbus-operator/mainbus:v0.1.0-dev@{{ stub_digest }}
+    old_ci_image: git.example.test/mainbus-operator/ci-job:v0.0.9@sha256:{{ '8' * 64 }}
+    new_ci_image: git.example.test/mainbus-operator/ci-job:v0.1.0-dev@{{ stub_digest }}
+    role_vars: &role_vars
+      mainbus_image_kubectl: "{{ stub_dir }}/kubectl"
+      mainbus_image_ready_timeout: 2
+      mainbus_image_poll_delay: 1
+      mainbus_image_account_cmd: "{{ stub_account_cmd }}"
+      mainbus_image_build_cmd: "python3 {{ stub_dir }}/build {dest}"
+      mainbus_image_repository: mainbus-operator/mainbus
+      mainbus_image_tag: v0.1.0-dev
+      mainbus_image_digest: "{{ stub_pin }}"
+      mainbus_image_reference: "{{ new_image }}"
+      # The CI job image's own case is at the end.
+      mainbus_image_others: "{{ stub_others }}"
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-image-test-
+      register: stub_tmp
+
+    - name: Install the stub kubectl and build
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ stub_dir }}/{{ item.dest }}"
+        mode: "0755"
+      loop:
+        - {src: stub_kubectl.py, dest: kubectl}
+        - {src: stub_build.py, dest: build}
+
+    - name: The registry account, as sops would print its Secret
+      ansible.builtin.copy:
+        content: |
+          apiVersion: v1
+          kind: Secret
+          stringData:
+            username: mainbus-images
+            password: stubpassword
+        dest: "{{ stub_dir }}/account.yaml"
+        mode: "0600"
+
+    # An installation that runs the previous image: the flux role kept it.
+    - name: Flux runs the previous image
+      ansible.builtin.copy:
+        content: "{{ old_image }}"
+        dest: "{{ stub_dir }}/configmap"
+        mode: "0644"
+
+    - name: Forgejo is not Ready yet
+      ansible.builtin.include_role:
+        name: mainbus_image
+      vars: *role_vars
+
+    - name: Read the calls of the run before Forgejo is Ready
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_waiting
+
+    # Timeout 2 s at 1 s per poll is one try and 2 retries.
+    - name: Before Forgejo is Ready nothing is called but the polled wait
+      ansible.builtin.assert:
+        that:
+          - (calls_waiting.content | b64decode).splitlines() | length == 3
+          - (calls_waiting.content | b64decode).splitlines()
+            | reject('search', ' get kustomization/') | list | length == 0
+        fail_msg: "{{ calls_waiting.content | b64decode }}"
+        quiet: true
+
+    - name: A failed Job behind the Kustomization stops the run at the first poll
+      block:
+        - name: Flux reports the Job stalled
+          ansible.builtin.copy:
+            content: ""
+            dest: "{{ stub_dir }}/stalled"
+            mode: "0644"
+        - name: Run with the stalled Kustomization
+          ansible.builtin.include_role:
+            name: mainbus_image
+          vars: *role_vars
+        - name: Not reached
+          ansible.builtin.set_fact:
+            stalled_passed: true
+      rescue:
+        - name: The stalled Kustomization failed the run
+          ansible.builtin.set_fact:
+            stalled_failed: "{{ ansible_failed_result.msg | default('') }}"
+      always:
+        - name: Flux no longer reports it stalled
+          ansible.builtin.file:
+            path: "{{ stub_dir }}/stalled"
+            state: absent
+
+    - name: The stalled case failed fast, naming the Job
+      ansible.builtin.assert:
+        that:
+          - stalled_passed is not defined
+          - "'Flux does not retry a failed Job' in stalled_failed"
+          - "'forgejo-customer-objects' in stalled_failed"
+          # Flux's message alone, without the Ready status before it.
+          - "'failed: False' not in stalled_failed"
+        fail_msg: "{{ stalled_failed | default('the run did not fail') }}"
+        quiet: true
+
+    - name: Forgejo becomes Ready
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ stub_dir }}/ready"
+        mode: "0644"
+
+    - name: A build with another digest than the pin stops before any push
+      vars:
+        stub_pin: "sha256:{{ '0' * 64 }}"
+      block:
+        - name: Run with a stale pin
+          ansible.builtin.include_role:
+            name: mainbus_image
+          vars: *role_vars
+        - name: Not reached
+          ansible.builtin.set_fact:
+            stale_pin_passed: true
+      rescue:
+        - name: The stale pin failed the run
+          ansible.builtin.set_fact:
+            stale_pin_failed: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Read the calls after the stale pin
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_stale
+
+    - name: The stale pin is reported, and nothing was uploaded
+      ansible.builtin.assert:
+        that:
+          - stale_pin_passed is not defined
+          - stale_pin_failed is search('release file')
+          - (calls_stale.content | b64decode) is search('build')
+          - (calls_stale.content | b64decode) is not search('POST|PUT')
+        fail_msg: "{{ stale_pin_failed | default('') }} {{ calls_stale.content | b64decode }}"
+        quiet: true
+
+    - name: A wrong password stops at the check
+      vars:
+        stub_account_cmd: "sed s/stubpassword/wrong/ {{ stub_dir }}/account.yaml"
+      block:
+        - name: Run with a wrong password
+          ansible.builtin.include_role:
+            name: mainbus_image
+          vars: *role_vars
+        - name: Not reached
+          ansible.builtin.set_fact:
+            wrong_password_passed: true
+      rescue:
+        - name: The wrong password failed the run
+          ansible.builtin.set_fact:
+            wrong_password_failed: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: The wrong password is reported without the password
+      ansible.builtin.assert:
+        that:
+          - wrong_password_passed is not defined
+          - wrong_password_failed is search('401')
+          - wrong_password_failed is not search('wrong|stubpassword')
+        fail_msg: "{{ wrong_password_failed | default('') }}"
+        quiet: true
+
+    - name: Read Flux's image after the runs that did not push
+      ansible.builtin.slurp:
+        src: "{{ stub_dir }}/configmap"
+      register: cm_failed
+
+    - name: Without a push Flux keeps the previous image
+      ansible.builtin.assert:
+        that: cm_failed.content | b64decode == old_image
+        fail_msg: "{{ cm_failed.content | b64decode }}"
+        quiet: true
+
+    - name: Start the calls afresh
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ calls }}"
+        mode: "0644"
+
+    - name: First run
+      ansible.builtin.include_role:
+        name: mainbus_image
+      vars: *role_vars
+
+    - name: Read the calls of the first run
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_first
+
+    - name: The first run built once, uploaded three blobs and put the manifest by tag
+      ansible.builtin.assert:
+        that:
+          - first | select('eq', 'build') | list | length == 1
+          - first | select('match', base ~ 'blobs/uploads/\?digest=sha256:') | list | length == 3
+          - first | select('match', 'PUT ' ~ repo ~ 'manifests/v0.1.0-dev ' ~ oci_manifest) | list | length == 1
+          - lookup('ansible.builtin.fileglob', stored, wantlist=True) | length == 1
+        fail_msg: "{{ first }}"
+        quiet: true
+      vars:
+        first: "{{ (calls_first.content | b64decode).splitlines() }}"
+        repo: /v2/mainbus-operator/mainbus/
+        base: POST {{ repo }}
+        oci_manifest: application/vnd\.oci\.image\.manifest\.v1\+json$
+        stored: "{{ stub_dir }}/registry/manifests/{{ stub_digest | replace(':', '_') }}"
+
+    - name: Read Flux's image after the first run
+      ansible.builtin.slurp:
+        src: "{{ stub_dir }}/configmap"
+      register: cm_first
+
+    # Not a "kubectl..." field manager: Flux takes those fields over.
+    - name: Only after the push Flux gets the new image, by its own field manager
+      ansible.builtin.assert:
+        that:
+          - cm_first.content | b64decode == new_image
+          - patches | length == 1
+          - patches[0] is search(' -n flux-system ')
+          - patches[0] is search(' --field-manager mainbus-image ')
+          - first.index(patches[0]) > first.index(first | select('match', 'PUT ') | first)
+        fail_msg: "{{ cm_first.content | b64decode }} {{ first }}"
+        quiet: true
+      vars:
+        first: "{{ (calls_first.content | b64decode).splitlines() }}"
+        patches: "{{ first | select('search', ' patch configmap mainbus-environment ') | list }}"
+
+    - name: Start the calls afresh
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ calls }}"
+        mode: "0644"
+
+    - name: Second run
+      ansible.builtin.include_role:
+        name: mainbus_image
+      vars: *role_vars
+
+    - name: Read the calls of the second run
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_second
+
+    - name: The second run only asked for the digest, and left Flux's image alone
+      ansible.builtin.assert:
+        that:
+          - second | select('eq', 'build') | list | length == 0
+          - second | select('match', 'POST|PUT') | list | length == 0
+          - second | select('match', 'HEAD /v2/mainbus-operator/mainbus/manifests/' ~ stub_digest ~ '$')
+            | list | length == 1
+          - second | select('search', ' patch ') | list | length == 0
+        fail_msg: "{{ second }}"
+        quiet: true
+      vars:
+        second: "{{ (calls_second.content | b64decode).splitlines() }}"
+
+    # A run that pushed and stopped before the patch: the registry has the
+    # digest, Flux still runs the previous image.
+    - name: Flux runs the previous image again
+      ansible.builtin.copy:
+        content: "{{ old_image }}"
+        dest: "{{ stub_dir }}/configmap"
+        mode: "0644"
+
+    - name: Start the calls afresh
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ calls }}"
+        mode: "0644"
+
+    - name: Run with the digest in the registry and the previous image in Flux
+      ansible.builtin.include_role:
+        name: mainbus_image
+      vars: *role_vars
+
+    - name: Read the calls and Flux's image of that run
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop: ["{{ calls }}", "{{ stub_dir }}/configmap"]
+      register: present_run
+
+    - name: With the digest already there, Flux gets the new image without a build
+      ansible.builtin.assert:
+        that:
+          - present_calls | select('eq', 'build') | list | length == 0
+          - present_calls | select('match', 'POST|PUT') | list | length == 0
+          - present_calls | select('search', ' patch configmap mainbus-environment ') | list | length == 1
+          - present_run.results[1].content | b64decode == new_image
+        fail_msg: "{{ present_calls }}"
+        quiet: true
+      vars:
+        present_calls: "{{ (present_run.results[0].content | b64decode).splitlines() }}"
+
+    # The release file's other images (the CI job image): pushed
+    # after MainBus's own, each to its own repository, checked against its
+    # own pin; MainBus's image already there is only asked for.
+    - name: Start the calls afresh
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ calls }}"
+        mode: "0644"
+
+    - name: The CI job image missing from the registry
+      vars:
+        stub_others:
+          - what: the CI job image
+            repository: mainbus-operator/ci-job
+            tag: v0.1.0-dev
+            digest: "{{ stub_digest }}"
+            pin: ci_runners.job_image.digest
+            build_cmd: "python3 {{ stub_dir }}/build {dest}"
+            flux_key: ci_job_image
+            reference: "{{ new_ci_image }}"
+      block:
+        - name: Flux runs the previous CI job image
+          ansible.builtin.copy:
+            content: "{{ old_ci_image }}"
+            dest: "{{ stub_dir }}/configmap.ci_job_image"
+            mode: "0644"
+
+        - name: Run with the CI job image missing from the registry
+          ansible.builtin.include_role:
+            name: mainbus_image
+          vars: *role_vars
+
+    - name: Read the calls of the CI job image's run
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_ci
+
+    - name: Read Flux's CI job image after its push
+      ansible.builtin.slurp:
+        src: "{{ stub_dir }}/configmap.ci_job_image"
+      register: cm_ci
+
+    - name: The CI job image is built once and put by tag in its own repository, MainBus's only asked for
+      ansible.builtin.assert:
+        that:
+          - cm_ci.content | b64decode == new_ci_image
+          - ci | select('search', ' patch configmap mainbus-environment ') | list | length == 1
+          - ci.index(ci | select('search', ' patch configmap ') | first)
+            > ci.index(ci | select('match', 'PUT /v2/mainbus-operator/ci-job/') | first)
+          - ci | select('eq', 'build') | list | length == 1
+          - ci | select('match', 'PUT /v2/mainbus-operator/ci-job/manifests/v0.1.0-dev ') | list | length == 1
+          - ci | select('match', 'PUT /v2/mainbus-operator/mainbus/') | list | length == 0
+          - ci | select('match', 'HEAD /v2/mainbus-operator/mainbus/manifests/') | list | length == 1
+          - lookup('ansible.builtin.fileglob', stored, wantlist=True) | length == 1
+        fail_msg: "{{ ci }}"
+        quiet: true
+      vars:
+        ci: "{{ (calls_ci.content | b64decode).splitlines() }}"
+        stored: "{{ stub_dir }}/registry/manifests/mainbus-operator_ci-job_{{ stub_digest | replace(':', '_') }}"
+
+    - name: A stale pin of the CI job image names its own key
+      vars:
+        stub_others:
+          - what: the CI job image
+            repository: mainbus-operator/ci-job
+            tag: v0.1.0-other
+            digest: sha256:{{ '1' * 64 }}
+            pin: ci_runners.job_image.digest
+            build_cmd: "python3 {{ stub_dir }}/build {dest}"
+            flux_key: ci_job_image
+            reference: git.example.test/mainbus-operator/ci-job:v0.1.0-other@sha256:{{ '1' * 64 }}
+      block:
+        - name: Flux runs the previous CI job image again
+          ansible.builtin.copy:
+            content: "{{ old_ci_image }}"
+            dest: "{{ stub_dir }}/configmap.ci_job_image"
+            mode: "0644"
+
+        - name: Run with a stale CI job image pin
+          ansible.builtin.include_role:
+            name: mainbus_image
+          vars: *role_vars
+        - name: Not reached
+          ansible.builtin.set_fact:
+            ci_stale_passed: true
+      rescue:
+        - name: The stale CI pin failed the run
+          ansible.builtin.set_fact:
+            ci_stale_failed: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Read Flux's CI job image after the stale pin
+      ansible.builtin.slurp:
+        src: "{{ stub_dir }}/configmap.ci_job_image"
+      register: cm_ci_stale
+
+    - name: The stale CI pin is reported with its key, and Flux keeps the CI job image it runs
+      ansible.builtin.assert:
+        that:
+          - ci_stale_passed is not defined
+          - "'ci_runners.job_image.digest' in ci_stale_failed"
+          - cm_ci_stale.content | b64decode == old_ci_image
+        fail_msg: "{{ ci_stale_failed | default('') }}"
+        quiet: true
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent
+
+- name: The flux role's side
+  ansible.builtin.import_playbook: flux_image.yml

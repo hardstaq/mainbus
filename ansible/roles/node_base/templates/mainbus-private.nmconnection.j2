@@ -1,0 +1,32 @@
+# Managed by MainBus (node_base, ADR-0038 "Network"). Changes here are
+# overwritten.
+#
+# The private Network on {{ node_base_private_nic.device }}: Leap Micro is not a Hetzner image,
+# so nothing else configures it. As Hetzner's manual configuration has it
+# (docs.hetzner.com, cloud/networks/server-configuration): the address as
+# /32, the Network's gateway on-link, the Network's range through it, MTU
+# 1450; never the default route, which stays on the public interface.
+# Static, so nothing depends on what Hetzner's DHCP gives a NetworkManager
+# client.
+[connection]
+id=mainbus-private
+uuid={{ ('mainbus-private-' ~ node_base_node) | to_uuid }}
+type=ethernet
+interface-name={{ node_base_private_nic.device }}
+autoconnect=true
+autoconnect-priority=100
+
+[ethernet]
+mac-address={{ node_base_private_nic.macaddress }}
+mtu={{ node_base_private_mtu }}
+
+[ipv4]
+method=manual
+address1={{ mainbus_node_ip }}/32
+route1={{ mainbus_hcloud_gateway }}/32
+route2={{ mainbus_env.hcloud.network.cidr }},{{ mainbus_hcloud_gateway }}
+never-default=true
+may-fail=false
+
+[ipv6]
+method=disabled

@@ -1,0 +1,45 @@
+---
+# The role's two inputs, read with default([]) in tasks/main.yml and tasks/plan.yml (absent means none) and set outside
+# it. mainbus_generated_secrets is the shared declaration, in inventory/group_vars/hypervisor/generated_secrets.yml.
+# mainbus_typed_secrets is the environment's typed_secrets.yml
+# (https://docs.hardstaq.com/mainbus/environments.html). Both keep their mainbus_ names
+# because the preflight reads them too.
+#
+# Files that must be typed in on this provider, never generated, each with
+# why (the module's required_typed). A file in the environment's
+# typed_secrets.yml is never generated anyway; this makes a forgotten
+# declaration a refusal before anything is written, instead of a random key.
+# On hcloud the backup store is Hetzner Object Storage, which issues the key
+# (ADR-0038, "Storage and backups"): a generated one is refused by the store
+# (403 InvalidAccessKeyId). On libvirt the store is
+# Garage, which imports the generated key (backup_store_garage).
+# Loki's key logs-store too, on hcloud: the logs bucket is in the cluster's
+# project and the backup bucket in the backup project
+# (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets), and Hetzner issues S3 keys per
+# project, so it is never a copy of backup-store there. The copy stays for
+# Garage, where one key reaches both buckets.
+# On aws both are access keys of IAM users the bootstrap stack makes
+# (mainbus-<env>-backup-store, mainbus-<env>-logs-store; ADR-0046,
+# "Credentials"), created in the IAM console: AWS issues them, a generated
+# one is refused (403 InvalidAccessKeyId), and the preflight checks whose
+# each is (roles/aws_buckets, tasks/check.yml).
+generated_secrets_required_typed: >-
+  {{ ({'backup/backup-store.sops.yaml':
+        'on Hetzner Cloud the backup store is Hetzner Object Storage, which issues the key'
+        ~ ' (access-key-id, secret-access-key) in the console of the backup project; a generated one is'
+        ~ ' refused with 403 InvalidAccessKeyId.',
+      'monitoring/logs-store.sops.yaml':
+        'on Hetzner Cloud the logs bucket is in the cluster project, whose Object Storage issues'
+        ~ ' the key of Loki (access-key-id, secret-access-key); never a copy of backup-store, the key of'
+        ~ ' the backup project, which must not reach the logs bucket nor Loki the backups.'}
+     if mainbus_provider | default('') == 'hcloud' else {})
+     | combine({'backup/backup-store.sops.yaml':
+                  'on aws the backup store is S3, and its key (access-key-id, secret-access-key) the access key'
+                  ~ ' of the IAM user mainbus-' ~ mainbus_environment ~ '-backup-store, made in the IAM console'
+                  ~ ' (ADR-0046, "Credentials"); a generated one is refused with 403 InvalidAccessKeyId.',
+                'monitoring/logs-store.sops.yaml':
+                  'on aws the key of Loki (access-key-id, secret-access-key) is the access key of the IAM user'
+                  ~ ' mainbus-' ~ mainbus_environment ~ '-logs-store, made in the IAM console (ADR-0046,'
+                  ~ ' "Credentials"); never a copy of backup-store, which must not reach the logs bucket nor'
+                  ~ ' Loki the backups.'}
+               if mainbus_provider | default('') == 'aws' else {}) }}

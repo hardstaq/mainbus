@@ -1,0 +1,141 @@
+---
+# The judgements of node_evacuate, tested offline by
+# tests/node_evacuate/judgements.yml.
+
+# Everything the plan needs, in one read (tasks/main.yml):
+# kubectl get pods,replicasets,deployments,statefulsets,persistentvolumeclaims
+# --all-namespaces -o json. Each item carries its kind.
+node_evacuate_objects: "{{ (node_evacuate_read_cmd.stdout | default('{\"items\": []}', true) | from_json)['items'] }}"
+
+# One entry per workload with a running pod on the node, the first time it
+# is seen:
+#   kind, namespace, name   the workload (Deployment or StatefulSet), or the
+#                           pod's controller when it is neither
+#   action                  surge, restart, delete or skip
+#   reason                  why, for the log
+#   pods                    its pods on the node
+#   selector                its matchLabels as k=v,k=v (for delete)
+#
+# surge    Deployment, 1 replica, RollingUpdate whose maxUnavailable resolves
+#          to 0 for one replica (the default 25% does), no RWO volume:
+#          `rollout restart` starts the new pod first, on another node since
+#          this one is cordoned, and stops the old one once it is Ready. No
+#          downtime.
+# restart  Deployment, 1 replica, Recreate (Forgejo, Vaultwarden, wg-portal,
+#          Barman Cloud), or RollingUpdate that may stop the old pod first:
+#          `rollout restart` keeps the workload's own rule (Recreate never
+#          runs two). Downtime: its restart, measured.
+# delete   Deployment, 1 replica, RollingUpdate with an RWO volume: a surge
+#          would wait for a volume the old pod holds, so the old pod is
+#          deleted and its replacement waited for. StatefulSet, 1 replica:
+#          the pod is deleted and the controller starts it again, elsewhere
+#          (`rollout restart` would be reverted or repeated by an operator
+#          that owns the StatefulSet, as prometheus-operator does). Downtime:
+#          its restart, measured.
+# skip     More than one replica (the drain evicts within the PDB), paused,
+#          DaemonSet, Job, CloudNativePG, KubeVirt, a static pod, no
+#          controller (the drain refuses it), or a delete without matchLabels.
+node_evacuate_rwo_modes: [ReadWriteOnce, ReadWriteOncePod]
+node_evacuate_plan: >-
+  {%- set node = node_evacuate_node -%}
+  {%- set rs = {} -%}{%- set deploy = {} -%}{%- set sts = {} -%}{%- set pvc = {} -%}
+  {%- for o in node_evacuate_objects -%}
+  {%- set key = o.metadata.namespace | default('') ~ '/' ~ o.metadata.name -%}
+  {%- if o.kind == 'ReplicaSet' -%}{%- set _ = rs.update({key: o}) -%}
+  {%- elif o.kind == 'Deployment' -%}{%- set _ = deploy.update({key: o}) -%}
+  {%- elif o.kind == 'StatefulSet' -%}{%- set _ = sts.update({key: o}) -%}
+  {%- elif o.kind == 'PersistentVolumeClaim' -%}{%- set _ = pvc.update({key: o}) -%}
+  {%- endif -%}
+  {%- endfor -%}
+  {%- set plan = [] -%}{%- set seen = [] -%}
+  {%- for p in node_evacuate_objects
+        if p.kind == 'Pod' and p.spec.nodeName | default('') == node
+           and p.metadata.deletionTimestamp is not defined
+           and p.status.phase | default('') not in ['Succeeded', 'Failed'] -%}
+  {%- set ns = p.metadata.namespace -%}
+  {%- set owner = (p.metadata.ownerReferences | default([]) | selectattr('controller', 'defined')
+                   | selectattr('controller') | list + [{}]) | first -%}
+  {%- set w = {'kind': owner.kind | default('none'), 'name': owner.name | default(p.metadata.name), 'obj': none} -%}
+  {%- if owner.kind | default('') == 'ReplicaSet' and (ns ~ '/' ~ owner.name) in rs -%}
+  {%- set rowner = (rs[ns ~ '/' ~ owner.name].metadata.ownerReferences | default([])
+                    | selectattr('kind', 'equalto', 'Deployment') | list + [{}]) | first -%}
+  {%- if rowner.name is defined and (ns ~ '/' ~ rowner.name) in deploy -%}
+  {%- set _ = w.update({'kind': 'Deployment', 'name': rowner.name, 'obj': deploy[ns ~ '/' ~ rowner.name]}) -%}
+  {%- endif -%}
+  {%- elif owner.kind | default('') == 'StatefulSet' and (ns ~ '/' ~ owner.name) in sts -%}
+  {%- set _ = w.update({'obj': sts[ns ~ '/' ~ owner.name]}) -%}
+  {%- endif -%}
+  {%- set id = w.kind ~ '/' ~ ns ~ '/' ~ w.name -%}
+  {%- if id in seen -%}
+  {%- for e in plan if e.kind ~ '/' ~ e.namespace ~ '/' ~ e.name == id -%}
+  {%- set _ = e.pods.append(p.metadata.name) -%}
+  {%- endfor -%}
+  {%- else -%}
+  {%- set _ = seen.append(id) -%}
+  {%- set e = {'kind': w.kind, 'namespace': ns, 'name': w.name, 'pods': [p.metadata.name], 'selector': '',
+               'action': 'skip', 'reason': ''} -%}
+  {%- if w.obj is none -%}
+  {%- set _ = e.update({'reason': 'no controller, the drain refuses it' if w.kind == 'none'
+                                  else w.kind ~ ', left to the drain'}) -%}
+  {%- else -%}
+  {%- set o = w.obj -%}
+  {%- set replicas = o.spec.replicas | default(1) | int -%}
+  {%- set labels = o.spec.selector.matchLabels | default({}) -%}
+  {%- set sel = [] -%}{%- for k, v in labels.items() | sort -%}{%- set _ = sel.append(k ~ '=' ~ v) -%}{%- endfor -%}
+  {%- set _ = e.update({'selector': sel | join(',')}) -%}
+  {%- set claims = p.spec.volumes | default([]) | selectattr('persistentVolumeClaim', 'defined')
+                   | map(attribute='persistentVolumeClaim.claimName') | list -%}
+  {%- set ns_ = namespace(rwo=false) -%}
+  {%- for c in claims -%}
+  {%- set modes = pvc[ns ~ '/' ~ c].spec.accessModes | default(['ReadWriteOnce']) if (ns ~ '/' ~ c) in pvc
+                  else ['ReadWriteOnce'] -%}
+  {%- if modes | intersect(node_evacuate_rwo_modes) | length > 0 -%}{%- set ns_.rwo = true -%}{%- endif -%}
+  {%- endfor -%}
+  {%- if replicas != 1 -%}
+  {%- set _ = e.update({'reason': replicas ~ ' replicas, the drain evicts them within the PodDisruptionBudget'}) -%}
+  {%- elif o.spec.paused | default(false) -%}
+  {%- set _ = e.update({'reason': 'paused'}) -%}
+  {%- elif w.kind == 'StatefulSet' -%}
+  {%- set _ = e.update({'action': 'delete', 'reason': '1 replica, StatefulSet'}) -%}
+  {%- else -%}
+  {%- set strategy = o.spec.strategy.type | default('RollingUpdate') -%}
+  {%- set mu = (o.spec.strategy.rollingUpdate | default({}, true)).maxUnavailable | default('25%') | string -%}
+  {%- set mu_one = (1 if mu[:-1] | int >= 100 else 0) if mu.endswith('%') else mu | int -%}
+  {%- if strategy == 'Recreate' -%}
+  {%- set _ = e.update({'action': 'restart', 'reason': '1 replica, Recreate'}) -%}
+  {%- elif ns_.rwo -%}
+  {%- set _ = e.update({'action': 'delete', 'reason': '1 replica, RollingUpdate on an RWO volume'}) -%}
+  {%- elif mu_one == 0 -%}
+  {%- set _ = e.update({'action': 'surge', 'reason': '1 replica, RollingUpdate with surge'}) -%}
+  {%- else -%}
+  {%- set _ = e.update({'action': 'restart', 'reason': '1 replica, RollingUpdate with maxUnavailable ' ~ mu}) -%}
+  {%- endif -%}
+  {%- endif -%}
+  {%- if e.action == 'delete' and e.selector == '' -%}
+  {%- set _ = e.update({'action': 'skip', 'reason': e.reason ~ ' without matchLabels, left to the drain'}) -%}
+  {%- endif -%}
+  {%- endif -%}
+  {%- set _ = plan.append(e) -%}
+  {%- endif -%}
+  {%- endfor -%}
+  {{ plan }}
+
+# What moves, in order: every surge first (no downtime), then the restarts
+# and deletes, which cost their restart each.
+node_evacuate_moves: >-
+  {{ node_evacuate_plan | selectattr('action', 'equalto', 'surge') | list
+     + node_evacuate_plan | selectattr('action', 'in', ['restart', 'delete']) | list }}
+
+# For a delete: the workload's pods (node_evacuate_pods_cmd, kubectl get pods
+# -l <selector> -o json) have as many Ready pods on other nodes, not being
+# deleted, as the workload has replicas (always 1 here).
+node_evacuate_ready_elsewhere: >-
+  {%- set ready = namespace(n=0) -%}
+  {%- for p in (node_evacuate_pods_cmd.stdout | default('{"items": []}', true) | from_json)['items']
+        if p.spec.nodeName | default('') not in ['', node_evacuate_node]
+           and p.metadata.deletionTimestamp is not defined
+           and p.status.conditions | default([]) | selectattr('type', 'equalto', 'Ready')
+               | selectattr('status', 'equalto', 'True') | list | length > 0 -%}
+  {%- set ready.n = ready.n + 1 -%}
+  {%- endfor -%}
+  {{ ready.n >= 1 }}

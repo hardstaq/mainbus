@@ -1,0 +1,62 @@
+---
+# Judgements on what tasks/owner.yml, tasks/network.yml and tasks/pending.yml
+# read with virsh.
+
+# The existing definition's uuid and mac, kept when the template is defined
+# again: libvirt refuses net-define of a network that exists under another
+# uuid, and gives a definition without mac a new one.
+libvirt_network_uuid: >-
+  {{ (libvirt_network_existing.stdout | regex_search('<uuid>([^<]+)</uuid>', '\1') or ['']) | first }}
+libvirt_network_mac: >-
+  {{ (libvirt_network_existing.stdout | regex_search("<mac address='([^']+)'", '\1') or ['']) | first }}
+
+# Whose network it is (tasks/owner.yml reads the persistent definition): the
+# environment its MainBus metadata names (network.xml.j2), '' when it
+# carries none.
+libvirt_network_xml: "{{ libvirt_network_existing.stdout | default('') }}"
+libvirt_network_tagged: "{{ libvirt_network_xml is search(mainbus_vm_namespace | regex_escape) }}"
+libvirt_network_owner: >-
+  {{ ((libvirt_network_xml | regex_search('<mainbus:environment>\s*([^<]*?)\s*</mainbus:environment>', '\1')
+       or ['']) | first) if libvirt_network_tagged | bool else '' }}
+# The migration of a network defined before the metadata existed (local's,
+# until its first `up` with it): no MainBus metadata, but this
+# environment's domain and bridge, which no other environment may share
+# (mainbus test and the preflight check it, mainbus_env_cross_problems). It is
+# taken as this environment's, and the next define writes the metadata.
+libvirt_network_legacy: >-
+  {{ libvirt_network_xml | length > 0 and not libvirt_network_tagged | bool
+     and libvirt_network_xml is search("<domain name=['\"]" ~ (mainbus_network.domain | regex_escape) ~ "['\"]")
+     and libvirt_network_xml is search("<bridge name=['\"]" ~ (mainbus_network.bridge | regex_escape) ~ "['\"]") }}
+# Why the network is not this environment's, '' when it is or does not
+# exist: define (up), restart (up, start) and remove (purge) refuse it.
+libvirt_network_foreign: >-
+  {{ '' if libvirt_network_xml | length == 0 or libvirt_network_owner == mainbus_environment
+           or libvirt_network_legacy | bool
+     else 'The libvirt network ' ~ mainbus_network.name ~ ' at ' ~ mainbus_libvirt_uri ~ ' is '
+          ~ ('environment ' ~ libvirt_network_owner ~ "'s (its MainBus metadata)" if libvirt_network_owner
+             else 'not ' ~ mainbus_environment ~ "'s: it carries no MainBus metadata, and its domain and bridge"
+                  ~ ' are not ' ~ mainbus_network.domain ~ ' and ' ~ mainbus_network.bridge
+                  ~ ', as on a network MainBus defined for it before the metadata existed')
+          ~ '. ' ~ mainbus_environment ~ ' does not define, restart or remove it: give it a network of its own'
+          ~ ' (libvirt.network.name and .bridge in ' ~ mainbus_env_file ~ '). Nothing was changed.' }}
+
+libvirt_network_active: "{{ libvirt_network_info.stdout is search('(?m)^Active:\\s+yes$') }}"
+libvirt_network_autostart: "{{ libvirt_network_info.stdout is search('(?m)^Autostart:\\s+yes$') }}"
+# A definition replaced while the network ran reaches it only at its next
+# start: until then the running definition differs from the persistent one
+# (tasks/owner.yml read it just before). connections='N' (the attached
+# interfaces) is only in the running one. The metadata is left out: it
+# changes neither dnsmasq nor the bridge, so a network that only gained it
+# (local's first `up` with it) needs no restart.
+libvirt_network_pending: >-
+  {{ libvirt_network_active
+     and (libvirt_network_live.stdout | regex_replace(" connections='[0-9]+'", '')
+          | regex_replace(libvirt_network_metadata_re, ''))
+         != (libvirt_network_existing.stdout | regex_replace(libvirt_network_metadata_re, '')) }}
+libvirt_network_metadata_re: '(?s)\n?[ \t]*<metadata>.*?</metadata>'
+# The environment's domains that are not shut off, so have an interface on
+# the network. A domain that is gone has none.
+libvirt_network_attached: >-
+  {{ libvirt_network_domstate.results | default([])
+     | selectattr('rc', 'eq', 0) | rejectattr('stdout', 'eq', 'shut off')
+     | map(attribute='item') | list }}

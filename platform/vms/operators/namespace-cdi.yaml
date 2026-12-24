@@ -1,0 +1,16 @@
+---
+# KubeVirt (CDI, the Containerized Data Importer): cdi-operator and what it
+# installs (apiserver, controller, uploadproxy). Moved here from the
+# release's cdi-operator.yaml with its label (cdi/ deletes it there). Import pods run in the DataVolume's own namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cdi
+  labels:
+    cdi.kubevirt.io: ""
+  annotations:
+    # Turning CDI off is a procedure (platform/vms/README.md, "Turning the
+    # VM component on and off", run by mainbus up): the CDI
+    # resource first, while the operator is still there to uninstall. Flux
+    # never prunes it.
+    kustomize.toolkit.fluxcd.io/prune: disabled

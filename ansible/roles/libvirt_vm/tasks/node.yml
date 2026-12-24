@@ -1,0 +1,72 @@
+---
+- name: Refuse names outside the environment prefix ({{ libvirt_vm_node }})
+  ansible.builtin.assert:
+    that: libvirt_vm_node.startswith(mainbus_vm_prefix)
+    fail_msg: "{{ libvirt_vm_node }} does not start with {{ mainbus_vm_prefix }}; refusing to manage it."
+    quiet: true
+
+# Only for a domain still to be defined: an existing one keeps the disks it
+# was defined with (a node created before the images disk existed gets one
+# through `mainbus rebuild`, https://docs.hardstaq.com/mainbus/maintenance.html). The names are
+# mainbus_node_volume_kinds'.
+- name: Create the volumes of {{ libvirt_vm_node }}
+  ansible.builtin.include_tasks: volume.yml
+  loop:
+    - name: "{{ libvirt_vm_node }}-root.qcow2"
+      size: "{{ mainbus_node_root_disk_gib }}G"
+      backing: "{{ mainbus_base_volume }}"
+    - name: "{{ libvirt_vm_node }}-data.qcow2"
+      size: "{{ mainbus_node_data_disk_gib }}G"
+      backing: ""
+    - name: "{{ libvirt_vm_node }}-images.qcow2"
+      size: "{{ mainbus_node_images_disk_gib }}G"
+      backing: ""
+  loop_control:
+    loop_var: libvirt_vm_volume
+  when: libvirt_vm_node not in libvirt_vm_existing.list_vms
+
+# Rendered first, then embedded in the domain XML, rather than a template
+# lookup nested inside another template. The script is first_boot's, shared
+# with Hetzner Cloud (hcloud_nodes). The fw_cfg entry carries a small
+# wrapper with the script in base64, never the script itself: libvirt passes
+# the entry to QEMU as -fw_cfg name=...,string=<text> XML-escaped and with
+# commas unescaped, which mangles quotes, ampersands and angle brackets and
+# cuts the text at the first comma (domain.xml.j2).
+- name: Render the first-boot script for {{ libvirt_vm_node }}
+  ansible.builtin.include_role:
+    name: first_boot
+  vars:
+    first_boot_node: "{{ libvirt_vm_node }}"
+
+- name: Take the first-boot script for {{ libvirt_vm_node }}
+  ansible.builtin.set_fact:
+    libvirt_vm_combustion_payload: "{{ first_boot_script }}"
+
+- name: Wrap the first-boot script for fw_cfg ({{ libvirt_vm_node }})
+  ansible.builtin.set_fact:
+    libvirt_vm_combustion: "{{ lookup('ansible.builtin.template', 'combustion-fwcfg.sh.j2') }}"
+
+- name: Define {{ libvirt_vm_node }}
+  community.libvirt.virt:
+    uri: "{{ mainbus_libvirt_uri }}"
+    command: define
+    xml: "{{ lookup('ansible.builtin.template', 'domain.xml.j2') }}"
+  when: libvirt_vm_node not in libvirt_vm_existing.list_vms
+
+# A new VM has a new host key: forget only its own, so the first connection
+# records the fresh one (StrictHostKeyChecking=accept-new) and the other
+# nodes keep theirs. Deleting the whole file made a `mainbus rebuild` drop every
+# other node's pinned key. Not a handler: a handler runs
+# once, after the loop over nodes, with no node of its own.
+- name: Forget the old host key of {{ libvirt_vm_node }}
+  ansible.builtin.known_hosts:
+    path: "{{ mainbus_known_hosts }}"
+    name: "{{ hostvars[libvirt_vm_node].ansible_host }}"
+    state: absent
+  when: libvirt_vm_node not in libvirt_vm_existing.list_vms
+
+- name: Start {{ libvirt_vm_node }}
+  community.libvirt.virt:
+    uri: "{{ mainbus_libvirt_uri }}"
+    name: "{{ libvirt_vm_node }}"
+    state: running

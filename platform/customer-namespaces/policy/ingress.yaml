@@ -1,0 +1,90 @@
+---
+# A customer application's Ingress (ADR-0026, "Customers' own applications";
+# ../README.md "Ingresses"):
+# - entrypoints: none named (public and from the VPN, Traefik's default
+#   websecure and vpn), or websecure, vpn, or both. Never web (plain HTTP,
+#   which only redirects) or any other entrypoint;
+# - every rule names a host, and there is no default backend: Traefik ranks
+#   routers by rule length, so a rule without a host and a long path would
+#   win over a platform router for that path on every host;
+# - no platform hostname (https://docs.hardstaq.com/mainbus/naming.html) or the Kubernetes API's name, in
+#   a rule or in tls, and no wildcard that covers one: a customer Ingress for
+#   auth.<domain> would capture authentik;
+# - a rule for a name under int.<domain> (VPN-only applications; ADR-0026,
+# Corrections) is on exactly the vpn
+#   entrypoint: CoreDNS answers those names with traefik-vpn's address, and
+#   such a router must not be public too. The other way round is not
+#   required: a VPN-only application may use the customer's own domain and
+#   DNS.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-ingress
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [networking.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [ingresses]
+  variables:
+    # mainbus_hostnames under the domain (Flux variables <key>_host), and
+    # api.<domain>, and ssh.git.<domain>, kept back for Git over SSH should
+    # it return. mainbus test checks every hostname
+    # is here.
+    - name: platform
+      expression: >-
+        ['${authentik_host}', '${forgejo_host}', '${headlamp_host}',
+         '${monitoring_metrics_host}', '${vaultwarden_host}', '${wg_portal_host}',
+         '${mainbus_ui_host}', 'api.${mainbus_domain}', 'ssh.git.${mainbus_domain}']
+    # The reserved subzone for VPN-only names (https://docs.hardstaq.com/mainbus/naming.html).
+    - name: internal
+      expression: "'int.${mainbus_domain}'"
+    - name: entrypoints
+      expression: >-
+        has(object.metadata.annotations)
+        && 'traefik.ingress.kubernetes.io/router.entrypoints' in object.metadata.annotations
+        ? object.metadata.annotations['traefik.ingress.kubernetes.io/router.entrypoints'] : ''
+  validations:
+    - expression: >-
+        !has(object.metadata.annotations)
+        || !('traefik.ingress.kubernetes.io/router.entrypoints' in object.metadata.annotations)
+        || object.metadata.annotations['traefik.ingress.kubernetes.io/router.entrypoints']
+           in ['websecure', 'vpn', 'websecure,vpn', 'vpn,websecure']
+      message: >-
+        traefik.ingress.kubernetes.io/router.entrypoints is websecure (public),
+        vpn (VPN only) or websecure,vpn; without it the Ingress is both.
+    - expression: "!has(object.spec.defaultBackend)"
+      message: A customer Ingress has no default backend; every rule names its host.
+    - expression: >-
+        has(object.spec.rules) && object.spec.rules.all(r, has(r.host))
+      message: Every rule of a customer Ingress names its host.
+    - expression: >-
+        !has(object.spec.rules) || object.spec.rules.all(r, !has(r.host)
+          || !variables.platform.exists(p, p == r.host || (r.host.startsWith('*.') && p.endsWith(r.host.substring(1)))))
+      message: A platform hostname (or a wildcard covering one) is not available to customer Ingresses.
+    - expression: >-
+        !has(object.spec.tls) || object.spec.tls.all(t, !has(t.hosts)
+          || t.hosts.all(h, !variables.platform.exists(p,
+               p == h || (h.startsWith('*.') && p.endsWith(h.substring(1))))))
+      message: A platform hostname (or a wildcard covering one) is not available to customer Ingresses.
+    - expression: >-
+        variables.entrypoints == 'vpn'
+        || !has(object.spec.rules) || !object.spec.rules.exists(r, has(r.host)
+             && (r.host == variables.internal || r.host.endsWith('.' + variables.internal)))
+      message: >-
+        A name under int.${mainbus_domain} is VPN-only: its Ingress names
+        exactly the vpn entrypoint (traefik.ingress.kubernetes.io/router.entrypoints: vpn).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-ingress
+spec:
+  policyName: mainbus-customer-ingress
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer

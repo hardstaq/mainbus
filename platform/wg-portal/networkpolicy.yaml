@@ -1,0 +1,114 @@
+---
+# wg-portal's pod (README.md, "How it works"). In: WireGuard from anywhere, the
+# metrics port from any source (Alloy, below), the UI and API only from
+# Traefik. Out: what wg-portal and the VPN clients
+# behind it (masqueraded to this pod's address) may reach: CoreDNS, the VPN
+# resolver (platform/vpn-dns), Traefik
+# (its vpn entrypoint: the platform's tools and authentik's OIDC endpoints),
+# the platform database and the Mail Relay. The pod's firewall (deployment.yaml) already
+# limits clients to DNS and 443 in the service range, and 80 at traefik-vpn;
+# this limits the pods behind it. Replies to WireGuard clients are part of the connection they
+# opened and need no egress rule.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-wg-portal-isolation
+  namespace: mainbus-vpn
+  labels:
+    app.kubernetes.io/name: wg-portal
+    app.kubernetes.io/part-of: vpn
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: wg-portal
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - protocol: UDP
+          port: 51820
+    # The metrics port, from any source, because Alloy scrapes from the
+    # nodes' host network, whose addresses are per environment (as for the
+    # VPN resolver and the UI). It lists the peers by display name and owner's
+    # e-mail address, so the PodMonitor drops those labels before storing
+    # (monitoring/podmonitor.yaml) and the pod's firewall drops the port from
+    # the VPN's own interface (deployment.yaml, init container firewall).
+    # Customer namespaces cannot reach it (the network boundary,
+    # platform/customer-namespaces).
+    - ports:
+        - protocol: TCP
+          port: 8787
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rke2-traefik
+      ports:
+        - protocol: TCP
+          port: 8888
+  egress:
+    # RKE2's CoreDNS, for wg-portal's own lookups, and for the clients of
+    # peers created before the VPN resolver, whose files still name .10 of
+    # ${service_cidr} (platform/vpn-dns/README.md, "Existing peers").
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The VPN resolver (${vpn_dns_ip}, platform/vpn-dns): the clients' DNS.
+    # Its pods' port, 1053: the policy sees it after kube-proxy.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-vpn-dns
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vpn-dns
+      ports:
+        - protocol: UDP
+          port: 1053
+        - protocol: TCP
+          port: 1053
+    # Traefik, through traefik-vpn (${traefik_vpn_ip}): the clients' HTTPS, their
+    # HTTP (redirected to HTTPS) and wg-portal's own calls to authentik. Any port
+    # of Traefik's pods: the policy sees the pod's port after kube-proxy,
+    # and Traefik admits from here its vpn entrypoint and web, which is open
+    # to everyone and only redirects (platform/traefik/networkpolicy.yaml).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rke2-traefik
+    # The platform database's instances (platform-rw follows the primary).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-db
+          podSelector:
+            matchLabels:
+              cnpg.io/cluster: platform
+      ports:
+        - protocol: TCP
+          port: 5432
+    # The Mail Relay (platform/mail-relay): peers' configurations by mail.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-mail-relay
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mail
+              app.kubernetes.io/instance: mail-relay
+      ports:
+        - protocol: TCP
+          port: 587

@@ -1,0 +1,29 @@
+---
+# The customer repository's GitRepository and the Flux Kustomization that
+# applies it as the restricted identity customer-objects
+# (platform/customer-namespaces/sync). After the policies (nothing of the
+# customer's is applied before Kubernetes can judge it), the repository and
+# the account. No wait: a broken customer repository shows on the inner
+# Kustomization customer-objects, not here.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: customer-objects-sync
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: customer-policy
+    - name: forgejo-customer-objects
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/customer-namespaces/sync
+  prune: true
+  timeout: 2m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

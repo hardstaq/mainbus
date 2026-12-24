@@ -1,0 +1,10 @@
+{
+  "name": "mainbus-branding",
+  "version": "1.0.0",
+  "description": "MainBus branding for Headlamp: the logo in the top bar",
+  "main": "main.js",
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@kinvolk/headlamp-plugin": "^0.14.0"
+  }
+}

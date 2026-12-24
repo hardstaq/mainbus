@@ -1,0 +1,47 @@
+---
+# `mainbus rebuild` (https://docs.hardstaq.com/mainbus/maintenance.html#rebuild-a-node).
+
+# The node to rebuild: bin/mainbus passes -e mainbus_rebuild_node=<name>.
+node_rebuild_node: "{{ mainbus_rebuild_node | default('') }}"
+
+# Every call to the cluster: the pinned kubectl with the environment's admin
+# kubeconfig, through the VIP, from the workstation. Never SSH to a node.
+node_rebuild_kubectl: "{{ mainbus_bin_dir }}/kubectl --kubeconfig {{ mainbus_kubeconfig }}"
+node_rebuild_lh: "{{ node_rebuild_kubectl }} -n longhorn-system"
+node_rebuild_virsh: virsh --connect {{ mainbus_libvirt_uri }}
+
+# On Hetzner Cloud (tasks/hcloud.yml): the API every module is given, so an
+# HCLOUD_ENDPOINT in the operator's shell never redirects the token (https
+# only; http only to the tests' stub on loopback); and how long the run
+# waits for another server's keepalived to take the VPN Floating IP once the
+# node's server is off (6 times 10 seconds, a minute) before it assigns the
+# address itself.
+node_rebuild_hcloud_endpoint: "{{ mainbus_hcloud_api_endpoint }}"
+node_rebuild_vpn_retries: 6
+node_rebuild_vpn_delay: 10
+
+# etcdctl inside the peer's etcd static pod, with the client certificate
+# RKE2 mounts there (the same as node_maintenance's files/etcd-state.sh).
+node_rebuild_etcd_tls: /var/lib/rancher/rke2/server/tls/etcd
+node_rebuild_etcdctl: >-
+  {{ node_rebuild_kubectl }} -n kube-system exec etcd-{{ node_rebuild_through | default(node_rebuild_peer) }} -- etcdctl
+  --cert {{ node_rebuild_etcd_tls }}/server-client.crt --key {{ node_rebuild_etcd_tls }}/server-client.key
+  --cacert {{ node_rebuild_etcd_tls }}/server-ca.crt
+
+# Is Longhorn installed (set by tasks/read.yml from its CRD). Not an input: the false here only covers the time
+# before read.yml runs.
+node_rebuild_longhorn: false
+
+# kubectl drain --timeout, as for maintain: PodDisruptionBudgets are
+# respected; past it the run stops with the node cordoned.
+node_rebuild_drain_timeout: 900s
+# Seconds between polls, and how many polls, for: Longhorn holding every
+# volume elsewhere; Longhorn letting go of the old node; the new node back
+# (Ready, etcd, Longhorn).
+node_rebuild_poll_delay: 10
+node_rebuild_longhorn_retries: 180
+node_rebuild_release_retries: 60
+node_rebuild_back_retries: 180
+# Reads through the VIP are retried: it moves when the node that held it
+# goes down.
+node_rebuild_read_retries: 6

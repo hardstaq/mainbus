@@ -1,0 +1,4 @@
+---
+# The workstation runs Ansible itself: no SSH, the controller's Python.
+ansible_connection: local
+ansible_python_interpreter: "{{ ansible_playbook_python }}"

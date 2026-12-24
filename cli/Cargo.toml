@@ -1,0 +1,35 @@
+# The mainbus CLI (ADR-0043): MainBus's only
+# entry point, every command with its flags. Its own package and workspace, apart from rust/:
+# no crate at all, where rust/ builds ureq, rustls and ring, and outside the
+# image (Dockerfile, .dockerignore), whose digest it must not change. Built
+# by the pinned toolchain only (bin/mainbus, mainbus rust-lint, rust-test, cli-install).
+# Cargo.lock is committed and every cargo call is --locked.
+[package]
+name = "mainbus-cli"
+version = "0.1.0"
+edition = "2024"
+# The oldest Rust that builds the CLI, on purpose below the release's pin
+# (rust/ follows the pin): bin/mainbus builds the CLI with the Rust already
+# linked in ~/.cache/mainbus/bin/<release>, and installs the pin only when
+# there is none. A pin raised within a release reaches a workstation through
+# `bin/mainbus tools`, which needs this CLI built with the old one first.
+rust-version = "1.99"
+license = "AGPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "mainbus"
+path = "src/main.rs"
+
+[workspace]
+
+# None, on purpose: the standard library is enough (ADR-0043).
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

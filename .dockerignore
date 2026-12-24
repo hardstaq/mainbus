@@ -1,0 +1,7 @@
+# Only what the image builds from (Dockerfile): the Cargo package, without
+# its build output.
+*
+!rust/Cargo.toml
+!rust/Cargo.lock
+!rust/src
+!rust/static

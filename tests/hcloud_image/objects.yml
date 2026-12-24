@@ -1,0 +1,20 @@
+---
+# What the stub holds now, as `objects` ({kind: [objects as the API shows
+# them]}), its servers' boots as `boots`, and the snapshots as `snapshots`.
+- name: Read what the stub holds
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/objects"
+    return_content: true
+  register: objects_read
+
+- name: Read the stub's boots
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/boots"
+    return_content: true
+  register: boots_read
+
+- name: What the stub holds
+  ansible.builtin.set_fact:
+    objects: "{{ objects_read.json }}"
+    boots: "{{ boots_read.json.boots }}"
+    snapshots: "{{ objects_read.json.images | selectattr('type', 'eq', 'snapshot') | list }}"

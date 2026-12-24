@@ -1,0 +1,103 @@
+---
+# mainbus purge, after down's servers and Volumes: mainbus reserve's own absent
+# (the Load Balancer, the VPN Floating IP unassigned first, the nodes'
+# Primary IPs, the Firewall, the placement group, the Network, the SSH key,
+# provider.yml; roles/hcloud_reserve/tasks/absent.yml), then any address
+# still labelled for the environment, each unassigned before its delete,
+# then the snapshot. Listed once more at the end: an address still there
+# fails the run (ADR-0038: hetzner.hcloud.floating_ip without force only
+# warns on an assigned one, and Hetzner refuses to delete an assigned address).
+- name: Delete mainbus reserve's objects and provider.yml
+  ansible.builtin.include_role:
+    name: hcloud_reserve
+  vars:
+    hcloud_reserve_state: absent
+    hcloud_reserve_endpoint: "{{ hcloud_teardown_endpoint }}"
+
+- name: List the environment's Primary IPs
+  hetzner.hcloud.primary_ip_info:
+    label_selector: "{{ hcloud_teardown_selector }}"
+  register: hcloud_teardown_primary_ip_info
+
+- name: List the environment's Floating IPs
+  hetzner.hcloud.floating_ip_info:
+    label_selector: "{{ hcloud_teardown_selector }}"
+  register: hcloud_teardown_floating_ip_info
+
+# Those mainbus reserve does not name: a node taken out of the inventory
+# leaves its Primary IP behind.
+# auto_delete as it is: the module's default would change it.
+- name: Lift the other Primary IPs' protection
+  hetzner.hcloud.primary_ip:
+    id: "{{ item.id }}"
+    auto_delete: "{{ item.auto_delete }}"
+    delete_protection: false
+  loop: "{{ hcloud_teardown_left_primary_ips | selectattr('delete_protection') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# The module unassigns an assigned one before its delete.
+- name: Delete the other Primary IPs, unassigned first
+  hetzner.hcloud.primary_ip:
+    id: "{{ item.id }}"
+    state: absent
+  loop: "{{ hcloud_teardown_left_primary_ips }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# The holder as it is: without server the module would unassign it here.
+- name: Lift the other Floating IPs' protection
+  hetzner.hcloud.floating_ip:
+    id: "{{ item.id }}"
+    server: "{{ item.server | default(omit, true) }}"
+    delete_protection: false
+  loop: "{{ hcloud_teardown_left_floating_ips | selectattr('delete_protection') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# force: unassign, then delete; without it the module only warns on an
+# assigned address and deletes nothing.
+- name: Delete the other Floating IPs, unassigned first
+  hetzner.hcloud.floating_ip:
+    id: "{{ item.id }}"
+    force: true
+    state: absent
+  loop: "{{ hcloud_teardown_left_floating_ips }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# Last of the deletes: a refusal of mainbus reserve's guard above (an object
+# named like ours without the label) keeps the node image, which takes a
+# mainbus node-image to make again.
+- name: Delete the environment's snapshots, their protection lifted first
+  mainbus_hcloud_snapshot:
+    id: "{{ item.id }}"
+    env: "{{ hcloud_teardown_env }}"
+    api_endpoint: "{{ hcloud_teardown_endpoint }}"
+  loop: "{{ hcloud_teardown_target_snapshots }}"
+  loop_control:
+    label: "{{ item.id }} {{ item.description | default('') }}"
+
+- name: List the environment's Primary IPs again
+  hetzner.hcloud.primary_ip_info:
+    label_selector: "{{ hcloud_teardown_selector }}"
+  register: hcloud_teardown_primary_ip_info
+
+- name: List the environment's Floating IPs again
+  hetzner.hcloud.floating_ip_info:
+    label_selector: "{{ hcloud_teardown_selector }}"
+  register: hcloud_teardown_floating_ip_info
+
+- name: List the environment's Load Balancers
+  hetzner.hcloud.load_balancer_info:
+    label_selector: "{{ hcloud_teardown_selector }}"
+  register: hcloud_teardown_load_balancer_info
+
+- name: Stop when an address of the environment is left
+  ansible.builtin.assert:
+    that: hcloud_teardown_left_addresses | length == 0
+    fail_msg: >-
+      mainbus purge left addresses of environment {{ hcloud_teardown_env }}, which Hetzner keeps billing:
+      {{ hcloud_teardown_left_addresses | join(', ') }}. Run mainbus purge again; if they stay, delete them in
+      the console (an assigned one is unassigned first).
+    quiet: true

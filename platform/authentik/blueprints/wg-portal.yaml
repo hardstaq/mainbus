@@ -1,0 +1,130 @@
+---
+# The VPN portal, wg-portal (ADR-0026, platform/wg-portal), signs in through
+# authentik over OIDC. A confidential client: wg-portal's server exchanges the
+# code with its client secret (and PKCE). The client side is
+# platform/wg-portal/config.yaml (auth.oidc, provider mainbus).
+#
+# Who may sign in: the customer's people (mainbus-vpn-users) and the
+# administrators, members of mainbus-admins (the operator) and customer-admins
+# (ADR-0024's customer admins). ADR-0026: users are born from a sign-in through
+# authentik. An administrator creates the person in authentik, puts them in
+# mainbus-vpn-users and signs in to this portal once as that person, with the
+# initial password: that creates the person's wg-portal user from the sign-in
+# (source oauth, no local password), and the administrator then adds the peers.
+# A person who signs in later sees and downloads their own configuration; they
+# do not provision peers (wg-portal's self_provisioning_allowed is false), and
+# administrators manage the peers. Checked here, before authentik issues a
+# token. wg-portal checks again (allowed_user_groups, the same three groups,
+# which the leavers job, platform/vpn-leavers, also holds equal), reading the
+# groups claim: mainbus-admins reaches it only for the operator (claims.yaml).
+# The policy looks the groups up by name; customer-admins is declared by
+# customer-admins.yaml. No user is created here.
+#
+# ${mainbus_domain} is substituted by Flux from the ConfigMap
+# mainbus-environment. The client secret comes from the worker's environment
+# (MAINBUS_WG_PORTAL_CLIENT_SECRET, Secret authentik-client-wg-portal); if it
+# is missing the blueprint fails as a whole and nothing is changed.
+version: 1
+metadata:
+  name: MainBus - wg-portal
+  labels:
+    blueprints.goauthentik.io/description: >-
+      OIDC provider, application and access policy for the VPN portal
+      (wg-portal). Managed in Git (platform/authentik/blueprints); changes
+      made in the UI are reverted.
+entries:
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: Default - Provider authorization flow (implicit consent)
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: Default - Provider invalidation flow
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: System - OAuth2 Provider - Scopes
+      required: true
+  - model: authentik_blueprints.metaapplyblueprint
+    attrs:
+      identifiers:
+        name: MainBus - Claims
+      required: true
+
+  - model: authentik_providers_oauth2.oauth2provider
+    id: wg-portal-provider
+    state: present
+    identifiers:
+      name: wg-portal
+    attrs:
+      # A first-party platform tool: no consent screen.
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      client_type: confidential
+      client_id: wg-portal
+      client_secret: !Env MAINBUS_WG_PORTAL_CLIENT_SECRET
+      grant_types:
+        - authorization_code
+      redirect_uris:
+        # wg-portal v2.3.1: <external_url>/api/v0/auth/login/<provider_name>/callback
+        # (https://github.com/h44z/wg-portal/blob/master/docs/documentation/usage/authentication.md); the provider
+        # is named mainbus in config.yaml. make test checks both agree.
+        - matching_mode: strict
+          url: https://${wg_portal_host}/api/v0/auth/login/mainbus/callback
+      sub_mode: hashed_user_id
+      issuer_mode: per_provider
+      include_claims_in_id_token: true
+      signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+      # openid, email, profile; profile carries the groups claim wg-portal
+      # reads for access and its admin flag.
+      property_mappings:
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-openid]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-email]]
+        # MainBus's profile scope (claims.yaml): the groups claim carries
+        # privileged mainbus-* groups only for the operator (ADR-0024).
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "MainBus: OpenID 'profile'"]]
+
+  - model: authentik_core.application
+    id: wg-portal-application
+    state: present
+    identifiers:
+      slug: wg-portal
+    attrs:
+      name: VPN
+      group: Tools
+      meta_icon: fa://fa-network-wired
+      provider: !KeyOf wg-portal-provider
+      meta_launch_url: https://${wg_portal_host}/
+      meta_description: Your VPN devices (WireGuard peers) to view and download. Your administrator adds devices.
+      policy_engine_mode: any
+
+  # The access policy: an expression on group names, true for members of any
+  # of the three groups and for nobody else. mainbus-vpn-users has to be in it:
+  # a person's first sign-in, by an administrator as that person, is what
+  # creates their wg-portal user without a local password (platform/wg-portal/
+  # README.md, "A peer for a new user"). bin/mainbus test requires exactly
+  # these three.
+  - model: authentik_policies_expression.expressionpolicy
+    id: wg-portal-access
+    state: present
+    identifiers:
+      name: mainbus-wg-portal-access
+    attrs:
+      expression: |
+        return any(
+            ak_is_group_member(request.user, name=group)
+            for group in ("mainbus-vpn-users", "mainbus-admins", "customer-admins")
+        )
+  - model: authentik_policies.policybinding
+    state: present
+    identifiers:
+      policy: !KeyOf wg-portal-access
+      target: !KeyOf wg-portal-application
+      order: 0
+    attrs:
+      enabled: true
+      negate: false
+      timeout: 30

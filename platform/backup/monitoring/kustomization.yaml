@@ -1,0 +1,9 @@
+---
+# Alloy scrapes the backup gateway (README.md, "Metrics"). Its own Flux
+# Kustomization, backup-monitoring, applies this after the monitoring stack
+# has installed the PodMonitor CRD, so the gateway, which Longhorn, the
+# platform database and etcd back up through, never waits for monitoring.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - podmonitor.yaml

@@ -1,0 +1,53 @@
+# MainBus's own long-running components (ADR-0033): one package, two
+# binaries (src/bin/mainbus-ui.rs, src/bin/vpn-leavers.rs) and the library
+# they share (src/lib.rs). Its own workspace, so cargo never looks above
+# rust/. Built by the pinned toolchain only (releases/<version>.yaml,
+# toolchain.workstation.rust; the CLI's rust-* steps), and in the image by the
+# same release (Dockerfile). Cargo.lock is committed: every crate and its
+# checksum is pinned.
+[package]
+name = "mainbus"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace]
+
+# Each crate is justified in ADR-0033, "The crates". Default features are off
+# wherever they bring something unused.
+[dependencies]
+# HTTP client, synchronous. No default features: no gzip (flate2), no
+# webpki-roots bundle; rustls without a built-in provider, given ring below.
+ureq = { version = "3.5.1", default-features = false, features = ["rustls-no-provider"] }
+# TLS for ureq and for the tests' servers; ring as its cryptography, no
+# OpenSSL, no aws-lc (C and cmake).
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# HMAC-SHA256 for the cookies, SHA-256 for PKCE, the system's randomness.
+# Already rustls's provider, so no other crypto crate.
+ring = "0.17.14"
+# base64url for cookies, PKCE and JWTs; already in ureq's tree.
+base64 = "0.23.1"
+# JSON: the APIs of authentik, Forgejo, wg-portal and Kubernetes, the cookies,
+# the log lines. raw_value keeps wg-portal's fields as they came.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+# The server's request parser; already in ureq's tree.
+httparse = "1.10.1"
+# SIGTERM and SIGINT without unsafe code in this crate.
+signal-hook = { version = "0.3.18", default-features = false }
+
+[dev-dependencies]
+# Certificates for the tests' TLS servers, made at run time (never in the
+# image). ring, as above; no PEM or aws-lc features.
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+# Small static binaries: the image is distroless static.
+strip = true
+lto = true
+codegen-units = 1

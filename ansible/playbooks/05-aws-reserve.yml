@@ -1,0 +1,22 @@
+---
+# `mainbus reserve -e <env>` on AWS (ADR-0046, "Stable objects";
+# https://docs.hardstaq.com/mainbus/aws.html#mainbus-reserve):
+# the environment's objects with a stable identity and no
+# instance, as ONE CloudFormation stack mainbus-<env> (the VPC, its two
+# subnets, the security groups, each node's network interface and Elastic
+# IP, the VPN's Elastic IP, the Network Load Balancer with its own Elastic
+# IP, target groups and listeners, the placement group), created or updated
+# through a change set, and environments/<env>/inventory/provider.yml written
+# from its Outputs. Run by bin/mainbus, which holds the environment's lock and
+# hands the cluster_write key to this process only. -e aws_reserve_mode=plan
+# (mainbus drift, the cluster_read key) only makes a change set it never
+# executes; -e aws_reserve_mode=absent is mainbus purge's (roles/aws_teardown).
+- name: AWS, the environment's stable objects
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  roles:
+    - aws_reserve

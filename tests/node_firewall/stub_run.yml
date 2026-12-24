@@ -1,0 +1,489 @@
+---
+# Runs node_firewall against a temporary directory and stub commands (nft,
+# systemctl, systemd-run, curl), so mainbus test checks the guarded apply
+# without a node:
+# - a first apply arms the rollback timer before it loads the table, and
+#   only after a new connection and the checks disarms it and makes the
+#   table persistent (file, unit enabled at boot, RKE2 drop-in);
+# - a second run with nothing changed loads nothing and arms nothing;
+# - a change that cuts the API off (it answered before, not after) fails,
+#   removes the table at once and keeps the previous file for the next boot;
+# - a peer that cannot reach the node fails the same way;
+# - a rollback that fired before the confirmation fails the run even though
+#   every check passed;
+# - an hcloud host (ADR-0038, "Firewalls"): with no interface holding its
+#   private address the run stops before loading anything; with one (lo
+#   holds 127.0.0.1 here, read from this machine's facts) the ruleset admits
+#   VRRP on that interface only, the Load Balancer on 6443 only, the
+#   operators on 22 only, and drops VRRP from pods in forward;
+# - an aws host (ADR-0046), from the same provider-neutral flags of
+#   group_vars: the same rules, with the load balancer's subnet as lb;
+# - firewall.enabled false removes the table, the file, the unit and the
+#   drop-in.
+- name: Node firewall with stub commands
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    calls: "{{ stub_dir }}/calls"
+    # The table "exists" while this file does (the stub nft keeps it).
+    table: "{{ stub_dir }}/table"
+    # The role's paths and commands, all stubs; tasks override what differs.
+    node_firewall_dir: "{{ stub_dir }}/etc-mainbus"
+    node_firewall_unit_dir: "{{ stub_dir }}/systemd"
+    node_firewall_nft: "{{ stub_dir }}/nft"
+    node_firewall_systemctl: "{{ stub_dir }}/systemctl"
+    node_firewall_systemd_run: "{{ stub_dir }}/systemd-run"
+    node_firewall_curl: "{{ stub_dir }}/curl"
+    node_firewall_controller: localhost
+    node_firewall_api_targets: [127.0.0.1]
+    node_firewall_peers: []
+    node_firewall_connection_timeout: 5
+    node_firewall_enabled: true
+    node_firewall_operator_sources: [192.0.2.1/32]
+    node_firewall_node_sources: [192.0.2.11, 192.0.2.12, 192.0.2.13]
+    file: "{{ stub_dir }}/etc-mainbus/firewall.nft"
+    unit: "{{ stub_dir }}/systemd/mainbus-firewall.service"
+    wants: "{{ stub_dir }}/systemd/sysinit.target.wants/mainbus-firewall.service"
+    dropin: "{{ stub_dir }}/systemd/rke2-server.service.d/50-mainbus-firewall.conf"
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-node-firewall-test-
+      register: stub_tmp
+
+    - name: Create the stub /etc/systemd/system
+      ansible.builtin.file:
+        path: "{{ stub_dir }}/systemd"
+        state: directory
+        mode: "0755"
+
+    # nft: -c checks (always fine), -f loads (the table exists), list table
+    # answers by the table file, the rollback statement removes it.
+    # systemctl: records; is-active rke2-server answers from a file;
+    # stopping the rollback timer with the file "fired" present means the
+    # timer ran before: the table is gone.
+    # curl: the API answers 401, or 000 while "api-blocked" is there and the
+    # loaded table is one for the operator 198.51.100.7 (a ruleset that cuts
+    # the API off).
+    - name: Install the stub commands
+      ansible.builtin.copy:
+        content: "{{ item.value }}"
+        dest: "{{ stub_dir }}/{{ item.key }}"
+        mode: "0755"
+      loop: "{{ stubs | dict2items }}"
+      vars:
+        stubs:
+          nft: |
+            #!/bin/sh
+            echo "nft $*" >> "{{ calls }}"
+            case "$*" in
+              "-c -f "*) exit 0 ;;
+              "-f "*) cp "$2" "{{ table }}" ;;
+              "-t list table inet mainbus") test -e "{{ table }}" ;;
+              "add table inet mainbus; delete table inet mainbus") rm -f "{{ table }}" ;;
+              *) echo "unexpected nft $*" >&2; exit 2 ;;
+            esac
+          systemctl: |
+            #!/bin/sh
+            echo "systemctl $*" >> "{{ calls }}"
+            case "$*" in
+              "is-active rke2-server.service") cat "{{ stub_dir }}/rke2" 2>/dev/null || echo inactive ;;
+              "stop mainbus-firewall-rollback.timer")
+                if [ -e "{{ stub_dir }}/fired" ]; then rm -f "{{ table }}"; fi ;;
+            esac
+            exit 0
+          systemd-run: |
+            #!/bin/sh
+            echo "systemd-run $*" >> "{{ calls }}"
+          curl: |
+            #!/bin/sh
+            if [ -e "{{ stub_dir }}/api-blocked" ] && grep -qs 198.51.100.7 "{{ table }}"; then printf 000; exit 28; fi
+            printf 401
+
+    # ---------------------------------------------------------- first apply
+    - name: First apply
+      ansible.builtin.include_role:
+        name: node_firewall
+
+    - name: Read what the first apply did
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_first
+
+    - name: Read the files of the first apply
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: first
+      loop: ["{{ table }}", "{{ file }}", "{{ unit }}", "{{ wants }}", "{{ dropin }}"]
+
+    - name: The first apply arms the rollback, loads, reconnects, disarms, then persists
+      vars:
+        lines: "{{ (calls_first.content | b64decode).splitlines() }}"
+        armed: "{{ lines | select('match', '^systemd-run ') | list }}"
+      ansible.builtin.assert:
+        that:
+          - first.results | map(attribute='stat.exists') | list == [true, true, true, true, true]
+          - first.results[3].stat.islnk
+          - armed | length == 1
+          - "'--on-active=120' in armed[0] and '--unit=mainbus-firewall-rollback' in armed[0]"
+          - "armed[0] is search(stub_dir ~ '/nft add table inet mainbus; delete table inet mainbus$')"
+          - lines.index(armed[0]) < lines.index('nft -f ' ~ file ~ '.new')
+          - lines.index('nft -f ' ~ file ~ '.new') < lines.index('systemctl stop mainbus-firewall-rollback.timer')
+          - lines | select('match', '^nft -f ') | list | length == 1
+          - "'systemctl daemon-reload' in lines"
+          # The boot path is proved after the rollback is disarmed.
+          - >-
+            lines.index('systemctl stop mainbus-firewall-rollback.timer')
+            < lines.index('systemctl restart mainbus-firewall.service')
+          - lookup('ansible.builtin.file', file) == lookup('ansible.builtin.file', file ~ '.new')
+          - lookup('ansible.builtin.file', file) is search('elements = \\{ 192\\.0\\.2\\.1/32 \\}')
+        fail_msg: "{{ lines }} {{ first.results | map(attribute='stat.exists') | list | string }}"
+        quiet: true
+
+    # ------------------------------------- RKE2 starts: the table is missing
+    # A node can boot with the unit finished but no table,
+    # and RKE2 then loops on its check. The drop-in's ExecStartPre lines, run
+    # as systemd would (in order, stop at the first failure), load the table
+    # when it is missing and still refuse when it cannot be loaded.
+    - name: Run RKE2's ExecStartPre lines with the table missing, then with no file either
+      ansible.builtin.shell: |
+        set -u
+        run_pre() {
+          sed -n 's/^ExecStartPre=//p' "{{ dropin }}" > "{{ stub_dir }}/pre"
+          while IFS= read -r line; do
+            sh -c "$line" || return 1
+          done < "{{ stub_dir }}/pre"
+        }
+        rm -f "{{ table }}"
+        run_pre; echo "missing=$? table=$(test -e "{{ table }}" && echo yes || echo no)"
+        rm -f "{{ table }}"
+        mv "{{ file }}" "{{ file }}.away"
+        run_pre; echo "nofile=$? table=$(test -e "{{ table }}" && echo yes || echo no)"
+        mv "{{ file }}.away" "{{ file }}"
+        cp "{{ file }}" "{{ table }}"
+      register: prestart
+      changed_when: false
+
+    - name: A missing table is loaded before RKE2 starts; no ruleset, no RKE2
+      ansible.builtin.assert:
+        that:
+          - "'missing=0 table=yes' in prestart.stdout_lines"
+          - "'nofile=1 table=no' in prestart.stdout_lines"
+        fail_msg: "{{ prestart.stdout_lines }} {{ prestart.stderr_lines }}"
+        quiet: true
+
+    # ------------------------------------------------- nothing changed: no-op
+    - name: Clear the calls
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ calls }}"
+        mode: "0644"
+
+    - name: Second run, nothing changed
+      ansible.builtin.include_role:
+        name: node_firewall
+
+    - name: Read the calls of the second run
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_second
+
+    - name: Nothing changed, so nothing is loaded and no rollback is armed
+      vars:
+        lines: "{{ (calls_second.content | b64decode).splitlines() }}"
+      ansible.builtin.assert:
+        that:
+          - lines | select('match', '^(systemd-run|nft -f )') | list == []
+          - "'systemctl daemon-reload' not in lines"
+          - "'systemctl restart mainbus-firewall.service' not in lines"
+        fail_msg: "{{ lines }}"
+        quiet: true
+
+    # ------------------------------------------- a change that cuts the API
+    - name: Read the persistent file before the failing changes
+      ansible.builtin.slurp:
+        src: "{{ file }}"
+      register: good_file
+
+    - name: A new ruleset that cuts the API off
+      block:
+        - name: Mark the API as blocked by the next ruleset
+          ansible.builtin.file:
+            path: "{{ stub_dir }}/api-blocked"
+            state: touch
+            mode: "0644"
+
+        - name: Apply with another operator address
+          ansible.builtin.include_role:
+            name: node_firewall
+          vars:
+            node_firewall_operator_sources: [198.51.100.7/32]
+
+        - name: Not reached
+          ansible.builtin.set_fact:
+            api_case: applied
+      rescue:
+        - name: Record the failure
+          ansible.builtin.set_fact:
+            api_case: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Read the state after the API case
+      ansible.builtin.stat:
+        path: "{{ table }}"
+      register: api_table
+
+    - name: The API case fails, removes the table at once and keeps the previous file
+      ansible.builtin.assert:
+        that:
+          - api_case is search('not confirmed')
+          - not api_table.stat.exists
+          - lookup('ansible.builtin.file', file) == (good_file.content | b64decode | trim)
+        fail_msg: "{{ api_case }} table={{ api_table.stat.exists }}"
+        quiet: true
+
+    - name: Unblock the API
+      ansible.builtin.file:
+        path: "{{ stub_dir }}/api-blocked"
+        state: absent
+
+    # ----------------------------------------- a peer that cannot reach it
+    - name: A running server whose peer cannot reach it
+      block:
+        - name: RKE2 runs on the node
+          ansible.builtin.copy:
+            content: "active\n"
+            dest: "{{ stub_dir }}/rke2"
+            mode: "0644"
+
+        # localhost as the peer, port 1 as the cluster's port: nothing
+        # listens there, as if the new table dropped the peers.
+        - name: Apply with a peer check that fails
+          ansible.builtin.include_role:
+            name: node_firewall
+          vars:
+            node_firewall_peers: [localhost]
+            node_firewall_peer_ports: [1]
+            node_firewall_peer_timeout: 1
+            node_firewall_operator_sources: [198.51.100.7/32]
+
+        - name: Not reached
+          ansible.builtin.set_fact:
+            peer_case: applied
+      rescue:
+        - name: Record the failure
+          ansible.builtin.set_fact:
+            peer_case: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Read the state after the peer case
+      ansible.builtin.stat:
+        path: "{{ table }}"
+      register: peer_table
+
+    - name: The peer case fails the same way
+      ansible.builtin.assert:
+        that:
+          - peer_case is search('not confirmed')
+          - not peer_table.stat.exists
+          - lookup('ansible.builtin.file', file) == (good_file.content | b64decode | trim)
+        fail_msg: "{{ peer_case }} table={{ peer_table.stat.exists }}"
+        quiet: true
+
+    - name: RKE2 stops on the node
+      ansible.builtin.file:
+        path: "{{ stub_dir }}/rke2"
+        state: absent
+
+    # ----------------------- the rollback fired before the confirmation
+    - name: A rollback that fired before it was disarmed
+      block:
+        - name: The timer has fired by the time it is stopped
+          ansible.builtin.file:
+            path: "{{ stub_dir }}/fired"
+            state: touch
+            mode: "0644"
+
+        - name: Apply, every check passing
+          ansible.builtin.include_role:
+            name: node_firewall
+          vars:
+            node_firewall_operator_sources: [198.51.100.7/32]
+
+        - name: Not reached
+          ansible.builtin.set_fact:
+            fired_case: applied
+      rescue:
+        - name: Record the failure
+          ansible.builtin.set_fact:
+            fired_case: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: The late confirmation fails and keeps the previous file
+      ansible.builtin.assert:
+        that:
+          - fired_case is search('rollback')
+          - lookup('ansible.builtin.file', file) == (good_file.content | b64decode | trim)
+        fail_msg: "{{ fired_case }}"
+        quiet: true
+
+    - name: The timer fires no more
+      ansible.builtin.file:
+        path: "{{ stub_dir }}/fired"
+        state: absent
+
+    # ------------------------------------------------------- an hcloud host
+    - name: Read the persistent file before the hcloud cases
+      ansible.builtin.slurp:
+        src: "{{ file }}"
+      register: before_hcloud
+
+    - name: Clear the calls before the hcloud cases
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ calls }}"
+        mode: "0644"
+
+    # No interface of this machine holds 192.0.2.250 (TEST-NET-1): the
+    # role reads the facts, finds none and stops before writing anything.
+    - name: An hcloud host whose private address is on no interface
+      block:
+        - name: Apply as an hcloud node without its private address
+          ansible.builtin.include_role:
+            name: node_firewall
+          vars:
+            mainbus_provider: hcloud  # noqa: var-naming[no-role-prefix]
+            node_firewall_node_ip: 192.0.2.250
+            node_firewall_lb_sources: [10.0.2.10/32]
+            node_firewall_operator_sources: [0.0.0.0/0]
+
+        - name: Not reached
+          ansible.builtin.set_fact:
+            no_private_case: applied
+      rescue:
+        - name: Record the failure
+          ansible.builtin.set_fact:
+            no_private_case: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Read the calls of the case without a private address
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_no_private
+
+    - name: Without its private address the hcloud node is refused before anything is loaded
+      vars:
+        lines: "{{ (calls_no_private.content | b64decode).splitlines() }}"
+      ansible.builtin.assert:
+        that:
+          - no_private_case is search('192\\.0\\.2\\.250')
+          - lines | select('match', '^(systemd-run|nft -f )') | list == []
+          - lookup('ansible.builtin.file', file) == (before_hcloud.content | b64decode | trim)
+        fail_msg: "{{ no_private_case }} {{ lines }}"
+        quiet: true
+
+    - name: Apply as an hcloud node whose private address is on lo
+      ansible.builtin.include_role:
+        name: node_firewall
+      vars:
+        mainbus_provider: hcloud  # noqa: var-naming[no-role-prefix]
+        node_firewall_node_ip: 127.0.0.1
+        node_firewall_lb_sources: [10.0.2.10/32]
+        node_firewall_operator_sources: [0.0.0.0/0]
+        node_firewall_node_sources: [10.0.1.11, 10.0.1.12, 10.0.1.13, 10.0.1.0/24]
+
+    - name: The hcloud ruleset is loaded and persistent, with the hcloud rules
+      vars:
+        rules: "{{ lookup('ansible.builtin.file', file) }}"
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.file', table) == rules
+          - rules is search('\n\t\tiifname "lo" ip saddr @nodes_v4 ip protocol 112 accept ')
+          - rules is search('\n\t\tip saddr @lb_v4 tcp dport \\{ 6443 \\} accept ')
+          - rules is search('\n\t\tip saddr @operators_v4 tcp dport \\{ 22 \\} accept ')
+          - rules is not search('@operators_v4 tcp dport \\{ 22, 6443 \\}')
+          - rules is search('chain forward \\{\n\t\ttype filter hook forward priority filter; policy accept;')
+          - rules is search('\n\t\tip saddr @pods_v4 ip protocol 112 drop ')
+          - rules is search('set lb_v4 \\{[^}]*elements = \\{ 10\\.0\\.2\\.10/32 \\}')
+        fail_msg: "{{ rules }}"
+        quiet: true
+
+    - name: The ruleset before the hcloud cases had none of them
+      vars:
+        rules: "{{ before_hcloud.content | b64decode }}"
+      ansible.builtin.assert:
+        that:
+          - rules is not search('protocol 112|chain forward|@lb_v4|set lb_v4')
+          - rules is search('@operators_v4 tcp dport \\{ 22, 6443 \\}')
+        fail_msg: "{{ rules }}"
+        quiet: true
+
+    # ---------------------------------------------------------- an aws host
+    # The same kind of ruleset from group_vars' provider-neutral flags
+    # (ADR-0046): the load balancer's subnet on 6443, the operators on 22,
+    # VRRP on the interface holding the node's address, none from pods.
+    - name: Clear the calls before the aws case
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ calls }}"
+        mode: "0644"
+
+    - name: Apply as an aws node whose address is on lo
+      ansible.builtin.include_role:
+        name: node_firewall
+      vars:
+        mainbus_provider: aws  # noqa: var-naming[no-role-prefix]
+        node_firewall_node_ip: 127.0.0.1
+        node_firewall_lb_sources: [10.0.2.0/24]
+        node_firewall_operator_sources: [0.0.0.0/0]
+        node_firewall_node_sources: [10.0.1.11, 10.0.1.12, 10.0.1.13, 10.0.1.0/24]
+
+    - name: Read the calls of the aws case
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_aws
+
+    - name: The aws ruleset is loaded through the guarded apply, with the load balancer's subnet
+      vars:
+        rules: "{{ lookup('ansible.builtin.file', file) }}"
+        lines: "{{ (calls_aws.content | b64decode).splitlines() }}"
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.file', table) == rules
+          - lines | select('match', '^systemd-run ') | list | length == 1
+          - rules is search('\n\t\tiifname "lo" ip saddr @nodes_v4 ip protocol 112 accept ')
+          - rules is search('\n\t\tip saddr @lb_v4 tcp dport \\{ 6443 \\} accept ')
+          - rules is search('\n\t\tip saddr @operators_v4 tcp dport \\{ 22 \\} accept ')
+          - rules is not search('@operators_v4 tcp dport \\{ 22, 6443 \\}')
+          - rules is search('\n\t\tip saddr @pods_v4 ip protocol 112 drop ')
+          - rules is search('set lb_v4 \\{[^}]*elements = \\{ 10\\.0\\.2\\.0/24 \\}')
+          - rules is search('set nodes_v4 \\{[^}]*elements = \\{ [^}]*10\\.0\\.1\\.0/24')
+        fail_msg: "{{ rules }} {{ lines }}"
+        quiet: true
+
+    # ------------------------------------------------------------ disabled
+    - name: Load the table again, as a node that has it
+      ansible.builtin.include_role:
+        name: node_firewall
+
+    - name: Disable the firewall
+      ansible.builtin.include_role:
+        name: node_firewall
+      vars:
+        node_firewall_enabled: false
+
+    - name: Read the files after disabling
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: disabled
+      loop: ["{{ table }}", "{{ file }}", "{{ unit }}", "{{ wants }}", "{{ dropin }}"]
+
+    - name: Disabled removes the table, the file, the unit and the drop-in
+      ansible.builtin.assert:
+        that:
+          - disabled.results | map(attribute='stat.exists') | list == [false, false, false, false, false]
+        fail_msg: "{{ disabled.results | map(attribute='stat.exists') | list | string }}"
+        quiet: true
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

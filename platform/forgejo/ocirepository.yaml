@@ -1,0 +1,21 @@
+---
+# The official Forgejo chart (forgejo-helm), published only as an OCI
+# artifact on code.forgejo.org. Flux recommends OCIRepository with
+# HelmRelease.spec.chartRef for OCI charts. Pinned by tag and digest; the
+# digest wins, the tag says what it is. Both must match releases/<version>.yaml
+# (git.forgejo); mainbus test checks it.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: forgejo
+  namespace: mainbus-forgejo
+spec:
+  interval: 12h
+  url: oci://code.forgejo.org/forgejo-helm/forgejo
+  ref:
+    tag: 17.3.3
+    digest: sha256:420f4ece79befff4c7b58afff86eda5632eede333a583571f274ddad409c6eb8
+  # The chart tarball is the artifact's only layer of this media type.
+  layerSelector:
+    mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
+    operation: copy

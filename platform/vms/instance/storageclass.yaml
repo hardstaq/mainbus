@@ -1,0 +1,45 @@
+---
+# Longhorn for KubeVirt (ADR-0015): migratable volumes, the second
+# StorageClass ADR-0015 foresaw for KubeVirt live migration. Parameters from
+# Longhorn 1.12.1's documentation (references/storage-class-parameters,
+# nodes-and-volumes/volumes/rwx-volumes): migratable "true" sets
+# volume.spec.migratable and needs ReadWriteMany with volumeMode Block, which
+# the VM's PVCs (DataVolumes) must request. Longhorn serves them without the
+# NFS share-manager of filesystem RWX volumes. The parameters are those of
+# Harvester's harvester-longhorn class (Longhorn and KubeVirt in production),
+# without its empty legacy baseImage and without numberOfReplicas.
+#
+# The replica count is the environment's storage.replicas, through Longhorn
+# rather than here: a class without numberOfReplicas gets Longhorn's setting
+# default-replica-count (longhorn-manager 1.12.1, the volume mutator), which
+# platform/longhorn sets to ${storage_replicas}. Writing the variable here
+# would not work: StorageClass parameters are strings, and Flux substitutes
+# after kustomize has dropped the quotes, so "2" would arrive as a number and
+# the class would be refused (kustomize-controller docs, "Post build
+# substitution of numbers and booleans").
+#
+# Two CDI annotations (metadata, so they can change on a live class; the
+# parameters cannot). is-default-virt-class: a DataVolume for a VM disk that
+# names no class gets this one, while longhorn stays the cluster default for
+# everything else; one class only, CDI takes the newest if there are more.
+# clone-strategy csi-clone: CDI clones into this class with a CSI clone
+# (Longhorn copies the volume itself) rather than its host-assisted copy,
+# which counts as a smart clone. With RWX and a smart clone CDI no longer
+# rates the class degraded, which resolves CDIDefaultStorageClassDegraded.
+# CDI reads the annotation into the class's StorageProfile (status), so
+# MainBus declares no StorageProfile. See ../README.md, "CDI's storage".
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: longhorn-migratable
+  annotations:
+    storageclass.kubevirt.io/is-default-virt-class: "true"
+    cdi.kubevirt.io/clone-strategy: csi-clone
+provisioner: driver.longhorn.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  staleReplicaTimeout: "30"
+  fromBackup: ""
+  migratable: "true"

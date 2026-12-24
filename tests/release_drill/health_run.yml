@@ -1,0 +1,291 @@
+---
+# `mainbus drill <env> health` changes nothing
+# (https://docs.hardstaq.com/mainbus/drills.html): its health wait
+# (tasks/health.yml) against a stub kubectl whose platform database is
+# hibernated, as a preflight whose read failed would let through, called
+# with the include parameters of drill.yml's "Health check only" play. It
+# must fail on the judgement, never annotate, patch or delete. Then
+# tasks/finish.yml with a stub smoke and a stub scripts/rerun-cronjobs.sh: a
+# drill re-runs the CronJobs its window broke, smokes and writes its record
+# with the re-runs; health smokes only; a re-run that fails again fails the
+# drill before its smoke; one that fails once is tried again, as the smoke.
+# Run by `mainbus test`; needs no cluster.
+- name: The health check's wait with a stub kubectl
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/node_maintenance/vars/main.yml
+    - ../../ansible/roles/env_power/defaults/main.yml
+    - ../../ansible/roles/env_power/vars/main.yml
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    calls: "{{ stub_dir }}/calls"
+    # Hibernated, its status still the one from before (what mainbus stop leaves).
+    cluster_json: >-
+      {"metadata": {"name": "platform", "namespace": "mainbus-db", "annotations":
+      {"cnpg.io/hibernation": "on"}}, "spec": {"instances": 3}, "status": {"readyInstances": 3,
+      "phase": "Cluster in healthy state", "conditions": [{"type": "Ready", "status": "True"}]}}
+    # drill.yml's include parameters for health, read from it.
+    health_vars: >-
+      {{ (lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/playbooks/drill.yml') | from_yaml
+          | selectattr('name', 'equalto', 'Health check only') | first).tasks[0].vars }}
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-drill-health-test-
+      register: stub_tmp
+
+    # The API answers, the Cluster is hibernated, every other list is
+    # empty; a changing call is logged and succeeds, so only the log tells.
+    - name: Write the stub kubectl
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/kubectl"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          printf '%s\n' "$*" >> "{{ calls }}"
+          case "$*" in
+            *"get --raw /readyz"*) echo ok ;;
+            *"get clusters.postgresql.cnpg.io platform"*)
+              echo '{{ cluster_json }}' ;;
+            *annotate*|*patch*|*delete*) echo changed ;;
+            *) echo '{"items": []}' ;;
+          esac
+
+    - name: Wait as drill health does
+      block:
+        - name: Include health.yml with drill.yml's parameters
+          ansible.builtin.include_role:
+            name: release_drill
+            tasks_from: health
+          vars:
+            release_drill_health_why: "{{ health_vars.release_drill_health_why }}"
+            release_drill_health_timeout: 1
+            env_power_cnpg_hibernated: "{{ health_vars.env_power_cnpg_hibernated }}"  # noqa: var-naming[no-role-prefix]
+            env_power_kubectl: "{{ stub_dir }}/kubectl"  # noqa: var-naming[no-role-prefix]
+            release_drill_etcd_poll_delay: 1
+      rescue:
+        - name: Remember which task failed and why
+          ansible.builtin.set_fact:
+            health_failed_task: "{{ ansible_failed_task.name }}"
+            health_failed_msg: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Read the calls
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_file
+
+    - name: The wait failed on the hibernated database and changed nothing
+      ansible.builtin.assert:
+        that:
+          - health_vars.env_power_cnpg_hibernated is false
+          - health_failed_task | default('') == 'Check the cluster is healthy'
+          - health_failed_msg is search('still hibernated')
+          - calls_file.content | b64decode is search('get clusters.postgresql.cnpg.io platform')
+          - calls_file.content | b64decode is not search('annotate|patch|delete')
+        fail_msg: >-
+          failed task: {{ health_failed_task | default('none') }} ({{ health_failed_msg | default('') }});
+          calls: {{ calls_file.content | b64decode }}
+        quiet: true
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent
+
+- name: The finish with a stub smoke and re-run, after a drill and after health
+  hosts: localhost
+  gather_facts: false
+  # No vars_files with the role's defaults here: they would outrank these
+  # play vars, and the real scripts/smoke.sh would run.
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    mainbus_environment: drilltest
+    mainbus_stage: lab
+    mainbus_env: {release: v0.0.0}
+    release_drill_id: "20000101t000000"
+    # Fixed: a template of now() would be read again at each use.
+    release_drill_started: 946684800
+    release_drill_pitr_run: true
+    release_drill_etcd_run: false
+    release_drill_smoke_retries: 0
+    release_drill_smoke_delay: 0
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-drill-finish-test-
+      register: stub_tmp
+
+    - name: Write the stub smoke
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/smoke.sh"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          printf 'smoke %s\n' "$*" >> "{{ stub_dir }}/smoked"
+          echo "smoke passed"
+
+    # Logs its arguments; fails when the file rerun-fails exists, and once
+    # when rerun-fails-once does.
+    - name: Write the stub re-run
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/rerun.sh"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          printf 'rerun %s\n' "$*" >> "{{ stub_dir }}/smoked"
+          if [[ -e "{{ stub_dir }}/rerun-fails-once" ]]; then
+            rm "{{ stub_dir }}/rerun-fails-once"
+            echo "FAIL mainbus-vpn/vpn-leavers: the re-run vpn-leavers-rerun-0 failed too"
+            exit 1
+          fi
+          if [[ -e "{{ stub_dir }}/rerun-fails" ]]; then
+            echo "FAIL mainbus-vpn/vpn-leavers: the re-run vpn-leavers-rerun-1 failed too"
+            exit 1
+          fi
+          echo "rerun mainbus-vpn/vpn-leavers: its latest run vpn-leavers-2 failed; re-run as vpn-leavers-rerun-1"
+          echo "ok   mainbus-vpn/vpn-leavers: the re-run vpn-leavers-rerun-1 succeeded"
+
+    - name: Finish after a drill, then after health
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: finish
+      vars:
+        mainbus_drill: "{{ item }}"  # noqa: var-naming[no-role-prefix]
+        release_drill_smoke_cmd: "{{ stub_dir }}/smoke.sh"
+        release_drill_rerun_cmd: "{{ stub_dir }}/rerun.sh"
+        release_drill_health_run: "{{ item == 'health' }}"
+        release_drill_record_dir: "{{ stub_dir }}/records-{{ item }}"
+      loop: [pitr, health]
+
+    - name: Find the records
+      ansible.builtin.find:
+        paths: ["{{ stub_dir }}/records-pitr", "{{ stub_dir }}/records-health"]
+        patterns: "*.yml"
+      register: records
+
+    - name: Read the smoke calls
+      ansible.builtin.slurp:
+        src: "{{ stub_dir }}/smoked"
+      register: smoked
+
+    - name: Read the drill's record
+      ansible.builtin.slurp:
+        src: "{{ stub_dir }}/records-pitr/drilltest-pitr-20000101t000000.yml"
+      register: record
+      failed_when: false
+
+    - name: The drill re-ran before its smoke, health did not; both smoked, only the drill wrote a record
+      ansible.builtin.assert:
+        that:
+          - smoked.content | b64decode
+            == 'rerun drilltest ' ~ release_drill_started ~ '\nsmoke drilltest\nsmoke drilltest\n'
+          - records.files | map(attribute='path') | list
+            == [stub_dir ~ '/records-pitr/drilltest-pitr-20000101t000000.yml']
+          - (stub_dir ~ '/records-health') is not exists
+          - (record.content | default('') | b64decode | from_yaml).cronjob_reruns | default([]) | length == 2
+          - (record.content | default('') | b64decode | from_yaml).cronjob_reruns[0]
+            is match('^rerun mainbus-vpn/vpn-leavers:')
+          # The record names its provider (this test's environment has no
+          # provider section, so the value is mainbus_provider's '').
+          - "'provider' in (record.content | default('') | b64decode | from_yaml)"
+          - (record.content | default('') | b64decode | from_yaml).provider == mainbus_provider
+        fail_msg: >-
+          calls: {{ smoked.content | b64decode }}; records: {{ records.files | map(attribute='path') | list }};
+          record: {{ record.content | default('') | b64decode }}
+        quiet: true
+
+    - name: A re-run that fails again
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/rerun-fails"
+        content: ""
+        mode: "0600"
+
+    - name: Finish after a drill whose re-run fails
+      block:
+        - name: Include finish.yml
+          ansible.builtin.include_role:
+            name: release_drill
+            tasks_from: finish
+          vars:
+            mainbus_drill: etcd-restore  # noqa: var-naming[no-role-prefix]
+            release_drill_smoke_cmd: "{{ stub_dir }}/smoke.sh"
+            release_drill_rerun_cmd: "{{ stub_dir }}/rerun.sh"
+            release_drill_health_run: false
+            release_drill_record_dir: "{{ stub_dir }}/records-failed"
+      rescue:
+        - name: Remember which task failed and why
+          ansible.builtin.set_fact:
+            finish_failed_task: "{{ ansible_failed_task.name }}"
+            finish_failed_msg: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Read the calls again
+      ansible.builtin.slurp:
+        src: "{{ stub_dir }}/smoked"
+      register: smoked_again
+
+    - name: The failed re-run failed the drill before its smoke, with the script's FAIL line, and no record
+      ansible.builtin.assert:
+        that:
+          - finish_failed_task | default('') == "Check the CronJobs' re-runs passed"
+          - finish_failed_msg is search('^scripts/rerun-cronjobs.sh exited 1 after 1 attempt')
+          - finish_failed_msg is search('vpn-leavers-rerun-1 failed too')
+          - (smoked_again.content | b64decode).split('\n')[3:] == ['rerun drilltest ' ~ release_drill_started, '']
+          - (stub_dir ~ '/records-failed') is not exists
+        fail_msg: >-
+          failed task: {{ finish_failed_task | default('none') }} ({{ finish_failed_msg | default('') }});
+          calls: {{ smoked_again.content | b64decode }}
+        quiet: true
+
+    - name: A re-run that fails once, then passes
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/rerun-fails-once"
+        content: ""
+        mode: "0600"
+
+    - name: No more failing for good
+      ansible.builtin.file:
+        path: "{{ stub_dir }}/rerun-fails"
+        state: absent
+
+    - name: Finish after a drill whose first re-run fails, with one retry
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: finish
+      vars:
+        mainbus_drill: etcd-restore  # noqa: var-naming[no-role-prefix]
+        release_drill_smoke_cmd: "{{ stub_dir }}/smoke.sh"
+        release_drill_rerun_cmd: "{{ stub_dir }}/rerun.sh"
+        release_drill_health_run: false
+        release_drill_smoke_retries: 1
+        release_drill_record_dir: "{{ stub_dir }}/records-retry"
+
+    - name: Read the calls a third time
+      ansible.builtin.slurp:
+        src: "{{ stub_dir }}/smoked"
+      register: smoked_retry
+
+    - name: Read the retried drill's record
+      ansible.builtin.slurp:
+        src: "{{ stub_dir }}/records-retry/drilltest-etcd-restore-20000101t000000.yml"
+      register: retry_record
+      failed_when: false
+
+    - name: The re-run was tried again, then the smoke ran and the record counts the attempts
+      ansible.builtin.assert:
+        that:
+          - (smoked_retry.content | b64decode).split('\n')[4:]
+            == ['rerun drilltest ' ~ release_drill_started, 'rerun drilltest ' ~ release_drill_started,
+                'smoke drilltest', '']
+          - (retry_record.content | default('') | b64decode | from_yaml).cronjob_rerun_attempts | default(0) | int == 2
+        fail_msg: >-
+          calls: {{ smoked_retry.content | b64decode }};
+          record: {{ retry_record.content | default('') | b64decode }}
+        quiet: true
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

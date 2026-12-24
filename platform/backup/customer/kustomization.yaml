@@ -1,0 +1,13 @@
+---
+# The customer backup gateway (ADR-0045, ../README.md, "The customer
+# gateway"): a second rclone serve s3 for customer databases' WAL archives
+# and base backups, under customer/ of the same crypt remote, with its own
+# key. Applied by its own Flux Kustomization customer-backup
+# (layouts/base/customer-backup.yaml), not listed in ../kustomization.yaml:
+# the platform's backups never wait for it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+  - pdb.yaml

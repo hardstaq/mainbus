@@ -1,0 +1,42 @@
+---
+# SOPS creation rules of the samples (ADR-0003, ADR-0040): which key
+# encrypts which file. An environment repository's .sops.yaml holds its own
+# environments' rules only; this one is the template.
+#
+# Per environment, a rule for clusters/<env>/: only *.sops.yaml files there
+# are encrypted, and only the values under data and stringData, so the rest
+# of the Secret (kind, name, namespace) stays readable in review. The age
+# value is the environment's public key (safe to commit); until the key
+# exists it is a placeholder, which sops refuses to encrypt to:
+# `make secrets-init` generates the key and writes its public key here
+# (https://docs.hardstaq.com/mainbus/secrets.html).
+#
+# The samples are never deployed and never given a key or a token, so every
+# rule keeps its placeholder.
+creation_rules:
+  - path_regex: ^clusters/libvirt-sample/.*\.sops\.yaml$
+    encrypted_regex: ^(data|stringData)$
+    age: PLACEHOLDER_AGE_RECIPIENT_libvirt-sample
+  - path_regex: ^clusters/hcloud-sample/.*\.sops\.yaml$
+    encrypted_regex: ^(data|stringData)$
+    age: PLACEHOLDER_AGE_RECIPIENT_hcloud-sample
+  - path_regex: ^clusters/aws-sample/.*\.sops\.yaml$
+    encrypted_regex: ^(data|stringData)$
+    age: PLACEHOLDER_AGE_RECIPIENT_aws-sample
+# Hetzner Cloud API tokens (ADR-0038, https://docs.hardstaq.com/mainbus/hcloud.html): encrypted ONLY to the
+# operator's recipients (one age plugin identity per hardware key), never
+# to an environment's key, which the cluster holds: the cluster must never
+# be able to decrypt them. No encrypted_regex: every value is encrypted.
+# make hcloud-operator-recipients writes the recipients over the
+# placeholder; make test fails if this rule names an environment's
+# recipient.
+  - path_regex: ^environments/hcloud-sample/secrets/hcloud\.sops\.yaml$
+    age: PLACEHOLDER_OPERATOR_RECIPIENT_hcloud-sample
+# AWS access keys (ADR-0046, https://docs.hardstaq.com/mainbus/aws.html): one value <id>:<secret> per
+# kind (cluster_read, cluster_write, cluster_failover, backup_write),
+# encrypted ONLY to the operator's recipients, as the Hetzner tokens above
+# and for the same reason. mainbus aws-operator-recipients writes them over
+# the placeholder; mainbus test fails if this rule names an environment's
+# recipient.
+  - path_regex: ^environments/aws-sample/secrets/aws\.sops\.yaml$
+    age: PLACEHOLDER_OPERATOR_RECIPIENT_aws-sample

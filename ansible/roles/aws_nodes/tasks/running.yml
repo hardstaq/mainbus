@@ -1,0 +1,43 @@
+---
+# The instance aws_nodes_instance_id running: waited for while it is
+# pending or stopping, started when it is stopped (AWS bills no compute
+# while it is), waited for again. Sets aws_nodes_now, the instance as
+# DescribeInstances last answered (filter mainbus_aws_instances).
+- name: Wait until the instance is running or stopped ({{ aws_nodes_node }})
+  mainbus_aws:
+    service: ec2
+    action: DescribeInstances
+    params: {InstanceId: ["{{ aws_nodes_instance_id }}"]}
+  register: aws_nodes_state
+  until: >-
+    (aws_nodes_state.result | default({}) | mainbus_aws_instances | map(attribute='state') | first | default(''))
+    in ['running', 'stopped']
+  retries: "{{ aws_nodes_wait_retries }}"
+  delay: "{{ aws_nodes_wait_delay }}"
+
+- name: Start the instance of {{ aws_nodes_node }}
+  when: (aws_nodes_state.result | mainbus_aws_instances | first).state == 'stopped'
+  block:
+    - name: Start the stopped instance of {{ aws_nodes_node }}
+      mainbus_aws:
+        service: ec2
+        action: StartInstances
+        params: {InstanceId: ["{{ aws_nodes_instance_id }}"]}
+
+    - name: Wait until the instance is running ({{ aws_nodes_node }})
+      mainbus_aws:
+        service: ec2
+        action: DescribeInstances
+        params: {InstanceId: ["{{ aws_nodes_instance_id }}"]}
+      register: aws_nodes_started
+      until: >-
+        (aws_nodes_started.result | default({}) | mainbus_aws_instances | map(attribute='state') | first | default(''))
+        == 'running'
+      retries: "{{ aws_nodes_wait_retries }}"
+      delay: "{{ aws_nodes_wait_delay }}"
+
+- name: The instance as it runs ({{ aws_nodes_node }})
+  ansible.builtin.set_fact:
+    aws_nodes_now: >-
+      {{ (aws_nodes_started if aws_nodes_started.result is defined else aws_nodes_state).result
+         | mainbus_aws_instances | first }}

@@ -1,0 +1,39 @@
+---
+# Offline check of hypervisor_check without virsh: the role must report its
+# instructions (prepare-workstation.sh, which installs virsh) for the
+# preflight, not stop with a bare "No such file or directory". PATH is an
+# empty directory, so no virsh runs. Run by `mainbus test`; needs no libvirt.
+- name: Hypervisor check without virsh
+  hosts: localhost
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    empty_path: "{{ empty_dir.path }}"
+  tasks:
+    - name: An empty PATH directory
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: -no-virsh
+      register: empty_dir
+
+    - name: Run the role without virsh on PATH
+      environment:
+        PATH: "{{ empty_path }}"
+      block:
+        - name: The hypervisor check
+          ansible.builtin.include_role:
+            name: hypervisor_check
+
+        - name: It reports the instructions, naming virsh
+          ansible.builtin.assert:
+            that:
+              - hypervisor_check_problem is search('prepare-workstation.sh')
+              - hypervisor_check_problem is search('virsh is not installed')
+            fail_msg: "{{ hypervisor_check_problem }}"
+            quiet: true
+
+      always:
+        - name: Remove the empty PATH directory
+          ansible.builtin.file:
+            path: "{{ empty_path }}"
+            state: absent

@@ -1,0 +1,75 @@
+# Managed by MainBus ({{ mainbus_release }}). The operator requires this
+# name and namespace.
+apiVersion: fluxcd.controlplane.io/v1
+kind: FluxInstance
+metadata:
+  name: flux
+  namespace: flux-system
+  annotations:
+    fluxcd.controlplane.io/reconcileEvery: "1h"
+spec:
+  distribution:
+    version: "{{ release.gitops.flux | regex_replace('^v', '') }}"
+    registry: ghcr.io/fluxcd
+  components:
+    - source-controller
+    - kustomize-controller
+    - helm-controller
+    - notification-controller
+  cluster:
+    type: kubernetes
+    networkPolicy: true
+    domain: cluster.local
+  sync:
+    kind: GitRepository
+    url: {{ mainbus_flux_sync.url }}
+    ref: {{ mainbus_flux_sync.ref }}
+    path: {{ mainbus_flux_sync.path }}
+    pullSecret: flux-system
+  # The operator builds the sync Kustomization (named after the namespace)
+  # in the same kustomize build as Flux itself, and applies these patches to
+  # it: it substitutes the environment's values in clusters/<env>/*.yaml, so
+  # the component Kustomizations carry no environment literal either. Not
+  # optional: without the ConfigMap the sync fails instead of applying
+  # unsubstituted paths. Flux substitutes strictly (from 2.9; still so in
+  # 2.10, kustomize-controller v1.10.1): a ${var} that is not
+  # a key of the ConfigMap fails the sync (mainbus test checks there is none).{#
+  # Sizing (ADR-0044, platform/sizing.md), in a Jinja comment inside YAML
+  # comments, so the rendered file has none of it and the template still
+  # parses as YAML (the blank line below keeps the line break Jinja's
+  # trim_blocks takes after it). An environment's sizing.flux.<controller>
+  # is one more patch, of that Deployment, and its CPU limits on
+  # Flux-applied workloads one more patch of flux-system that nests the
+  # Kustomizations' (mainbus_sizing_flux_patches, appended at the end of
+  # the last line). Without a sizing section there is none and this file
+  # renders as before.
+  #
+  # The Flux controllers' defaults are upstream's: the manifests of Flux
+  # v2.10.1 (install.yaml, container manager),
+  # which also set a CPU limit of 1000m.
+  # ${sizing_flux_source_controller_requests_cpu:=50m}
+  # ${sizing_flux_source_controller_requests_memory:=64Mi}
+  # ${sizing_flux_source_controller_limits_memory:=1Gi}
+  # ${sizing_flux_kustomize_controller_requests_cpu:=100m}
+  # ${sizing_flux_kustomize_controller_requests_memory:=64Mi}
+  # ${sizing_flux_kustomize_controller_limits_memory:=1Gi}
+  # ${sizing_flux_helm_controller_requests_cpu:=100m}
+  # ${sizing_flux_helm_controller_requests_memory:=64Mi}
+  # ${sizing_flux_helm_controller_limits_memory:=1Gi}
+  # ${sizing_flux_notification_controller_requests_cpu:=100m}
+  # ${sizing_flux_notification_controller_requests_memory:=64Mi}
+  # ${sizing_flux_notification_controller_limits_memory:=1Gi} #}
+
+  kustomize:
+    patches:
+      - target:
+          group: kustomize.toolkit.fluxcd.io
+          kind: Kustomization
+          name: flux-system
+        patch: |
+          - op: add
+            path: /spec/postBuild
+            value:
+              substituteFrom:
+                - kind: ConfigMap
+                  name: mainbus-environment{{ mainbus_sizing_flux_patches | mainbus_sizing_list_items(6) }}

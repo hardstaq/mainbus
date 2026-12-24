@@ -1,0 +1,17 @@
+---
+# The cluster's join token (https://docs.hardstaq.com/mainbus/operator-records.html): made here once, while
+# tasks/records.yml has found no node of the environment in this run
+# (env_secrets_nodes_found), so before the first node exists, and never
+# again. With nodes and no token tasks/main.yml has stopped already: an
+# existing cluster never gets a new one. The RKE2 configuration only reads
+# it (mainbus_rke2_token in group_vars, rke2_server's config.yaml.j2), so a
+# mainbus up that stops after the nodes exist and before RKE2 resumes with the
+# token its first run made. Not shown in the output, nor in a diff.
+- name: Generate the RKE2 token
+  ansible.builtin.copy:
+    dest: "{{ mainbus_secrets_dir }}/rke2-token"
+    content: "{{ lookup('ansible.builtin.password', '/dev/null', chars=['ascii_letters', 'digits'], length=48) }}\n"
+    mode: "0600"
+    force: false
+  no_log: true
+  when: not (env_secrets_nodes_found | default(true) | bool)

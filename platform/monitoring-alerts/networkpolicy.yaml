@@ -1,0 +1,62 @@
+---
+# Alertmanager's egress (https://docs.hardstaq.com/mainbus/alerts.html#network-path): CoreDNS, the Mail
+# Relay's SMTP port, its peers' gossip port, and the environment's alert
+# receiver, nothing else. The receiver's rule is added by the Component the
+# Flux Kustomization monitoring-alerts selects (components: [webhook] or
+# [discord], alerting_receiver): webhook/ for environment.yml's
+# alerting.webhook, discord/ for alerting.discord. Ingress is not judged
+# here: Alertmanager serves its API and its metrics on the same port 9093,
+# and Alloy scrapes those from the nodes' host network, whose addresses are
+# per environment, so a NetworkPolicy that isolated these pods for ingress
+# would cut the scrape. Which pods may call it is the ClusterNetworkPolicy
+# mainbus-alertmanager-ingress (platform/monitoring-metrics/network), which
+# names pods only and passes what is no pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-alertmanager-egress
+  namespace: mainbus-monitoring
+  labels:
+    app.kubernetes.io/part-of: monitoring
+spec:
+  # The labels the Prometheus Operator gives the pods of the Alertmanager
+  # monitoring-alertmanager (the chart's Service selects them the same way).
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: alertmanager
+      alertmanager: monitoring-alertmanager
+  policyTypes: [Egress]
+  egress:
+    # RKE2's CoreDNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The Mail Relay (ADR-0018), for a mail receiver.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mainbus-mail-relay
+      ports:
+        - protocol: TCP
+          port: 587
+    # The other Alertmanager replica (two, ADR-0032), cluster gossip; in
+    # the other direction ingress is open (above).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: alertmanager
+              alertmanager: monitoring-alertmanager
+      ports:
+        - protocol: TCP
+          port: 9094
+        - protocol: UDP
+          port: 9094

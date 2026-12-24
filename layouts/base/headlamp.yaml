@@ -1,0 +1,33 @@
+---
+# The cluster UI (ADR-0017): Headlamp, signed in through authentik. Needs its
+# Secret, its Ingress certificate (headlamp-certificate: the pod mounts its
+# ca.crt, which is also how it trusts authentik), and authentik's
+# Kustomization. Headlamp itself starts without authentik (it contacts
+# authentik only when someone signs in); depending on authentik orders the
+# first install so that sign-in works once Headlamp is Ready.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: headlamp
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: headlamp-secrets
+    - name: headlamp-certificate
+    - name: authentik
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/headlamp
+  prune: true
+  wait: true
+  # The HelmRelease's own timeout (5m) plus pulling the chart.
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

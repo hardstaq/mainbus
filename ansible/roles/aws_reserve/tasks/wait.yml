@@ -1,0 +1,51 @@
+---
+# Waits for a stack operation to end (no status ..._IN_PROGRESS), by the
+# stack's id, which still answers once the stack is deleted
+# (DELETE_COMPLETE); then, unless it ended in aws_reserve_wait_done, stops
+# with the first FAILED event of the operation and its reason, and the fix.
+# aws_reserve_wait_id: the stack's id. aws_reserve_wait_done: the status
+# that means success. aws_reserve_wait_fix: what to do on a failure.
+- name: Wait for the stack to reach {{ aws_reserve_wait_done }}
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: cloudformation
+    action: DescribeStacks
+    params:
+      StackName: "{{ aws_reserve_wait_id }}"
+    allow_errors: [ValidationError]
+  register: aws_reserve_waited
+  until: >-
+    aws_reserve_waited.error is not none
+    or (aws_reserve_waited.result.Stacks | default([{}]) | first).StackStatus | default('')
+       is not search('_IN_PROGRESS$')
+  retries: "{{ aws_reserve_poll_retries }}"
+  delay: "{{ aws_reserve_poll_delay }}"
+
+- name: The stack's status after the wait
+  ansible.builtin.set_fact:
+    aws_reserve_status: >-
+      {{ 'DELETE_COMPLETE' if aws_reserve_waited.error is not none
+         else (aws_reserve_waited.result.Stacks | first).StackStatus }}
+    aws_reserve_since: >-
+      {{ '' if aws_reserve_waited.error is not none
+         else (aws_reserve_waited.result.Stacks | first).LastUpdatedTime
+              | default((aws_reserve_waited.result.Stacks | first).CreationTime | default('')) }}
+
+- name: Read the operation's events
+  mainbus_aws:
+    kind: "{{ aws_reserve_kind }}"
+    service: cloudformation
+    action: DescribeStackEvents
+    params:
+      StackName: "{{ aws_reserve_wait_id }}"
+  register: aws_reserve_events
+  when: aws_reserve_status != aws_reserve_wait_done
+
+- name: Stop unless the operation ended in {{ aws_reserve_wait_done }}
+  ansible.builtin.assert:
+    that: aws_reserve_status == aws_reserve_wait_done
+    fail_msg: >-
+      The stack {{ aws_reserve_stack }} is {{ aws_reserve_status }}, not {{ aws_reserve_wait_done }}. The first failure:
+      {{ (aws_reserve_events.result.StackEvents | default([]) | aws_reserve_first_failure(aws_reserve_since))
+         or 'none listed (DescribeStackEvents)' }}. {{ aws_reserve_wait_fix }}
+    quiet: true

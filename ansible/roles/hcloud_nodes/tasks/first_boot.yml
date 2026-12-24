@@ -1,0 +1,297 @@
+---
+# A new server's first boot (ADR-0038, "Servers, image and first boot"): its
+# Volumes; the server from the snapshot, off, with rescue enabled; on the
+# Network at its fixed address while it is off; started, so it boots the
+# rescue system, never the image; there the seed (the first-boot script on
+# a Volume labelled combustion) is written and the data and images Volumes
+# formatted; then the node boots its own system once, Combustion runs the
+# script, SSH answers with the node's own host key, the seed is deleted and
+# the label mainbus/first-boot=pending removed.
+#
+# Safe to run again from any point: the server keeps the pending label until
+# the end, and a pending server is resumed (action resume) where it stopped.
+# Off: started into rescue. Running: asked over SSH what it runs, the rescue
+# system (the seed written again) or the node's own system with its
+# first-boot marker (the seed step skipped). A server that booted its image
+# without the seed has spent its first boot (Combustion runs only once) and
+# is refused: delete it, the next run creates it again.
+#
+# mainbus rebuild (action rebuild; ADR-0038, "Rebuild in
+# place"), after roles/node_rebuild took the node out of the cluster and
+# labelled it mainbus/first-boot=rebuild: the same steps on the same
+# server, its missing Volumes (the seed, any lost one) created and every
+# one attached, the server powered off first, so that it boots the rescue
+# system whatever it ran; there the seed written and the data and images
+# Volumes formatted again; then Hetzner's rebuild action writes its disk
+# from the snapshot and boots it, Combustion's first boot, and only then the
+# label becomes pending. A run stopped before that does it all again on the
+# next mainbus rebuild: the old disk is never booted with the seed, since its
+# Combustion ran long ago and its marker would pass for the new one's.
+- name: The Volumes of {{ hcloud_nodes_node }}
+  hetzner.hcloud.volume:
+    name: "{{ hcloud_nodes_node }}-{{ item }}"
+    size: "{{ hcloud_nodes_volume_gb[item] }}"
+    location: "{{ hcloud_nodes_location }}"
+    labels: "{{ hcloud_nodes_labels | combine({'mainbus/node': hcloud_nodes_node, 'mainbus/volume': item}) }}"
+  loop: "{{ hcloud_nodes_volume_kinds }}"
+  register: hcloud_nodes_volumes
+
+# The two calls that enable rescue run with no_log: Hetzner answers every
+# enable_rescue with the rescue system's root password, and the server
+# module returns it in its result, which -v and any result callback would
+# print. Each is in a block whose rescue says the module's own message,
+# which holds no password (ansible_failed_result is not censored).
+#
+# state created: no start after the create, then rescue enabled; with the
+# default state present the module would start the server first and it
+# would boot its image (module source, ADR-0038 facts table). No
+# private_networks: the create call cannot set the address. No IPv6
+# (ADR-0038, "Network").
+- name: Create the node from the snapshot ({{ hcloud_nodes_node }})
+  when: hcloud_nodes_actions[hcloud_nodes_node] == 'create'
+  block:
+    - name: Create the node from the snapshot, off, rescue enabled ({{ hcloud_nodes_node }})
+      hetzner.hcloud.server:
+        name: "{{ hcloud_nodes_node }}"
+        server_type: "{{ hcloud_nodes_server_type }}"
+        image: "{{ hcloud_nodes_snapshot.id | string }}"
+        location: "{{ hcloud_nodes_location }}"
+        ssh_keys: ["{{ hcloud_nodes_names.ssh_key }}"]
+        ipv4: "{{ hcloud_nodes_node }}"
+        enable_ipv6: false
+        firewalls: ["{{ hcloud_nodes_names.firewall }}"]
+        placement_group: "{{ hcloud_nodes_names.placement_group }}"
+        volumes: "{{ hcloud_nodes_volume_kinds | map('regex_replace', '^', hcloud_nodes_node ~ '-') | list }}"
+        labels: "{{ hcloud_nodes_server_labels | combine(hcloud_nodes_pending) }}"
+        rescue_mode: "{{ hcloud_nodes_rescue }}"
+        state: created
+      no_log: true
+  rescue:
+    - name: Stop, saying why the node was not created ({{ hcloud_nodes_node }})
+      ansible.builtin.fail:
+        msg: >-
+          {{ hcloud_nodes_node }}:
+          {{ ansible_failed_result.msg | default('the create failed') | trim | regex_replace('[.]$', '') }}.
+          A server created before the failure keeps the label mainbus/first-boot=pending and the next run
+          goes on from here.
+
+# A rebuild boots the rescue system from off, whatever the server ran (the
+# old system, or the rescue system or the new disk of a stopped run). A
+# hard power off, as roles/node_rebuild's: the node is out of the cluster.
+- name: Power off the node before its rebuild ({{ hcloud_nodes_node }})
+  hetzner.hcloud.server:
+    name: "{{ hcloud_nodes_node }}"
+    state: stopped
+  when: hcloud_nodes_actions[hcloud_nodes_node] == 'rebuild'
+
+# A pending server of an earlier run may have lost a Volume's attachment;
+# a server being rebuilt has a new seed, and may have a new data or images
+# Volume.
+- name: The Volumes attached to {{ hcloud_nodes_node }}
+  hetzner.hcloud.volume:
+    name: "{{ hcloud_nodes_node }}-{{ item }}"
+    server: "{{ hcloud_nodes_node }}"
+  loop: "{{ hcloud_nodes_volume_kinds }}"
+  when: hcloud_nodes_actions[hcloud_nodes_node] in ['resume', 'rebuild']
+
+- name: Put the node on the Network at its fixed address ({{ hcloud_nodes_node }})
+  hetzner.hcloud.server_network:
+    server: "{{ hcloud_nodes_node }}"
+    network: "{{ hcloud_nodes_names.network }}"
+    ip: "{{ hcloud_nodes_ip }}"
+  register: hcloud_nodes_server_network
+
+- name: Stop when the node holds another private address ({{ hcloud_nodes_node }})
+  ansible.builtin.assert:
+    that: hcloud_nodes_server_network.hcloud_server_network.ip == hcloud_nodes_ip
+    fail_msg: >-
+      {{ hcloud_nodes_node }} is on {{ hcloud_nodes_names.network }} at
+      {{ hcloud_nodes_server_network.hcloud_server_network.ip }}, not its mainbus_node_ip {{ hcloud_nodes_ip }}.
+      Detach it in the Hetzner console, then run again.
+    quiet: true
+
+- name: Look up the node's power state ({{ hcloud_nodes_node }})
+  hetzner.hcloud.server_info:
+    name: "{{ hcloud_nodes_node }}"
+  register: hcloud_nodes_server_now
+
+# rescue_mode and ssh_keys again: without them the module disables rescue
+# before it starts the server, which would then boot its image; with them it
+# enables rescue again if its 60 minutes ran out. Only while it is off: on a
+# running server it would enable rescue for its next boot.
+- name: Start the node into the rescue system ({{ hcloud_nodes_node }})
+  when: (hcloud_nodes_server_now.hcloud_server_info | first).status == 'off'
+  block:
+    - name: Start the node into the rescue system, rescue enabled ({{ hcloud_nodes_node }})
+      hetzner.hcloud.server:
+        name: "{{ hcloud_nodes_node }}"
+        ssh_keys: ["{{ hcloud_nodes_names.ssh_key }}"]
+        labels: "{{ hcloud_nodes_boot_labels }}"
+        rescue_mode: "{{ hcloud_nodes_rescue }}"
+        state: started
+      no_log: true
+  rescue:
+    - name: Stop, saying why the node did not start into rescue ({{ hcloud_nodes_node }})
+      ansible.builtin.fail:
+        msg: >-
+          {{ hcloud_nodes_node }}:
+          {{ ansible_failed_result.msg | default('the start into rescue failed') | trim | regex_replace('[.]$', '') }}.
+          It keeps the label mainbus/first-boot={{ hcloud_nodes_boot_labels['mainbus/first-boot'] }} and the next
+          {{ 'mainbus rebuild' if hcloud_nodes_actions[hcloud_nodes_node] == 'rebuild' else 'run' }} goes on from here.
+
+- name: Reach the node and seed its first boot ({{ hcloud_nodes_node }})
+  block:
+    # The rescue system's host key is its own, made at its boot: it is kept
+    # in a file of this run only, never in the environment's known_hosts.
+    - name: A known_hosts file for the node's rescue system ({{ hcloud_nodes_node }})
+      ansible.builtin.tempfile:
+        state: file
+        suffix: .known_hosts
+      register: hcloud_nodes_rescue_known_hosts
+
+    - name: Ask what the node runs, the rescue system or its own after an earlier run ({{ hcloud_nodes_node }})
+      ansible.builtin.command:
+        argv: >-
+          {{ hcloud_nodes_ssh_argv + ['if test -e /etc/mainbus-firstboot; then echo node; else echo rescue; fi'] }}
+      vars:
+        hcloud_nodes_known_hosts: "{{ hcloud_nodes_rescue_known_hosts.path }}"
+      register: hcloud_nodes_runs
+      until: hcloud_nodes_runs.rc == 0
+      retries: "{{ hcloud_nodes_ssh_retries }}"
+      delay: "{{ hcloud_nodes_ssh_delay }}"
+      changed_when: false
+
+    # Powered off and started into rescue above, so its old system answers
+    # only if Hetzner did not boot the rescue system.
+    - name: Stop unless the node being rebuilt runs the rescue system ({{ hcloud_nodes_node }})
+      ansible.builtin.assert:
+        that: hcloud_nodes_runs.stdout == 'rescue'
+        fail_msg: >-
+          {{ hcloud_nodes_node }} answers as its own system, not the rescue system, after a power off and a
+          start into rescue: nothing was formatted or written. Run mainbus rebuild again.
+        quiet: true
+      when: hcloud_nodes_actions[hcloud_nodes_node] == 'rebuild'
+
+    - name: The first-boot script of {{ hcloud_nodes_node }}
+      ansible.builtin.include_role:
+        name: first_boot
+      vars:
+        first_boot_node: "{{ hcloud_nodes_node }}"
+      when: hcloud_nodes_runs.stdout == 'rescue'
+
+    # The script on standard input, never an argument. It holds no secret:
+    # the first-boot script carries root's public key only.
+    - name: Write the seed and format the Volumes of the node, in the rescue system ({{ hcloud_nodes_node }})
+      ansible.builtin.command:
+        argv: "{{ hcloud_nodes_ssh_argv + ['bash -s'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', 'seed.sh.j2') }}"
+      vars:
+        hcloud_nodes_known_hosts: "{{ hcloud_nodes_rescue_known_hosts.path }}"
+        hcloud_nodes_devices: >-
+          {{ dict(hcloud_nodes_volumes.results | map(attribute='item')
+                  | zip(hcloud_nodes_volumes.results | map(attribute='hcloud_volume.linux_device'))) }}
+      register: hcloud_nodes_seeded
+      changed_when: true
+      when: hcloud_nodes_runs.stdout == 'rescue'
+  rescue:
+    - name: Stop, saying where the node's first boot stopped ({{ hcloud_nodes_node }})
+      vars:
+        hcloud_nodes_why: "{{ ansible_failed_result.stderr | default(ansible_failed_result.msg | default('')) }}"
+      ansible.builtin.fail:
+        msg: >-
+          {{ hcloud_nodes_node }} ({{ hcloud_nodes_public_ip }}): {{ ansible_failed_task.name }} failed:
+          {{ hcloud_nodes_why | trim | regex_replace('[.]$', '') }}.
+          It keeps the label mainbus/first-boot=pending and the next run goes on from here. A server that
+          booted its image without the seed (no SSH key) has spent its first boot: delete the server
+          {{ hcloud_nodes_node }} in the Hetzner console (its Volumes and Primary IP stay) and run again.
+  always:
+    - name: Remove the rescue system's known_hosts file
+      ansible.builtin.file:
+        path: "{{ hcloud_nodes_rescue_known_hosts.path }}"
+        state: absent
+      when: hcloud_nodes_rescue_known_hosts.path is defined
+
+# state restarted without rescue_mode: rescue disabled if it is still on,
+# then a power cycle (the seed script synced and unmounted everything).
+- name: Boot the node's own system, Combustion's first boot ({{ hcloud_nodes_node }})
+  hetzner.hcloud.server:
+    name: "{{ hcloud_nodes_node }}"
+    labels: "{{ hcloud_nodes_server_labels | combine(hcloud_nodes_pending) }}"
+    state: restarted
+  when: hcloud_nodes_runs.stdout == 'rescue' and hcloud_nodes_actions[hcloud_nodes_node] != 'rebuild'
+
+# A rebuild: Hetzner's rebuild action writes the disk from the snapshot and
+# boots it (the module disables rescue first if it is still on), so this
+# boot is Combustion's first, with the seed just written. Not idempotent:
+# each call writes the disk again. What guards it is hcloud_nodes_rebuild,
+# which only playbooks/rebuild.yml sets, and only after its check that
+# roles/node_rebuild recorded the node's removal (node_rebuild_removed); the
+# plan gives a node in it the action rebuild whatever its label, as long as
+# it is not pending. Once it is done the label is pending, as after a
+# create, and a run stopped later is resumed from there.
+- name: Write the node's disk again from the snapshot and boot it ({{ hcloud_nodes_node }})
+  when: hcloud_nodes_actions[hcloud_nodes_node] == 'rebuild'
+  block:
+    - name: Rebuild the server from the snapshot, Combustion's first boot ({{ hcloud_nodes_node }})
+      hetzner.hcloud.server:
+        name: "{{ hcloud_nodes_node }}"
+        image: "{{ hcloud_nodes_snapshot.id | string }}"
+        labels: "{{ hcloud_nodes_boot_labels }}"
+        state: rebuild
+
+    - name: The node's disk is the snapshot's, its first boot pending ({{ hcloud_nodes_node }})
+      hetzner.hcloud.server:
+        name: "{{ hcloud_nodes_node }}"
+        labels: "{{ hcloud_nodes_server_labels | combine(hcloud_nodes_pending) }}"
+        state: present
+
+# A new system has a new host key: forget only this node's, so the next
+# connection records the fresh one (accept-new) and the other nodes keep
+# theirs, as libvirt_vm does.
+- name: Forget the old host key of {{ hcloud_nodes_node }}
+  ansible.builtin.known_hosts:
+    path: "{{ mainbus_known_hosts }}"
+    name: "{{ hcloud_nodes_public_ip }}"
+    state: absent
+
+- name: Wait for the node's own SSH and its first-boot marker ({{ hcloud_nodes_node }})
+  block:
+    - name: Wait for SSH on the node's Primary IP, recording its host key ({{ hcloud_nodes_node }})
+      ansible.builtin.command:
+        argv: "{{ hcloud_nodes_ssh_argv + ['cat /etc/mainbus-firstboot'] }}"
+      vars:
+        hcloud_nodes_known_hosts: "{{ mainbus_known_hosts }}"
+      register: hcloud_nodes_booted
+      until: hcloud_nodes_booted.rc == 0
+      retries: "{{ hcloud_nodes_ssh_retries }}"
+      delay: "{{ hcloud_nodes_ssh_delay }}"
+      changed_when: false
+  rescue:
+    - name: Stop, saying the node did not come up ({{ hcloud_nodes_node }})
+      ansible.builtin.fail:
+        msg: >-
+          {{ hcloud_nodes_node }} ({{ hcloud_nodes_public_ip }}) did not answer SSH with the environment's key
+          after its first boot: {{ (ansible_failed_result.stderr | default('')) | trim | regex_replace('[.]$', '') }}.
+          It keeps the label mainbus/first-boot=pending: run again once it answers. If Combustion did not take
+          the seed (the Hetzner console shows the boot), its first boot is spent: delete the server
+          {{ hcloud_nodes_node }} and run again.
+
+- name: Stop unless Combustion ran on {{ hcloud_nodes_node }}
+  ansible.builtin.assert:
+    that: "'combustion done' in hcloud_nodes_booted.stdout"
+    fail_msg: >-
+      {{ hcloud_nodes_node }} answers SSH but has no first-boot marker of Combustion (/etc/mainbus-firstboot:
+      {{ hcloud_nodes_booted.stdout | trim }}).
+    quiet: true
+
+- name: Delete the node's seed ({{ hcloud_nodes_node }})
+  hetzner.hcloud.volume:
+    name: "{{ hcloud_nodes_node }}-seed"
+    state: absent
+
+# No rescue_mode: rescue disabled if a resumed run left it on.
+- name: The first boot of the node is done ({{ hcloud_nodes_node }})
+  hetzner.hcloud.server:
+    name: "{{ hcloud_nodes_node }}"
+    labels: "{{ hcloud_nodes_server_labels }}"
+    state: present

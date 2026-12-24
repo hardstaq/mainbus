@@ -1,0 +1,104 @@
+---
+# `mainbus start` (env_power tasks/wake.yml, env_power_flux_missing): adds to
+# the ConfigMap mainbus-environment the keys of mainbus_flux_variables it
+# lacks, and changes nothing else. Flux 2.9 substitutes strictly, so after
+# a push that adds a variable (alerting_receiver) every
+# Kustomization that names it fails until the key exists, and `start`
+# waited its whole env_power_healthy_timeout for it. Every value the
+# ConfigMap has stays as it is, mainbus_image and mainbus_code_ref too:
+# converging a changed value stays `mainbus up`'s job
+# (https://docs.hardstaq.com/mainbus/environments.html#how-the-shared-code-reads-it).
+# Only from what the inventory already holds: no secret, no SSH.
+#
+# Applied as main.yml does (server-side, field manager mainbus) and as a
+# whole (the template, its label included), so that manager keeps owning
+# every key and the next `mainbus up` applies over it without a conflict.
+# mainbus_rke2_kubectl is the caller's: env_power's kubectl on the
+# workstation.
+- name: Read the environment's ConfigMap for Flux
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} --request-timeout=30s -n flux-system
+      get configmap mainbus-environment --ignore-not-found -o json
+  register: flux_missing_live
+  until: flux_missing_live.rc == 0
+  retries: "{{ flux_api_retries }}"
+  delay: "{{ flux_api_delay }}"
+  changed_when: false
+
+# Without the ConfigMap there is nothing to keep: that is a cluster `mainbus up`
+# has not finished, not one to patch here.
+- name: Stop if there is no ConfigMap
+  ansible.builtin.assert:
+    that: flux_missing_live.stdout | trim | length > 0
+    fail_msg: >-
+      flux-system/mainbus-environment does not exist: Flux cannot substitute
+      anything. Run `mainbus up -e {{ mainbus_environment }}`.
+    quiet: true
+
+# environment.yml first: mainbus_flux_variables reads its sections
+# directly, so one that lacks a key (a code pull can arrive before the
+# environment repository has it, ADR-0040) fails as a raw Jinja error, where
+# mainbus_env_problems names it. With problems nothing is added and start
+# goes on to its health wait, which passes when the ConfigMap is complete
+# anyway; `mainbus up` refuses the same problems in its preflight.
+- name: Judge the environment's settings
+  ansible.builtin.set_fact:
+    flux_missing_env_problems: "{{ mainbus_env_problems }}"
+
+- name: Say why no Flux variable is added
+  when: flux_missing_env_problems | length > 0
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: environment.yml has problems, so start does not add any key
+      flux-system/mainbus-environment may lack: {{ flux_missing_env_problems | join(' ') }}
+      Fix them, then run `mainbus up -e {{ mainbus_environment }}` if the wait
+      names "variable not set (strict mode)".
+
+# Empty with problems, so no fact from an earlier run of these tasks is
+# added either.
+- name: Find the keys the ConfigMap lacks
+  ansible.builtin.set_fact:
+    flux_missing_live_data: "{{ (flux_missing_live.stdout | from_json).data | default({}, true) }}"
+    flux_missing_keys: >-
+      {{ [] if flux_missing_env_problems | length > 0 else
+         (mainbus_flux_variables.keys()
+          | reject('in', ((flux_missing_live.stdout | from_json).data | default({}, true)).keys()) | sort) }}
+
+- name: Add the keys the ConfigMap lacks
+  when: flux_missing_keys | length > 0
+  block:
+    - name: Read the cluster's id for the backups
+      ansible.builtin.include_tasks: cluster-id.yml
+
+    # flux_environment_data is what the template writes instead of
+    # mainbus_flux_variables; mainbus_image is the ConfigMap's too.
+    - name: Keep every value the ConfigMap has
+      ansible.builtin.set_fact:
+        flux_environment_data: >-
+          {{ flux_missing_live_data
+             | combine(dict(flux_missing_keys | zip(flux_missing_keys | map('extract', mainbus_flux_variables)))) }}
+
+    - name: Keep the image Flux runs now
+      ansible.builtin.set_fact:
+        flux_mainbus_image: "{{ flux_environment_data.mainbus_image }}"
+
+    - name: Apply the ConfigMap with the missing keys added
+      ansible.builtin.command:
+        cmd: >-
+          {{ mainbus_rke2_kubectl }} --request-timeout=30s apply --server-side
+          --field-manager=mainbus -f -
+        stdin: "{{ lookup('ansible.builtin.template', 'mainbus-environment.yaml.j2') }}"
+      register: flux_missing_apply
+      # The API may still be settling right after it first answers
+      # (env_power tasks/wake.yml); the same apply again is harmless.
+      until: flux_missing_apply.rc == 0
+      retries: "{{ flux_api_retries }}"
+      delay: "{{ flux_api_delay }}"
+      changed_when: true
+
+    - name: Say what was added
+      ansible.builtin.debug:
+        msg: >-
+          Added to flux-system/mainbus-environment, from environment.yml: {{ flux_missing_keys | join(', ') }}.
+          No other value changed; `mainbus up` converges the rest.

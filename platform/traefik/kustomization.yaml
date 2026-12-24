@@ -1,0 +1,10 @@
+---
+# Networking: ingress (Traefik, packaged with RKE2), its VPN entrypoint's
+# Service and NetworkPolicy, and CoreDNS's answers for it. See README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - helmchartconfig.yaml
+  - service-vpn.yaml
+  - networkpolicy.yaml
+  - coredns-helmchartconfig.yaml

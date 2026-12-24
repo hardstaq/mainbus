@@ -1,0 +1,142 @@
+---
+# Runs the mainbus_ca role (42-mainbus-ca.yml, ADR-0030) against a stub
+# kubectl that keeps the cluster's state in files, with the real
+# scripts/mainbus-ca.sh, a throwaway age key and root in a temporary secrets
+# directory. The stub never stores tls.key; it notes only that one came.
+# - migration: the cluster has the old in-cluster self-signed CA. A new
+#   intermediate replaces it; both certificates of mainbus-ca are re-issued
+#   (status patch, as cmctl renew), not the one of another issuer; the pod
+#   that mounts a re-issued Secret is restarted, not a bare pod or one that
+#   mounts nothing of it;
+# - a second run changes nothing;
+# - an intermediate within the renewal threshold is renewed and its
+#   certificates re-issued, but no pod restarts (same root);
+# - a fresh cluster (no Secret, no cert-manager CRDs yet): created, nothing
+#   to re-issue;
+# - while the old in-cluster root's Certificate exists: refused, nothing
+#   written.
+- name: The platform CA's intermediate with a stub kubectl
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    state: "{{ stub_dir }}/state"
+    mainbus_secrets_dir: "{{ stub_dir }}/secrets"
+    mainbus_rke2_kubectl: "{{ stub_dir }}/kubectl"
+    mainbus_ca_workstation: localhost
+    mainbus_ca_namespace_retries: 1
+    mainbus_ca_reissue_retries: 2
+    stub_kubectl: |
+      #!/bin/bash
+      # The cluster's state: $S/ca the Secret mainbus-ca as "name|tls|ca",
+      # $S/tls the TLS Secrets, $S/certs.json, $S/pods, $S/old (the old
+      # root's Certificate). Every call that changes something is logged.
+      S="{{ state }}"
+      log() { echo "$*" >>"$S/calls"; }
+      args="$*"
+      case "$args" in
+        "get namespace cert-manager -o name") echo namespace/cert-manager ;;
+        *"get certificates.cert-manager.io mainbus-ca"*) cat "$S/old" 2>/dev/null ;;
+        *"get secret mainbus-ca"*) cat "$S/ca" ;;
+        "create -f -"|"replace -f -")
+          m="$(cat)"
+          tls="$(printf '%s\n' "$m" | awk '$1 == "tls.crt:" {print $2}')"
+          ca="$(printf '%s\n' "$m" | awk '$1 == "ca.crt:" {print $2}')"
+          key="$(printf '%s\n' "$m" | awk '$1 == "tls.key:" {print "with a key"}')"
+          printf 'mainbus-ca|%s|%s' "$tls" "$ca" >"$S/ca"
+          log "${args%% *} mainbus-ca $key" ;;
+        "get certificates.cert-manager.io -A -o json")
+          [[ -f $S/certs.json ]] || { echo 'error: the server does not have a resource type' >&2; exit 1; }
+          cat "$S/certs.json" ;;
+        "get secrets -A"*) cat "$S/tls" ;;
+        *" patch certificates.cert-manager.io "*)
+          ns="$2" name="$5"
+          log "patch $ns/$name"
+          # cert-manager re-issues: a leaf, then the intermediate in place.
+          IFS='|' read -r _ itls ica <"$S/ca"
+          inter="$(printf '%s' "$itls" | base64 -d | awk '{print} /END CERTIFICATE/{exit}')"
+          leaf="$(printf -- '-----BEGIN CERTIFICATE-----\nLEAF\n-----END CERTIFICATE-----\n%s\n' "$inter" | base64 -w0)"
+          # The fixtures name each Secret after its Certificate.
+          awk -F'|' -v k="$ns/$name" -v t="$leaf" -v c="$ica" 'BEGIN{OFS="|"} $1 == k {$2 = t; $3 = c} {print}' \
+            "$S/tls" >"$S/tls.new" && mv "$S/tls.new" "$S/tls" ;;
+        "get pods -A"*) cat "$S/pods" ;;
+        *" delete pod "*) log "delete $2/$5" ;;
+        *) echo "stub kubectl: unexpected: $args" >&2; exit 2 ;;
+      esac
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-ca-test-
+      register: stub_tmp
+
+    - name: Create the secrets and state directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: ["{{ mainbus_secrets_dir }}", "{{ state }}"]
+
+    - name: Write the stub kubectl
+      ansible.builtin.copy:
+        dest: "{{ mainbus_rke2_kubectl }}"
+        content: "{{ stub_kubectl }}"
+        mode: "0755"
+
+    - name: A throwaway age key
+      ansible.builtin.command:
+        cmd: "{{ mainbus_bin_dir }}/age-keygen -o {{ mainbus_age_key }}"
+        creates: "{{ mainbus_age_key }}"
+
+    - name: A throwaway root
+      ansible.builtin.command:
+        argv: ["{{ mainbus_ca_script }}", root, test]
+      environment: "{{ mainbus_ca_script_env }}"
+      changed_when: true
+
+    # Today's CA: self-signed in the cluster, tls.crt and ca.crt the same.
+    - name: The old in-cluster CA
+      ansible.builtin.command:
+        argv: [openssl, req, -x509, -newkey, ec, -pkeyopt, "ec_paramgen_curve:P-256", -nodes, -days, "30",
+               -subj, /O=MainBus/CN=MainBus test root CA, -keyout, "{{ stub_dir }}/old.key",
+               -out, "{{ stub_dir }}/old.crt"]
+        creates: "{{ stub_dir }}/old.crt"
+
+    - name: Run the cases
+      ansible.builtin.include_tasks: stub_case.yml
+      loop:
+        - name: migration from the in-cluster CA
+          ca: old
+          certs: true
+          calls:
+            - replace mainbus-ca with a key
+            - patch mainbus-monitoring/grafana-tls
+            - patch mainbus-vpn/wg-portal-tls
+            - delete mainbus-monitoring/grafana-abc
+        - name: a second run
+          calls: []
+        - name: renewal within the threshold
+          renew_days: 400
+          calls:
+            - replace mainbus-ca with a key
+            - patch mainbus-monitoring/grafana-tls
+            - patch mainbus-vpn/wg-portal-tls
+        - name: a fresh cluster
+          ca: none
+          certs: false
+          calls:
+            - create mainbus-ca with a key
+        - name: the old root's Certificate still there
+          ca: old
+          certs: true
+          old: certificate.cert-manager.io/mainbus-ca
+          refused: old in-cluster root
+          calls: []
+      loop_control:
+        loop_var: case
+        label: "{{ case.name }}"
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

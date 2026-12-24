@@ -1,0 +1,29 @@
+---
+# Vaultwarden (ADR-0007): Vaultwarden. The namespace is in platform/namespaces,
+# shared with vaultwarden-secrets; the secrets are per environment, in
+# clusters/<env>/secrets/vaultwarden; the Ingress certificate is in
+# certificate/, its own Flux step. See README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - pvc.yaml
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+# >>> Branding (README.md, "Branding") >>>
+# Vaultwarden's user stylesheet (branding/README.md), as a ConfigMap with a
+# hash in its name: a change rolls the pod, which reads it at start. The key is
+# the file's name. Flux must not substitute it: it is CSS that no variable of
+# the environment belongs in.
+configMapGenerator:
+  - name: vaultwarden-branding
+    namespace: mainbus-vaultwarden
+    files:
+      - branding/user.vaultwarden.scss.hbs
+    options:
+      labels:
+        app.kubernetes.io/name: vaultwarden
+        app.kubernetes.io/part-of: vaultwarden
+      annotations:
+        kustomize.toolkit.fluxcd.io/substitute: disabled
+# <<< Branding <<<

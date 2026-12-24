@@ -1,0 +1,7 @@
+---
+# Where mainbus aws-bootstrap writes the bootstrap stack's template: in the
+# environment repository (ADR-0040), next to its inventory, committed with
+# it. The account's administrator uploads it in the CloudFormation console
+# (https://docs.hardstaq.com/mainbus/aws.html#the-account-and-the-bootstrap);
+# nothing here talks to AWS.
+aws_bootstrap_file: "{{ mainbus_env_dir }}/aws/bootstrap.yaml"

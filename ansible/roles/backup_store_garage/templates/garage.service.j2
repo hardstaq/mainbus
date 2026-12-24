@@ -1,0 +1,23 @@
+# Managed by MainBus (backup_store_garage).
+[Unit]
+Description=Garage, the backup store (MainBus)
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor={{ backup_store_garage_dir }}
+
+[Service]
+User=garage
+Group=garage
+ExecStart={{ backup_store_garage_binary }} -c {{ backup_store_garage_config }} server
+Environment=RUST_LOG=garage=info
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths={{ backup_store_garage_dir }}
+
+[Install]
+WantedBy=multi-user.target

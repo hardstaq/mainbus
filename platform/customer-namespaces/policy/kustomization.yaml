@@ -1,0 +1,23 @@
+---
+# Customer namespaces (ADR-0024): what Kubernetes itself enforces on them,
+# whatever writes them (the MainBus UI through Git, or a person), and the
+# identity Flux applies the customer repository with. Built into Kubernetes:
+# Validating and Mutating AdmissionPolicies, a PriorityClass and RBAC, and the
+# network boundary, a ClusterNetworkPolicy Canal's Calico enforces; no extra
+# component. See ../README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - quota.yaml
+  - ingress.yaml
+  - service.yaml
+  - certificates.yaml
+  - dashboards.yaml
+  - customer-objects.yaml
+  - bindings.yaml
+  - flux.yaml
+  - network.yaml
+  - priority.yaml
+  - databases.yaml
+  - snapshots.yaml

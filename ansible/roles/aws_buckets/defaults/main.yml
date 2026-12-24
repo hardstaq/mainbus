@@ -1,0 +1,16 @@
+---
+# The two buckets on S3 (ADR-0046, "The buckets"; https://docs.hardstaq.com/mainbus/aws.html#the-buckets):
+# run by playbooks/16-aws-buckets.yml in mainbus up, with the
+# cluster_write key (the logs bucket) and the backup_write key (the backup
+# bucket) that bin/mainbus hands the run. The tests (tests/aws_buckets) set
+# the endpoint to their local harness.
+
+# Where every call goes: AWS's regional endpoints when empty; the tests'
+# harness on loopback otherwise (group_vars, mainbus_aws_endpoint_override).
+aws_buckets_endpoint_override: "{{ mainbus_aws_endpoint_override }}"
+
+# The preflight (roles/preflight, group objectstore on aws) sets these when
+# another group of it already says the same: the typed files missing (its
+# secrets group), the operator's keys missing (its aws group).
+aws_buckets_check_typed_reported: false
+aws_buckets_check_keys_reported: false

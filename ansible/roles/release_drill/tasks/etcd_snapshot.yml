@@ -1,0 +1,30 @@
+---
+# On the first server: an on-demand snapshot, `rke2 etcd-snapshot save
+# --name` (docs.rke2.io, "Backup and Restore", "Creating Snapshots"). RKE2
+# also uploads it to the backup store (etcd-s3 in config.yaml); the restore
+# uses the local file. On-demand snapshots have no retention: the drill
+# deletes it at the end.
+
+- name: Save the snapshot {{ release_drill_etcd_snapshot_name }}
+  ansible.builtin.command:
+    cmd: /usr/bin/rke2 etcd-snapshot save --name {{ release_drill_etcd_snapshot_name }}
+  changed_when: true
+
+- name: Find the snapshot's file
+  ansible.builtin.command:
+    cmd: ls -1t {{ release_drill_etcd_snapshot_dir }}
+  register: release_drill_etcd_ls_cmd
+  changed_when: false
+
+- name: Check that the snapshot's file is there
+  ansible.builtin.assert:
+    that: release_drill_etcd_snapshot_file | length > 0
+    fail_msg: >-
+      No file {{ release_drill_etcd_snapshot_name }}-* in {{ release_drill_etcd_snapshot_dir }} on
+      {{ inventory_hostname }} after the save: {{ release_drill_etcd_ls_cmd.stdout_lines[:5] }}
+    success_msg: "Snapshot {{ release_drill_etcd_snapshot_dir }}/{{ release_drill_etcd_snapshot_file }}"
+
+- name: Note the snapshot's file
+  ansible.builtin.set_fact:
+    release_drill_etcd_snapshot: "{{ release_drill_etcd_snapshot_file }}"
+    release_drill_etcd_snapshot_path: "{{ release_drill_etcd_snapshot_dir }}/{{ release_drill_etcd_snapshot_file }}"

@@ -1,0 +1,99 @@
+---
+# The flux role's side of MainBus's image (tasks/image.yml), against the stub
+# kubectl's ConfigMap (stub_kubectl.py): the ConfigMap mainbus-environment
+# keeps the image Flux runs now, so a new digest reaches Flux only from the
+# mainbus_image role, once the registry has it (stub_run.yml). A fresh
+# install, or one whose ConfigMap has no mainbus_image yet, gets the release
+# file's image at once: Flux 2.9 substitutes strictly, the key must always
+# be there. The CI job image's ci_job_image the same. Imported by
+# stub_run.yml.
+- name: The image the flux role writes into mainbus-environment
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    old_image: git.example.test/mainbus-operator/mainbus:v0.0.9@sha256:{{ '9' * 64 }}
+    old_ci_image: git.example.test/mainbus-operator/ci-job:v0.0.9@sha256:{{ '8' * 64 }}
+    flux_template: "{{ playbook_dir }}/../../ansible/roles/flux/templates/mainbus-environment.yaml.j2"
+    # Over the inventory's, for the whole play.
+    mainbus_rke2_kubectl: "{{ stub_dir }}/kubectl"
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-flux-image-test-
+      register: stub_tmp
+
+    - name: Install the stub kubectl
+      ansible.builtin.copy:
+        src: stub_kubectl.py
+        dest: "{{ stub_dir }}/kubectl"
+        mode: "0755"
+
+    - name: A fresh install, no ConfigMap yet
+      ansible.builtin.include_role:
+        name: flux
+        tasks_from: image
+
+    - name: A fresh install gets the release file's images
+      ansible.builtin.assert:
+        that:
+          - flux_mainbus_image == mainbus_own_image
+          - flux_ci_job_image == mainbus_ci_job_image
+        fail_msg: "{{ flux_mainbus_image | default('undefined') }}"
+        quiet: true
+
+    - name: A ConfigMap from before mainbus_image
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ stub_dir }}/configmap"
+        mode: "0644"
+
+    - name: Run with a ConfigMap without mainbus_image
+      ansible.builtin.include_role:
+        name: flux
+        tasks_from: image
+
+    - name: A ConfigMap without the key gets the release file's image
+      ansible.builtin.assert:
+        that: flux_mainbus_image == mainbus_own_image
+        fail_msg: "{{ flux_mainbus_image | default('undefined') }}"
+        quiet: true
+
+    - name: Flux runs the previous image
+      ansible.builtin.copy:
+        content: "{{ old_image }}"
+        dest: "{{ stub_dir }}/configmap"
+        mode: "0644"
+
+    - name: Flux runs the previous CI job image
+      ansible.builtin.copy:
+        content: "{{ old_ci_image }}"
+        dest: "{{ stub_dir }}/configmap.ci_job_image"
+        mode: "0644"
+
+    - name: Run with the previous image in the ConfigMap
+      ansible.builtin.include_role:
+        name: flux
+        tasks_from: image
+
+    - name: Render the ConfigMap as the role writes it
+      ansible.builtin.set_fact:
+        flux_rendered: "{{ (lookup('ansible.builtin.template', flux_template) | from_yaml).data }}"
+
+    - name: The previous image stays, every other value is the environment's
+      ansible.builtin.assert:
+        that:
+          - mainbus_own_image != old_image
+          - flux_rendered.mainbus_image == old_image
+          - mainbus_ci_job_image != old_ci_image
+          - flux_rendered.ci_job_image == old_ci_image
+          - flux_rendered.keys() | sort == (mainbus_flux_variables.keys() | list + ['backup_cluster_id']) | sort
+          - flux_rendered.mainbus_domain == mainbus_flux_variables.mainbus_domain
+        fail_msg: "{{ flux_rendered | to_json }}"
+        quiet: true
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

@@ -1,0 +1,117 @@
+---
+# The preflight's group objectstore on aws (roles/preflight; https://docs.hardstaq.com/mainbus/aws.html#mainbus-up):
+# reads only, every problem into
+# aws_buckets_check_problems for the preflight's one message.
+# - Each bucket with its kind (logs: cluster_write, backup: backup_write),
+#   where that key is in this run: a name another account holds (403 to
+#   HeadBucket with x-amz-expected-bucket-owner), another region, a read
+#   its policy refuses, and on stage pre and prod a backup bucket without
+#   Object Lock. A bucket that does not exist yet is no problem: mainbus up
+#   creates it.
+# - The typed keys the cluster holds, backup-store and logs-store: declared
+#   in typed_secrets.yml and their files there (said here unless the
+#   preflight's secrets group says it), each decrypted in memory with the
+#   environment's age key (never an operator's key, which only the
+#   operator's own keys decrypt) and asked whose it is
+#   (sts:GetCallerIdentity, files/sts-identity.sh:
+#   curl --aws-sigv4, the key on stdin): its own IAM user,
+#   mainbus-<env>-backup-store or -logs-store, in the environment's
+#   account; an operator's key or another account's is refused.
+- name: Nothing read yet
+  ansible.builtin.set_fact:
+    aws_buckets_check_problems: []
+    aws_buckets_check_identities: {}
+
+- name: Read each bucket with its key
+  ansible.builtin.include_tasks: check_bucket.yml
+  loop: "{{ aws_buckets_list | rejectattr('kind', 'in', aws_buckets_missing_kinds) | list }}"
+  loop_control:
+    loop_var: aws_buckets_item
+    label: "{{ aws_buckets_item.what }} {{ aws_buckets_item.bucket }}"
+
+- name: The typed keys declared and there
+  ansible.builtin.stat:
+    path: "{{ aws_buckets_secrets_dir }}/{{ item.file }}"
+  loop: "{{ aws_buckets_typed }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: aws_buckets_typed_files
+
+- name: Which typed keys can be asked
+  ansible.builtin.set_fact:
+    aws_buckets_typed_undeclared: >-
+      {{ aws_buckets_typed | map(attribute='file')
+         | reject('in', mainbus_typed_secrets | default([]) | map(attribute='file') | list) | list }}
+    aws_buckets_typed_ready: >-
+      {{ aws_buckets_typed_files.results | selectattr('stat.exists') | map(attribute='item')
+         | selectattr('file', 'in', mainbus_typed_secrets | default([]) | map(attribute='file') | list) | list
+         if (mainbus_bin_dir ~ '/sops') is file and mainbus_age_key is file else [] }}
+
+# Each key into memory only (no_log), as roles/object_store reads them.
+- name: Decrypt the typed keys with the environment's age key
+  ansible.builtin.command:
+    argv:
+      - "{{ mainbus_bin_dir }}/sops"
+      - decrypt
+      - --extract
+      - '["stringData"]'
+      - "{{ aws_buckets_secrets_dir }}/{{ item.file }}"
+  environment:
+    SOPS_AGE_KEY_FILE: "{{ mainbus_age_key }}"
+  loop: "{{ aws_buckets_typed_ready }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: aws_buckets_typed_read
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Ask STS whose each typed key is
+  ansible.builtin.command:
+    argv:
+      - "{{ aws_buckets_sts_identity }}"
+      - "{{ aws_buckets_sts_endpoint }}"
+      - "{{ aws_buckets_region }}"
+    stdin: "{{ aws_buckets_key['access-key-id'] }}\n{{ aws_buckets_key['secret-access-key'] }}"
+    stdin_add_newline: true
+  vars:
+    aws_buckets_key: "{{ item.stdout | from_yaml }}"
+  loop: "{{ aws_buckets_typed_read.results | selectattr('rc', 'eq', 0)
+            | selectattr('stdout', 'search', '(?m)^access-key-id: ')
+            | selectattr('stdout', 'search', '(?m)^secret-access-key: ') | list }}"
+  register: aws_buckets_typed_sts
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Judge the buckets and the typed keys
+  ansible.builtin.set_fact:
+    aws_buckets_check_problems: >-
+      {{ (['The keys the buckets are read with are not in this run: ' ~ aws_buckets_missing_kinds | join(', ')
+           ~ '. Run mainbus up -e ' ~ aws_buckets_env ~ ', which decrypts them'
+           ~ ' (https://docs.hardstaq.com/mainbus/aws.html#how-a-run-gets-the-keys).']
+          if aws_buckets_missing_kinds | length > 0 and not aws_buckets_check_keys_reported | bool
+          else [])
+         + aws_buckets_check_problems
+         + (['typed_secrets.yml does not declare ' ~ aws_buckets_typed_undeclared | join(', ') ~ ': on aws'
+             ~ ' the cluster reaches S3 with the access keys of the IAM users mainbus-' ~ aws_buckets_env
+             ~ '-backup-store and -logs-store, typed in (examples/environments/aws-sample has both).']
+            if aws_buckets_typed_undeclared | length > 0 and not aws_buckets_check_typed_reported | bool else [])
+         + (['Typed keys missing: ' ~ (aws_buckets_typed_files.results | rejectattr('stat.exists')
+                                       | map(attribute='item.file') | join(', '))
+             ~ '. Type each with mainbus secret-set -e ' ~ aws_buckets_env ~ ' --file <file>'
+             ~ ' (https://docs.hardstaq.com/mainbus/aws.html#the-buckets).']
+            if aws_buckets_typed_files.results | rejectattr('stat.exists') | list | length > 0
+               and not aws_buckets_check_typed_reported | bool else [])
+         + (['Cannot read ' ~ (aws_buckets_typed_read.results | default([])
+                               | rejectattr('stdout', 'search', '(?m)^secret-access-key: ')
+                               | map(attribute='item.file') | join(' and '))
+             ~ ' with ' ~ mainbus_age_key ~ ' (sops decrypt, or no access-key-id and secret-access-key in it).'
+             ~ ' Type it again with mainbus secret-set -e ' ~ aws_buckets_env ~ ' --file <file> --force.']
+            if aws_buckets_typed_read.results | default([])
+               | rejectattr('stdout', 'search', '(?m)^secret-access-key: ') | list | length > 0 else [])
+         + (aws_buckets_typed_sts.results | default([])
+            | map(attribute='stdout') | zip(aws_buckets_typed_sts.results | default([])
+                                           | map(attribute='item.item.name'))
+            | map('mainbus_aws_typed_identity_pair', aws_buckets_env, aws_buckets_account) | select | list) }}

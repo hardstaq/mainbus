@@ -1,0 +1,31 @@
+---
+# The platform database: CPU by sizing, memory by db.memory_mib.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: platform
+  namespace: fixture
+spec:
+  resources:
+    requests:
+      cpu: ${sizing_db_postgres_requests_cpu:=350m}
+      memory: ${db_memory}
+    limits:
+      memory: ${db_memory}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: pooler-app
+  namespace: fixture
+spec:
+  template:
+    spec:
+      containers:
+        - name: pgbouncer
+          resources:
+            requests:
+              cpu: ${sizing_db_pooler_app_requests_cpu:=20m}
+              memory: ${sizing_db_pooler_app_requests_memory:=64Mi}
+            limits:
+              memory: ${sizing_db_pooler_app_limits_memory:=128Mi}

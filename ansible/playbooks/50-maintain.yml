@@ -1,0 +1,38 @@
+---
+# `mainbus maintain <environment>`: OS updates and RKE2 upgrades, one server
+# at a time (ADR-0002, ADR-0014): check the cluster, on Hetzner Cloud stop
+# keepalived so the VPN address moves (ADR-0038), drain, update into a
+# snapshot, reboot if there is one, wait until healthy, keepalived back,
+# uncordon, wait for Longhorn. The first failure stops the run; the node it
+# failed on stays cordoned. See https://docs.hardstaq.com/mainbus/maintenance.html.
+#
+# The host firewall first (ADR-0028), so every update snapshot is made with
+# the ruleset the environment declares, and a change to it reaches every
+# node with a maintenance run as well as with `mainbus up`.
+#
+# The preflight first: the workstation, environment.yml, that the
+# environment is not stopped, and on stage prod the maintenance window
+# (ADR-0032).
+- name: Preflight
+  ansible.builtin.import_playbook: preflight.yml
+  vars:
+    preflight_command: maintain
+    preflight_checks: [workstation, environment, window, running]
+
+- name: Host firewall, one node at a time
+  hosts: mainbus_nodes
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  max_fail_percentage: 0
+  roles:
+    - node_firewall
+
+- name: Rolling maintenance of the RKE2 servers
+  hosts: rke2_servers
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+  max_fail_percentage: 0
+  roles:
+    - node_maintenance

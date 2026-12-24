@@ -1,0 +1,208 @@
+---
+# The cases of mainbus_aws_problems (ansible/filter_plugins/mainbus_aws.py),
+# run by test_aws_env.py on the aws sample's environment.yml: each case
+# merges env into the sample's mainbus_env (dicts deeply, anything else
+# replaced), nodes into its nodes' private addresses, and may set the
+# provider's addresses (provider), the nodes' public ones (hosts) or the
+# environment's name (env_name); drop removes dotted keys, many_sources
+# sets that many /32 operator sources. search: what the problems must say,
+# one pattern per problem, exactly that many; none: the case passes.
+sample_passes:
+  - name: the sample as it is
+  - name: pod traffic encryption absent on a family Nitro encrypts
+    drop: [network.encrypt_pod_traffic]
+  - name: an instance family Nitro does not encrypt, with WireGuard
+    env: {aws: {instance_type: m5.2xlarge}, network: {encrypt_pod_traffic: true}}
+  - name: another in-transit family in clear
+    env: {aws: {instance_type: m7i-flex.2xlarge}}
+  - name: another EU region and zone, the backups in another country
+    env:
+      aws: {region: eu-north-1, zone_id: eun1-az3, backup_region: eu-west-3}
+      backup_store: {region: eu-west-3, endpoint: "https://s3.eu-west-3.amazonaws.com"}
+  - name: single operator addresses
+    env: {firewall: {operator_sources: [198.51.100.7/32, 198.51.100.8/32]}}
+  - name: volumes within gp3's bounds
+    env: {aws: {volumes: {root_gb: 60, data_gb: 400, images_gb: 50, data_iops: 12000, data_throughput: 500}}}
+  - name: a bucket name taken elsewhere, with a suffix, and its logs bucket
+    env: {backup_store: {bucket: mainbusawssample7}, logs: {bucket: mainbusawssample7logs}}
+  - name: no budget
+    drop: [aws.budget]
+  - name: a name of 18 characters
+    env_name: aws-sample-18chars
+    env: {backup_store: {bucket: mainbusawssample18chars}, logs: {bucket: mainbusawssample18charslogs}}
+
+refused:
+  - name: a region outside the EU
+    env: {aws: {region: us-east-1}}
+    search: ["aws.region .* must be an EU region"]
+  - name: a zone of another region
+    env: {aws: {zone_id: use1-az1}}
+    search: ["aws.zone_id .*like euc1-az2.*Found: use1-az1"]
+  - name: an AZ name instead of its ID
+    env: {aws: {zone_id: eu-central-1b}}
+    search: ["AZ name .*is not.*Found: eu-central-1b"]
+  - name: the backups in the cluster's country
+    env:
+      aws: {backup_region: eu-central-1}
+      backup_store: {region: eu-central-1, endpoint: "https://s3.eu-central-1.amazonaws.com"}
+    search: ["aws.backup_region .* another country .*Germany"]
+  - name: the backups outside the EU
+    env:
+      aws: {backup_region: us-west-2}
+      backup_store: {region: us-west-2}
+    search: ["aws.backup_region .*Found: us-west-2"]
+  - name: the backup store's region not the backup region
+    env: {backup_store: {region: eu-west-2}}
+    search: ["backup_store.region .* must be aws.backup_region"]
+  - name: the global S3 endpoint
+    env: {backup_store: {endpoint: "https://s3.amazonaws.com"}}
+    search: ["backup_store.endpoint .*https://s3.eu-west-1.amazonaws.com"]
+  - name: a Graviton family
+    env: {aws: {instance_type: m7g.2xlarge}, network: {encrypt_pod_traffic: true}}
+    search: ["must be x86_64: m7g is an Arm family"]
+  - name: a Graviton burstable
+    env: {aws: {instance_type: t4g.xlarge}, network: {encrypt_pod_traffic: true}}
+    search: ["t4g is an Arm family"]
+  - name: a Graviton network family
+    env: {aws: {instance_type: c7gn.2xlarge}, network: {encrypt_pod_traffic: true}}
+    search: ["c7gn is an Arm family"]
+  - name: the first Graviton
+    env: {aws: {instance_type: a1.xlarge}, network: {encrypt_pod_traffic: true}}
+    search: ["a1 is an Arm family"]
+  - name: pod traffic in clear on a family Nitro does not encrypt
+    env: {aws: {instance_type: m5.2xlarge}}
+    search: ["encrypt_pod_traffic must be true .*m5.2xlarge.*m5 is not one"]
+  - name: pod traffic in clear by default on a family Nitro does not encrypt
+    env: {aws: {instance_type: t3.2xlarge}}
+    drop: [network.encrypt_pod_traffic]
+    search: ["encrypt_pod_traffic must be true.*Found: absent"]
+  - name: no instance type's shape
+    env: {aws: {instance_type: big}}
+    search: ["aws.instance_type .* is an EC2 instance type"]
+  - name: another number of nodes than hosts
+    env: {aws: {nodes: 4}}
+    search: ["aws.nodes is 4, but the inventory has 3 hosts"]
+  - name: an account id as a number
+    env: {aws: {account_id: 123456789012}}
+    search: ["aws.account_id .* 12 digits written as a string"]
+  - name: an account id too short
+    env: {aws: {account_id: "12345"}}
+    search: ["aws.account_id .*Found: 12345"]
+  - name: an unknown key of the section
+    env: {aws: {zone: euc1-az2}}
+    search: ["aws in .* has no key zone"]
+  - name: an unknown key of the network
+    env: {aws: {network: {gateway: 10.0.1.1}}}
+    search: ["aws.network in .* has only cidr.*gateway"]
+  - name: a VPC larger than a /16
+    env: {aws: {network: {cidr: 10.0.0.0/8}}}
+    search: ["aws.network.cidr .* from a /16 to a /28"]
+  - name: a network that is no network
+    env: {aws: {network: {loadbalancer: 10.0.2.1/24}}}
+    search: ["aws.network.loadbalancer .* must be IPv4 networks"]
+  - name: the load balancer's subnet outside the VPC
+    env: {aws: {network: {loadbalancer: 10.1.2.0/24}}}
+    search: ["must be inside aws.network.cidr"]
+  - name: the two subnets overlap
+    env: {aws: {network: {loadbalancer: 10.0.1.0/25}}}
+    search: ["subnets that do not overlap"]
+  - name: a node outside the node subnet
+    nodes: {mainbus-node-2: 10.0.3.12}
+    search: ["mainbus-node-2 10.0.3.12 outside it"]
+  - name: a node on the subnet's router
+    nodes: {mainbus-node-1: 10.0.1.1}
+    search: ["AWS keeps the first four addresses .*mainbus-node-1 10.0.1.1 "]
+  - name: a node on the subnet's reserved third address
+    nodes: {mainbus-node-1: 10.0.1.3}
+    search: ["AWS keeps .*mainbus-node-1 10.0.1.3 "]
+  - name: a node on the subnet's last address
+    nodes: {mainbus-node-3: 10.0.1.255}
+    search: ["AWS keeps .*mainbus-node-3 10.0.1.255 "]
+  - name: the VPN address on a reserved address
+    env: {aws: {network: {vpn_private_ip: 10.0.1.2}}}
+    search: ["AWS keeps .*vpn_private_ip 10.0.1.2 "]
+  - name: the VPN address outside the node subnet
+    env: {aws: {network: {vpn_private_ip: 10.0.2.10}}}
+    search: ["vpn_private_ip 10.0.2.10 .* is outside aws.network.nodes"]
+  - name: the VPN address a node's own
+    env: {aws: {network: {vpn_private_ip: 10.0.1.12}}}
+    search: ["used twice .*10.0.1.12"]
+  - name: the VPN address no address
+    env: {aws: {network: {vpn_private_ip: vpn}}}
+    search: ["vpn_private_ip .* is an IPv4 address"]
+  - name: two nodes on one address
+    nodes: {mainbus-node-2: 10.0.1.11}
+    search: ["used twice .*10.0.1.11"]
+  - name: an operator source wider than one address
+    env: {firewall: {operator_sources: [198.51.100.0/24]}}
+    search: ["operator_sources on aws .*/32.*198.51.100.0/24"]
+  - name: the open source next to others
+    env: {firewall: {operator_sources: [0.0.0.0/0, 198.51.100.7/32]}}
+    search: ["operator_sources on aws .*Found: 0.0.0.0/0"]
+  - name: too many operator sources for a security group
+    many_sources: 41
+    search: ["lists 41 addresses: at most 40"]
+  - name: the whole VPC trusted as a node network
+    env: {firewall: {node_networks: [10.0.0.0/16]}}
+    search: ["node_networks on aws is exactly \\[10.0.1.0/24\\]"]
+  - name: the load balancer's subnet trusted as a node network
+    env: {firewall: {node_networks: [10.0.1.0/24, 10.0.2.0/24]}}
+    search: ["node_networks on aws is exactly"]
+  - name: the data volume below gp3's baseline IOPS
+    env: {aws: {volumes: {data_iops: 2000}}}
+    search: ["data_iops .*from 3000"]
+  - name: more IOPS than gp3 gives
+    env: {aws: {volumes: {data_iops: 90000, data_gb: 1000}}}
+    search: ["data_iops .*to 80000"]
+  - name: more IOPS than 500 per GiB
+    env: {aws: {volumes: {data_iops: 20000, data_gb: 20}}}
+    search: ["data_iops .*500 per GiB"]
+  - name: more throughput than a quarter of the IOPS
+    env: {aws: {volumes: {data_throughput: 1000}}}
+    search: ["data_throughput .*a quarter of data_iops"]
+  - name: a root volume too small
+    env: {aws: {volumes: {root_gb: 10}}}
+    search: ["aws.volumes.root_gb .* from 20"]
+  - name: a size as text
+    env: {aws: {volumes: {data_gb: "100"}}}
+    search: ["aws.volumes.data_gb .*Found: 100"]
+  - name: an unknown volume key
+    env: {aws: {volumes: {swap_gb: 4}}}
+    search: ["aws.volumes .* has only root_gb.*swap_gb"]
+  - name: volumes that are no map
+    env: {aws: {volumes: 100}}
+    search: ["aws.volumes .* maps root_gb"]
+  - name: a budget of nothing
+    env: {aws: {budget: {monthly_usd: 0, email: ops@example.com}}}
+    search: ["aws.budget .* monthly_usd"]
+  - name: a budget without its mail
+    drop: [aws.budget.email]
+    search: ["aws.budget .*exactly monthly_usd .* and email"]
+  - name: a virtualization section
+    env: {virtualization: {infra_replicas: 2}}
+    search: ["virtualization section: on aws no node runs KubeVirt"]
+  - name: a backup bucket with hyphens
+    env: {backup_store: {bucket: mainbus-aws-sample}}
+    search: ["backup_store.bucket .* is mainbusawssample", "logs.bucket .*mainbus-aws-samplelogs"]
+  - name: another environment's backup bucket
+    env: {backup_store: {bucket: mainbusother}, logs: {bucket: mainbusotherlogs}}
+    search: ["backup_store.bucket .* is mainbusawssample.*Found: mainbusother"]
+  - name: a logs bucket not named after the backup bucket
+    env: {logs: {bucket: mainbuslogs}}
+    search: ["logs.bucket .*mainbusawssamplelogs.*Found: mainbuslogs"]
+  - name: no provider addresses
+    provider: {}
+    search: ["mainbus_provider_addresses.loadbalancer, mainbus_provider_addresses.vpn .*Run mainbus reserve"]
+  - name: a node without its Elastic IP
+    hosts: {mainbus-node-2: ""}
+    search: ["mainbus-node-2's ansible_host .*Run mainbus reserve"]
+  - name: a VPN endpoint on flannel's port
+    env: {vpn: {endpoint: "198.51.100.20:51820"}}
+    search: ["vpn.endpoint on aws is the VPN's Elastic IP on port 51821, 198.51.100.20:51821"]
+  - name: a VPN endpoint on another address
+    env: {vpn: {endpoint: "198.51.100.99:51821"}}
+    search: ["vpn.endpoint on aws"]
+  - name: a name longer than 18 characters
+    env_name: aws-sample-nineteen
+    env: {backup_store: {bucket: mainbusawssamplenineteen}, logs: {bucket: mainbusawssamplenineteenlogs}}
+    search: ["name aws-sample-nineteen has 19 characters: at most 18"]

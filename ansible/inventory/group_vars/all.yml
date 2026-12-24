@@ -1,0 +1,1364 @@
+---
+# Shared by every environment: the variables the roles read, derived from
+# the environment's mainbus_env (environments/<env>/inventory/environment.yml,
+# https://docs.hardstaq.com/mainbus/environments.html). Nothing here is environment-specific; a value that
+# differs between environments belongs in environment.yml, not here.
+#
+# Every value is a reference, evaluated lazily, so each play and host sees
+# the environment's current file.
+
+# Paths, derived from where things are so both can live anywhere. The
+# environment's name is its directory's. Two roots: the environment's data
+# (environments/<env>, clusters/<env>, .sops.yaml), two levels above the
+# environment's directory: its environment repository (ADR-0040); and the
+# code (releases/, scripts/, cli/, ansible.cfg), MAINBUS_CODE_DIR
+# when set (bin/mainbus exports it), else two levels above the playbook
+# (every playbook sits at ansible/playbooks/ or tests/<suite>/). The
+# preflight checks the code root holds ansible.cfg.
+mainbus_env_dir: "{{ inventory_dir | dirname }}"
+mainbus_environment: "{{ mainbus_env_dir | basename }}"
+mainbus_data_dir: "{{ mainbus_env_dir | dirname | dirname }}"
+mainbus_code_dir: "{{ lookup('ansible.builtin.env', 'MAINBUS_CODE_DIR') or (playbook_dir | dirname | dirname) }}"
+mainbus_release: "{{ mainbus_env.release }}"
+# The installation's stage (ADR-0027): lab, pre or prod. A missing key is
+# prod, so a forgotten one fails safe.
+mainbus_stage: "{{ mainbus_env.stage | default('prod') }}"
+# The test domains whose mail the relay discards: the addresses of the
+# simulated users of load tests (ADR-0027, ADR-0018;
+# platform/mail-relay/README.md, "Test domains: accepted and discarded").
+# On stage lab and pre the Mail Relay accepts mail for them and discards
+# it, so nothing addressed there
+# reaches the upstream provider. Never on prod: a missing stage is prod, and
+# there the relay has no such rule. Fixed here, not a setting of
+# environment.yml.
+mainbus_mail_discard_domains: "{{ ['nauvis.test'] if mainbus_stage in ['lab', 'pre'] else [] }}"
+# The relay's two tables for them, each domain with its subdomains, as the
+# Flux variables mail_discard_access (check_recipient_access in
+# smtpd_recipient_restrictions: accept them before the DNS check of the
+# recipient's domain, which refuses them with 450 4.1.2) and
+# mail_discard_transport (transport_maps: the discard transport). On prod
+# static:DUNNO (a lookup that decides nothing) and empty (no transport_maps).
+mainbus_mail_discard_keys: >-
+  {{ mainbus_mail_discard_domains | zip(mainbus_mail_discard_domains | map('regex_replace', '^', '.')) | flatten }}
+mainbus_mail_discard_access: >-
+  {{ ('inline:{ ' ~ (mainbus_mail_discard_keys | map('regex_replace', '$', '=test_domain_discard') | join(', ')) ~ ' }')
+     if mainbus_mail_discard_domains else 'static:DUNNO' }}
+mainbus_mail_discard_transport: >-
+  {{ ('inline:{ ' ~ (mainbus_mail_discard_keys | map('regex_replace', '$', '=discard:test-domain') | join(', ')) ~ ' }')
+     if mainbus_mail_discard_domains else '' | string }}
+mainbus_release_file: "{{ mainbus_code_dir }}/releases/{{ mainbus_release }}.yaml"
+mainbus_secrets_dir: "{{ mainbus_env_dir }}/.secrets"
+mainbus_ssh_key: "{{ mainbus_secrets_dir }}/id_ed25519"
+mainbus_known_hosts: "{{ mainbus_secrets_dir }}/known_hosts"
+mainbus_kubeconfig: "{{ mainbus_secrets_dir }}/kubeconfig"
+mainbus_image_cache: "{{ lookup('ansible.builtin.env', 'HOME') }}/.cache/mainbus/images"
+
+# The release this environment runs, and generated per-environment secrets.
+# Lookups run on the controller and are evaluated lazily, so every play and
+# every host sees the same values.
+release: "{{ lookup('ansible.builtin.file', mainbus_release_file) | from_yaml }}"
+
+# Where Flux reads this environment's platform layer: always clusters/<name>.
+mainbus_flux_sync:
+  url: "{{ mainbus_env.flux_sync.url }}"
+  ref: "{{ mainbus_env.flux_sync.ref }}"
+  path: clusters/{{ mainbus_environment }}
+  known_hosts: "{{ mainbus_env.flux_sync.known_hosts }}"
+  # Shown in the error message if the key is not yet allowed on the
+  # repository: the gh command where the repository is on GitHub, else what
+  # to add on whatever hosts it.
+  deploy_key_hint: >-
+    {{ ('gh repo deploy-key add ' ~ mainbus_secrets_dir ~ '/flux-deploy-key.pub -R '
+        ~ mainbus_env.flux_sync.url | regex_replace('^ssh://git@github\.com/(.+?)(\.git)?$', '\1')
+        ~ ' -t mainbus-' ~ mainbus_environment ~ '-flux')
+       if mainbus_env.flux_sync.url is match('ssh://git@github\.com/')
+       else (mainbus_secrets_dir ~ '/flux-deploy-key.pub as a deploy key of ' ~ mainbus_env.flux_sync.url
+             ~ ' on its Git host, titled mainbus-' ~ mainbus_environment ~ '-flux') }}
+mainbus_flux_deploy_key: "{{ mainbus_secrets_dir }}/flux-deploy-key"
+# >>> Two sources (ADR-0040; https://docs.hardstaq.com/mainbus/environments.html#two-sources) >>>
+# Every environment reads the code from a second Git source: the
+# GitRepository mainbus of its clusters/<env>/platform.yaml, at code.url and
+# code.ref of its environment.yml (required; a full ref, a branch or a tag:
+# mainbus_code_problems), which the ConfigMap publishes (mainbus_code_url,
+# mainbus_code_ref, mainbus_release), read with its own deploy key
+# flux-code-key (Secret mainbus-code). flux_sync names the environment
+# repository.
+mainbus_code:
+  url: "{{ mainbus_env.code.url }}"
+  ref: "{{ mainbus_env.code.ref }}"
+  known_hosts: "{{ mainbus_env.code.known_hosts | default(mainbus_env.flux_sync.known_hosts) }}"
+  deploy_key_hint: >-
+    {{ ('gh repo deploy-key add ' ~ mainbus_secrets_dir ~ '/flux-code-key.pub -R '
+        ~ mainbus_env.code.url | regex_replace('^ssh://git@github\.com/(.+?)(\.git)?$', '\1')
+        ~ ' -t mainbus-' ~ mainbus_environment ~ '-code')
+       if mainbus_env.code.url is match('ssh://git@github\.com/')
+       else (mainbus_secrets_dir ~ '/flux-code-key.pub as a deploy key of ' ~ mainbus_env.code.url
+             ~ ' on its Git host, titled mainbus-' ~ mainbus_environment ~ '-code') }}
+mainbus_flux_code_key: "{{ mainbus_secrets_dir }}/flux-code-key"
+# The Git sources flux_access checks, each with its own key, URL, ref and
+# pinned host keys: the environment's (the FluxInstance's sync, Secret
+# flux-system) and the code (Secret mainbus-code). The flux role applies
+# one Secret per source.
+mainbus_flux_sources: >-
+  {{ [{'name': 'flux-system', 'what': 'the environment repository',
+       'url': mainbus_flux_sync.url, 'ref': mainbus_flux_sync.ref, 'key': mainbus_flux_deploy_key,
+       'known_hosts': mainbus_flux_sync.known_hosts, 'hint': mainbus_flux_sync.deploy_key_hint},
+      {'name': 'mainbus-code', 'what': 'the code repository',
+       'url': mainbus_code.url, 'ref': mainbus_code.ref, 'key': mainbus_flux_code_key,
+       'known_hosts': mainbus_code.known_hosts, 'hint': mainbus_code.deploy_key_hint}] }}
+# <<< Two sources <<<
+mainbus_ssh_public_key: "{{ lookup('ansible.builtin.file', mainbus_ssh_key ~ '.pub') }}"
+# Read only: env_secrets makes the RKE2 token before the first node exists
+# (tasks/rke2_token.yml), and nothing else may make one: an existing
+# cluster never gets a new token (https://docs.hardstaq.com/mainbus/operator-records.html). Missing here,
+# the run stops instead.
+mainbus_rke2_token: "{{ lookup('ansible.builtin.file', mainbus_secrets_dir ~ '/rke2-token') }}"
+
+# What Flux gets: the flux role publishes these as the ConfigMap
+# flux-system/mainbus-environment, and every ${var} in platform/ and
+# clusters/<env>/ must be one of its keys (mainbus test). The environment's
+# name, its stage (mainbus_stage, ADR-0027), its domain, the operator's
+# authentik user names as operator_usernames (comma separated, ADR-0024), the
+# Longhorn replica count, the KubeVirt infra replicas (only where the VM
+# component is selected, mainbus_vm_component below), the outbound mail settings
+# as mail_<key> (ADR-0018) with the relay's discard tables for the test
+# domains as mail_discard_access and mail_discard_transport (above), the operator's alert receiver as alerting_receiver
+# (webhook or discord, mainbus_alerting_receiver below; https://docs.hardstaq.com/mainbus/alerts.html) and,
+# only for a webhook, as alerting_webhook_url, alerting_webhook_port and
+# alerting_webhook_peers (mainbus_alerting_webhook_peers, below), each public
+# address as <name>_ip (mainbus_addresses), the internal Traefik address as
+# traefik_vpn_ip, the backup gateway's as backup_gateway_ip, the VPN peers' DNS
+# as vpn_dns_ip, the service CIDR as
+# service_cidr and the VPN peers' network as vpn_peer_cidr (Cluster networks,
+# below), on hcloud and aws only the proxies Traefik trusts as ingress_trusted_ips
+# (mainbus_ingress_trusted_ips, below), each component's exposure as
+# <key>_entrypoints (ADR-0026) and as written, vpn or public, as <key>_exposure
+# (the MainBus UI says which tools need the VPN), each platform hostname as
+# <key>_host (mainbus_hosts, below), the fallback support mail as support_email
+# (ADR-0025), the Kubernetes API server's URL as a workstation reaches it as
+# api_server_url (https://<mainbus_api_endpoint>:6443, below; the MainBus UI's
+# command line page), the base64url of the environment's name as headlamp_context_b64
+# (Headlamp's in-cluster context is named after the environment; its post-logout
+# URI carries it, below), the customer namespaces' quota defaults and ceilings
+# as customer_* (ADR-0024), MainBus's own image as mainbus_image (ADR-0029), the
+# backup object store as backup_store_endpoint, backup_store_bucket and
+# backup_store_region (ADR-0031), the code's URL and ref and the
+# release as mainbus_code_url, mainbus_code_ref and mainbus_release (the
+# GitRepository mainbus of clusters/<env>/platform.yaml; Two sources, above),
+# Prometheus's retention, volume and size limit as prometheus_retention,
+# prometheus_volume and prometheus_retention_size (below), Forgejo's limits
+# as forgejo_volume, forgejo_quota_total and forgejo_lfs_max_file_size (below),
+# authentik's web workers per server pod as authentik_web_workers (below),
+# Loki's retention, volume and bucket as loki_retention, loki_volume and
+# logs_bucket (its endpoint and region are the backup store's), the platform
+# database's sizes as db_volume, db_wal_volume, db_memory, db_shared_buffers and db_effective_cache_size,
+# Vaultwarden's volume as vaultwarden_volume, and the backups' retention as
+# backup_db_retention, backup_volume_daily_retain, backup_volume_weekly_retain,
+# backup_volume_concurrency and backup_etcd_weekly_min_age, and the backup
+# bucket's Object Lock check as backup_object_lock_retention (<days>d) and
+# backup_object_lock_check_suspend ('true' but on hcloud and aws stage pre and prod)
+# (below, "Sizes and retention"), and the sizing section's overrides as
+# sizing_<dir>_<workload>_<requests|limits>_<cpu|memory>, none without one
+# (below, "Sizing per environment"). The flux role adds backup_cluster_id, read from the cluster
+# (roles/flux/tasks/cluster-id.yml).
+mainbus_flux_variables: >-
+  {{ {'mainbus_environment': mainbus_environment, 'mainbus_stage': mainbus_stage,
+      'mainbus_domain': mainbus_domain,
+      'operator_usernames': mainbus_env.operator.usernames | join(','),
+      'traefik_vpn_ip': mainbus_traefik_vpn_ip,
+      'backup_gateway_ip': mainbus_backup_gateway_ip,
+      'vpn_dns_ip': mainbus_vpn_dns_ip,
+      'service_cidr': mainbus_service_cidr,
+      'vpn_peer_cidr': mainbus_vpn_peer_cidr,
+      'storage_replicas': mainbus_env.storage.replicas | string,
+      'mail_upstream_host': mainbus_env.mail.upstream.host | string,
+      'mail_upstream_port': mainbus_env.mail.upstream.port | string,
+      'mail_from': mainbus_env.mail.from | string,
+      'mail_from_name': mainbus_env.mail.from_name | string,
+      'mail_reply_to': mainbus_env.mail.reply_to | string,
+      'mail_sender_domain': mainbus_env.mail.sender_domain | string,
+      'mail_discard_access': mainbus_mail_discard_access,
+      'mail_discard_transport': mainbus_mail_discard_transport,
+      'support_email': mainbus_env.support.email | string,
+      'api_server_url': 'https://' ~ mainbus_api_endpoint ~ ':6443',
+      'headlamp_context_b64': mainbus_headlamp_context_b64,
+      'alerting_receiver': mainbus_alerting_receiver,
+      'backup_store_endpoint': mainbus_env.backup_store.endpoint | string,
+      'backup_store_bucket': mainbus_env.backup_store.bucket | string,
+      'backup_store_region': mainbus_env.backup_store.region | string,
+      'prometheus_retention': mainbus_env.metrics.retention | string,
+      'prometheus_volume': mainbus_prometheus_volume_gib ~ 'Gi',
+      'prometheus_retention_size': mainbus_prometheus_retention_size,
+      'forgejo_volume': mainbus_env.forgejo.volume_gib ~ 'Gi',
+      'forgejo_quota_total': mainbus_env.forgejo.quota_gib ~ 'GiB',
+      'forgejo_lfs_max_file_size': (mainbus_env.forgejo.lfs_max_file_mib | int * 1048576) | string,
+      'authentik_web_workers': mainbus_authentik_web_workers | string,
+      'mainbus_image': mainbus_own_image}
+     | combine(mainbus_sizing_flux_variables)
+     | combine(mainbus_sizing_overrides)
+     | combine(dict(mainbus_addresses.keys() | map('regex_replace', '$', '_ip')
+                    | zip(mainbus_addresses.values())))
+     | combine(dict(mainbus_env.exposure.keys() | map('regex_replace', '$', '_entrypoints')
+                    | zip(mainbus_env.exposure.values() | map('extract', mainbus_exposure_entrypoints))))
+     | combine(dict(mainbus_env.exposure.keys() | map('regex_replace', '$', '_exposure')
+                    | zip(mainbus_env.exposure.values() | map('string'))))
+     | combine(dict(mainbus_hosts.keys() | map('regex_replace', '$', '_host') | zip(mainbus_hosts.values())))
+     | combine(mainbus_customer_flux_variables)
+     | combine(mainbus_ci_variables)
+     | combine({'alerting_webhook_url': mainbus_alerting_webhook.url | default('') | string,
+                'alerting_webhook_peers': mainbus_alerting_webhook_peers,
+                'alerting_webhook_port': mainbus_alerting_webhook.port | default('') | string}
+               if mainbus_alerting_receiver == 'webhook' else {})
+     | combine({'ingress_trusted_ips': mainbus_ingress_trusted_ips} if mainbus_provider in ['hcloud', 'aws'] else {})
+     | combine({'virtualization_infra_replicas': mainbus_env.virtualization.infra_replicas | string}
+               if mainbus_vm_component | bool else {})
+     | combine({'mainbus_code_url': mainbus_code.url | string, 'mainbus_code_ref': mainbus_code.ref | string,
+                'mainbus_release': mainbus_release | string}) }}
+
+# Headlamp's in-cluster context is named after the environment
+# (platform/headlamp, inClusterContextName: ${mainbus_environment}), and
+# Headlamp returns after signing out to /encoded-clusters/<base64url of that
+# name, without padding>/login, which authentik's blueprint registers
+# (platform/authentik/blueprints/headlamp.yaml). Flux cannot encode, so the
+# encoded name is a variable of its own. mainbus test checks the two agree.
+mainbus_headlamp_context_b64: >-
+  {{ mainbus_environment | b64encode | replace('+', '-') | replace('/', '_') | regex_replace('=+$', '') }}
+
+# The VM component (platform/vms: KubeVirt and CDI) runs where
+# environment.yml has a virtualization section: its
+# clusters/<env>/platform.yaml then selects layouts/components/vms; mainbus
+# test checks the two agree. Only there does Flux get
+# virtualization_infra_replicas: an environment without it (Hetzner Cloud,
+# ADR-0038) leaves both out.
+mainbus_vm_component: "{{ 'virtualization' in (mainbus_env | default({})) }}"
+
+# >>> Alert receiver (https://docs.hardstaq.com/mainbus/alerts.html#receivers and "Network path") >>>
+# Which receiver the operator's alerts go to: environment.yml's alerting has
+# exactly one of webhook or discord (mainbus_env_problems). It reaches Flux
+# as alerting_receiver, the Component that the Flux Kustomizations
+# monitoring-metrics and monitoring-alerts select (platform/monitoring-metrics/
+# <receiver>, platform/monitoring-alerts/<receiver>): the receiver, its
+# Secret and its egress rule. Only a webhook has the three variables below;
+# Discord's URL is the typed secret alertmanager-discord, its egress
+# Cloudflare's ranges (platform/monitoring-alerts/discord/kustomization.yaml).
+mainbus_alerting: "{{ (mainbus_env | default({})).alerting | default({}) }}"
+mainbus_alerting_receiver: >-
+  {{ 'discord' if mainbus_alerting is mapping and 'discord' in mainbus_alerting else 'webhook' }}
+# The networks Alertmanager's egress NetworkPolicy lets it reach the
+# receiver at: environment.yml's alerting.webhook.cidrs, a list, or the one
+# network of alerting.webhook.cidr (exactly one of the two; mainbus_env_problems).
+# They reach Flux as alerting_webhook_peers, the NetworkPolicy's list of
+# ipBlock peers as one JSON string, which Flux substitutes as a whole for
+# the rule's `to` (platform/monitoring-alerts/networkpolicy.yaml): Flux
+# substitutes in the resource's YAML text and parses it again.
+mainbus_alerting_webhook: >-
+  {{ (mainbus_alerting.webhook | default({}) if mainbus_alerting is mapping else {}) or {} }}
+mainbus_alerting_webhook_cidrs: >-
+  {{ mainbus_alerting_webhook.cidrs if 'cidrs' in mainbus_alerting_webhook
+     else [mainbus_alerting_webhook.cidr | default('')] }}
+mainbus_alerting_webhook_peers: >-
+  {{ '[' ~ (mainbus_alerting_webhook_cidrs | map('string') | map('to_json')
+            | map('regex_replace', '^', '{"ipBlock": {"cidr": ') | map('regex_replace', '$', '}}')
+            | join(', ')) ~ ']' }}
+# <<< Alert receiver <<<
+
+# >>> Customer namespaces (ADR-0024, platform/customer-namespaces) >>>
+# environment.yml's customer_namespaces, as Flux variables: the quota a new
+# customer namespace gets (customer_quota_<key>), the most self service may
+# set (customer_max_quota_<key>, enforced by the ValidatingAdmissionPolicy)
+# and each container's default requests (customer_container_<key>). Strings,
+# for quantities.
+mainbus_customer_flux_variables: >-
+  {{ dict(mainbus_env.customer_namespaces.quota.keys() | map('regex_replace', '^', 'customer_quota_')
+          | zip(mainbus_env.customer_namespaces.quota.values() | map('string')))
+     | combine(dict(mainbus_env.customer_namespaces.max_quota.keys() | map('regex_replace', '^', 'customer_max_quota_')
+                    | zip(mainbus_env.customer_namespaces.max_quota.values() | map('string'))))
+     | combine(dict(mainbus_env.customer_namespaces.container.keys() | map('regex_replace', '^', 'customer_container_')
+                    | zip(mainbus_env.customer_namespaces.container.values() | map('string')))) }}
+# <<< Customer namespaces <<<
+
+# >>> Prometheus retention (platform/monitoring-metrics/README.md, "Retention") >>>
+# environment.yml's metrics: the volume, and the size limit at which
+# Prometheus deletes its oldest blocks before the time retention would. The
+# limit is 80% of the volume, rounded down to whole GB: a choice, after
+# Prometheus's storage docs, which advise at most 80 to 85% of the disk,
+# since compaction writes a new block before it deletes the old ones and
+# the filesystem keeps its own reserve. The limit counts blocks, the WAL and
+# the head chunks. Prometheus reads GB as powers of two (2^30 bytes), so the
+# limit is in the volume's own GiB: 10 GiB gives 8GB.
+mainbus_prometheus_volume_gib: "{{ mainbus_env.metrics.volume_gib | int }}"
+mainbus_prometheus_retention_size: "{{ (mainbus_prometheus_volume_gib | int * 8) // 10 }}GB"
+# <<< Prometheus retention <<<
+
+# >>> Forgejo limits (platform/forgejo/README.md, "Limits") >>>
+# What environment.yml's forgejo section must leave free on the volume. One
+# owner at its quota, plus one LFS object (the quota is checked before an
+# upload starts, so the upload that crosses it completes), plus the
+# operator's own data must stay above the free share at which
+# MainBusForgejoVolumeFillingUp fires (platform/monitoring-alerts/rules.yaml;
+# mainbus test checks the two agree). The operator's own data is MainBus's
+# image, the customer and support repositories, Forgejo's queue and its
+# indexes: the reserve is an allowance, not a measurement (to measure
+# it: du -xh -d 2 /data in the pod).
+mainbus_forgejo_alert_free_percent: 20
+mainbus_forgejo_reserve_mib: 2048
+# <<< Forgejo limits <<<
+
+# >>> authentik's web workers (https://docs.hardstaq.com/mainbus/environments.html#the-authentik-section) >>>
+# environment.yml's optional authentik.web_workers: the web worker processes
+# per authentik-server pod (the HelmRelease's authentik.web.workers, through
+# the Flux variable authentik_web_workers), authentik's own default 2 when
+# absent. Each one adds 5 direct connections to the platform database per
+# server pod, a rolling update's extra pod included (platform/db/README.md,
+# "authentik's bound"), so the most an environment may set is what the
+# connection budget holds: mainbus_authentik_web_workers_max, which mainbus test
+# derives from the budget and holds equal to it. Today 2: a third needs the
+# role's connectionLimit and max_connections raised first.
+mainbus_authentik_web_workers_default: 2
+mainbus_authentik_web_workers_max: 2
+mainbus_authentik_web_workers: >-
+  {{ ((mainbus_env | default({})).authentik | default({})).web_workers
+     | default(mainbus_authentik_web_workers_default) }}
+# What is wrong with it, with its fix; part of mainbus_env_problems
+# (Preflight, below).
+mainbus_authentik_problems: >-
+  {{ (['authentik.web_workers in ' ~ mainbus_env_file ~ ' is a whole number from 1 to '
+       ~ mainbus_authentik_web_workers_max ~ ', or absent for ' ~ mainbus_authentik_web_workers_default
+       ~ ': each web worker adds direct connections to the platform database, and more than '
+       ~ mainbus_authentik_web_workers_max ~ ' do not fit its connection budget'
+       ~ ' (https://docs.hardstaq.com/mainbus/environments.html#the-authentik-section). Found: '
+       ~ mainbus_authentik_web_workers | string]
+      if not (mainbus_authentik_web_workers is integer and mainbus_authentik_web_workers is not boolean
+              and 1 <= mainbus_authentik_web_workers <= mainbus_authentik_web_workers_max) else [])
+     + (['authentik in ' ~ mainbus_env_file ~ ' has only the key web_workers'
+         ~ ' (https://docs.hardstaq.com/mainbus/environments.html#the-authentik-section). Found: '
+         ~ mainbus_env.authentik | string]
+        if mainbus_env.authentik is defined
+           and not (mainbus_env.authentik is mapping and mainbus_env.authentik.keys() | list == ['web_workers'])
+        else []) }}
+# <<< authentik's web workers <<<
+
+# >>> Node recovery (https://docs.hardstaq.com/mainbus/environments.html#the-node_recovery-section;
+# https://docs.hardstaq.com/mainbus/maintenance.html#a-node-cut-off-from-the-network) >>>
+# environment.yml's optional node_recovery.enabled: whether a node that
+# hangs reboots by itself, through the hung task panic and systemd's
+# hardware watchdog (node_base, tasks/recovery.yml). Off when absent: it
+# changes how every node fails. Before you turn it on, run the drill in
+# https://docs.hardstaq.com/mainbus/maintenance.html on a non-production
+# installation. The hung task detector itself (stacks in the kernel log, no
+# reboot) is on whatever this says. Read by Ansible only; no Flux variable.
+mainbus_node_recovery_default: false
+mainbus_node_recovery: >-
+  {{ ((mainbus_env | default({})).node_recovery | default({})).enabled
+     | default(mainbus_node_recovery_default) }}
+# The values, the same in every environment. A task in D state for
+# hung_task_secs is reported with its stack, and with recovery on panics the
+# node, which reboots kernel.panic seconds later (10, what the kubelet sets
+# too). 300 s, above open-iscsi's 120 s replacement timeout and the 128 s a
+# command to a Longhorn device has been seen to wait, so a path that
+# recovers does not reboot its node; checked every 30 s rather than every
+# 300, so a hang is seen within 330 s. The watchdog: systemd feeds it every
+# half interval, and a PID 1 that stops for 60 s gets the node reset.
+mainbus_node_recovery_hung_task_secs: 300
+mainbus_node_recovery_hung_task_check_secs: 30
+mainbus_node_recovery_panic_secs: 10
+mainbus_node_recovery_watchdog_secs: 60
+# What is wrong with it; part of mainbus_env_problems (Preflight, below).
+mainbus_node_recovery_problems: >-
+  {{ (['node_recovery in ' ~ mainbus_env_file ~ ' has only the key enabled, true or false, or is absent'
+       ~ ' for ' ~ mainbus_node_recovery_default | string | lower
+       ~ ' (https://docs.hardstaq.com/mainbus/environments.html#the-node_recovery-section). Found: '
+       ~ mainbus_env.node_recovery | string]
+      if mainbus_env.node_recovery is defined
+         and not (mainbus_env.node_recovery is mapping
+                  and mainbus_env.node_recovery.keys() | list == ['enabled']
+                  and mainbus_env.node_recovery.enabled is boolean)
+      else []) }}
+# <<< Node recovery <<<
+
+# >>> The kubelet's reservations (https://docs.hardstaq.com/mainbus/environments.html#the-kubelet-section) >>>
+# environment.yml's kubelet section, required: what the kubelet keeps off
+# its pods for the node itself (system_reserved: systemd, sshd, iscsid and
+# the rest of system.slice; kube_reserved: rke2-server's unit, which holds
+# the RKE2 supervisor, the kubelet, containerd and every container's shim),
+# and when it evicts pods for memory. The values are each environment's,
+# sized to its nodes; there is no default here, so an environment that does
+# not say is refused rather than given another's numbers. The rke2_server
+# role renders them as kubelet flags (templates/kubelet-reserves.yaml.j2).
+# Read by Ansible only; no Flux variable.
+mainbus_kubelet: "{{ (mainbus_env | default({})).kubelet | default({}) }}"
+# What is wrong with it; part of mainbus_env_problems (Preflight, below).
+# The node's size is the libvirt section's here; on hcloud the role judges
+# the size the node reports (rke2_server, tasks/main.yml).
+mainbus_kubelet_problems: "{{ mainbus_env | default({}) | mainbus_kubelet_problems(mainbus_env_file) }}"
+# <<< The kubelet's reservations <<<
+
+# >>> Sizes and retention
+# (https://docs.hardstaq.com/mainbus/environments.html: the logs, db, vaultwarden and backups sections) >>>
+# environment.yml's logs, db, vaultwarden and backups, as Flux variables:
+# each a string, in the unit its manifest takes. Loki's retention in hours
+# (a whole number of days, so a multiple of its 24h index period) and its
+# bucket in the backup store's object store (logs.bucket); the
+# database's memory in Gi when it is a whole number of GiB, so the lab's
+# 1024 is the 1Gi it always was, shared_buffers a quarter of it and
+# effective_cache_size half of it; the
+# weekly etcd copies pruned by age (platform/backup/cronjob-etcd-weekly.yaml):
+# a copy is made every Sunday, so n are kept by deleting those older than
+# 7n - 2 days (26d for 4).
+mainbus_sizing_flux_variables: >-
+  {{ {'loki_retention': (mainbus_env.logs.retention | string | regex_replace('d$', '') | int * 24) ~ 'h',
+      'loki_volume': mainbus_env.logs.volume_gib ~ 'Gi',
+      'logs_bucket': mainbus_env.logs.bucket | string,
+      'db_volume': mainbus_env.db.volume_gib ~ 'Gi',
+      'db_wal_volume': mainbus_env.db.wal_gib ~ 'Gi',
+      'db_memory': ((mainbus_env.db.memory_mib | int // 1024) ~ 'Gi') if mainbus_env.db.memory_mib | int % 1024 == 0
+                   else (mainbus_env.db.memory_mib ~ 'Mi'),
+      'db_shared_buffers': (mainbus_env.db.memory_mib | int // 4) ~ 'MB',
+      'db_effective_cache_size': (mainbus_env.db.memory_mib | int // 2) ~ 'MB',
+      'vaultwarden_volume': mainbus_env.vaultwarden.volume_gib ~ 'Gi',
+      'backup_db_retention': mainbus_env.backups.db_days ~ 'd',
+      'backup_volume_daily_retain': mainbus_env.backups.volumes.daily | string,
+      'backup_volume_weekly_retain': mainbus_env.backups.volumes.weekly | string,
+      'backup_volume_concurrency': mainbus_env.backups.volumes.concurrency | string,
+      'backup_etcd_weekly_min_age': (mainbus_env.backups.etcd.weekly | int * 7 - 2) ~ 'd',
+      'backup_object_lock_retention': mainbus_backup_object_lock_days ~ 'd',
+      'backup_object_lock_check_suspend': 'false' if mainbus_backup_object_lock_required | bool else 'true'} }}
+# RKE2's S3 retention (the Secret rke2-etcd-snapshot-s3, generated_secrets.yml)
+# counts every server's snapshots in the one folder: etcd.daily of each.
+mainbus_etcd_s3_retention: >-
+  {{ (mainbus_env.backups.etcd.daily | int * groups['rke2_servers'] | default([]) | length) | string }}
+# What the backups keep at least: on stage prod (ADR-0027) the lab's own
+# retention (7 days of point in time recovery, 7 daily and 4 weekly), and
+# on hcloud, in days for every tier, the 14 days
+# of Compliance Object Lock of the bucket (ADR-0038, answer 8): a shorter
+# retention frees nothing there, every version stays 14 days anyway.
+mainbus_backup_prod_floor: {db_days: 7, daily: 7, weekly: 4}
+mainbus_backup_object_lock_days: 14
+# Where the backup bucket must have Object Lock:
+# on hcloud, stage pre and prod, and on aws the same (ADR-0046: S3's own
+# Object Lock, set when mainbus up creates the bucket). There the preflight refuses a bucket
+# without it (it cannot be added later), mainbus up keeps its default
+# retention at Compliance mainbus_backup_object_lock_days (roles/
+# object_store) and the CronJob backup-object-lock checks it every day
+# (platform/backup/object-lock). Stage lab skips all three: its
+# buckets have no lock. Garage, the libvirt store, has no
+# Object Lock at all.
+mainbus_backup_object_lock_required: "{{ mainbus_provider in ['hcloud', 'aws'] and mainbus_stage in ['pre', 'prod'] }}"
+# The least Loki keeps on stage prod, as Prometheus (metrics, above).
+mainbus_logs_prod_floor_days: 7
+# What is wrong with those four sections, each problem with its fix; part
+# of mainbus_env_problems (Preflight, below). A section with a missing key
+# is named there as missing instead.
+mainbus_sizing_problems: >-
+  {{ ((['logs in ' ~ mainbus_env_file ~ ' needs retention in whole days (like 7d), volume_gib a whole number'
+        ~ ' of at least 1, and at least ' ~ mainbus_logs_prod_floor_days ~ 'd on stage prod'
+        ~ ' (https://docs.hardstaq.com/mainbus/environments.html#the-logs-section). Found: '
+        ~ mainbus_env.logs | string]
+       if not (mainbus_env.logs.retention | string is match('^[1-9][0-9]*d$')
+               and mainbus_env.logs.volume_gib is integer and mainbus_env.logs.volume_gib >= 1
+               and (mainbus_stage != 'prod'
+                    or mainbus_env.logs.retention | string | regex_replace('d$', '') | int
+                       >= mainbus_logs_prod_floor_days)) else [])
+      if mainbus_env_missing | select('search', '^logs[.]') | list | length == 0 else [])
+     + ((mainbus_env | mainbus_logs_bucket_problems(mainbus_env_file))
+        if 'logs.bucket' not in mainbus_env_missing else [])
+     + ((['db in ' ~ mainbus_env_file ~ ' needs volume_gib and wal_gib as whole numbers of at least 1 and'
+          ~ ' memory_mib as a whole number of at least 512'
+          ~ ' (https://docs.hardstaq.com/mainbus/environments.html#the-db-section). A volume'
+          ~ ' never shrinks. Found: ' ~ mainbus_env.db | string]
+         if not ([mainbus_env.db.volume_gib, mainbus_env.db.wal_gib, mainbus_env.db.memory_mib]
+                 | select('integer') | list | length == 3
+                 and [mainbus_env.db.volume_gib, mainbus_env.db.wal_gib] | min >= 1
+                 and mainbus_env.db.memory_mib >= 512) else [])
+        if mainbus_env_missing | select('search', '^db[.]') | list | length == 0 else [])
+     + ((['vaultwarden.volume_gib in ' ~ mainbus_env_file ~ ' is a whole number of at least 1'
+          ~ ' (https://docs.hardstaq.com/mainbus/environments.html#the-vaultwarden-section).'
+          ~ ' A volume never shrinks. Found: '
+          ~ mainbus_env.vaultwarden.volume_gib | string]
+         if not (mainbus_env.vaultwarden.volume_gib is integer and mainbus_env.vaultwarden.volume_gib >= 1) else [])
+        if 'vaultwarden.volume_gib' not in mainbus_env_missing else [])
+     + ((['backups in ' ~ mainbus_env_file ~ ' needs db_days, volumes.daily, volumes.weekly, volumes.concurrency,'
+          ~ ' etcd.daily and etcd.weekly as whole numbers of at least 1'
+          ~ ' (https://docs.hardstaq.com/mainbus/environments.html#the-backups-section). Found: '
+          ~ mainbus_env.backups | string]
+         if not (mainbus_backup_counts | select('integer') | list | length == 6 and mainbus_backup_counts | min >= 1)
+         else (['backups in ' ~ mainbus_env_file ~ ' keeps less than stage prod needs: at least '
+                ~ mainbus_backup_prod_floor.db_days ~ ' db_days, ' ~ mainbus_backup_prod_floor.daily
+                ~ ' daily and ' ~ mainbus_backup_prod_floor.weekly ~ ' weekly of volumes and of etcd'
+                ~ ' (https://docs.hardstaq.com/mainbus/environments.html#the-backups-section). Found: '
+                ~ mainbus_env.backups | string]
+               if mainbus_stage == 'prod'
+                  and not (mainbus_env.backups.db_days >= mainbus_backup_prod_floor.db_days
+                           and [mainbus_env.backups.volumes.daily, mainbus_env.backups.etcd.daily] | min
+                               >= mainbus_backup_prod_floor.daily
+                           and [mainbus_env.backups.volumes.weekly, mainbus_env.backups.etcd.weekly] | min
+                               >= mainbus_backup_prod_floor.weekly) else [])
+              + (['backups in ' ~ mainbus_env_file ~ ' keeps a tier less than the ' ~ mainbus_backup_object_lock_days
+                  ~ ' days of Object Lock of the hcloud bucket (ADR-0038), which keeps every version that long'
+                  ~ ' anyway: db_days, volumes.daily and etcd.daily at least ' ~ mainbus_backup_object_lock_days
+                  ~ ', each weekly count times 7 too'
+                  ~ ' (https://docs.hardstaq.com/mainbus/environments.html#the-backups-section). Found: '
+                  ~ mainbus_env.backups | string]
+                 if mainbus_provider == 'hcloud'
+                    and not ([mainbus_env.backups.db_days, mainbus_env.backups.volumes.daily,
+                              mainbus_env.backups.volumes.weekly * 7, mainbus_env.backups.etcd.daily,
+                              mainbus_env.backups.etcd.weekly * 7] | min >= mainbus_backup_object_lock_days)
+                 else [])
+              + (['backups in ' ~ mainbus_env_file ~ ' keeps a tier less than the ' ~ mainbus_backup_object_lock_days
+                  ~ ' days of Object Lock of the aws backup bucket on stage ' ~ mainbus_stage ~ ' (ADR-0046),'
+                  ~ ' which keeps every version that long anyway: db_days, volumes.daily and etcd.daily at least '
+                  ~ mainbus_backup_object_lock_days ~ ', each weekly count times 7 too'
+                  ~ ' (https://docs.hardstaq.com/mainbus/environments.html#the-backups-section). Found: '
+                  ~ mainbus_env.backups | string]
+                 if mainbus_provider == 'aws' and mainbus_backup_object_lock_required | bool
+                    and not ([mainbus_env.backups.db_days, mainbus_env.backups.volumes.daily,
+                              mainbus_env.backups.volumes.weekly * 7, mainbus_env.backups.etcd.daily,
+                              mainbus_env.backups.etcd.weekly * 7] | min >= mainbus_backup_object_lock_days)
+                 else []))
+        if mainbus_env_missing | select('search', '^backups[.]') | list | length == 0 else []) }}
+mainbus_backup_counts: >-
+  {{ [mainbus_env.backups.db_days, mainbus_env.backups.volumes.daily, mainbus_env.backups.volumes.weekly,
+      mainbus_env.backups.volumes.concurrency, mainbus_env.backups.etcd.daily, mainbus_env.backups.etcd.weekly] }}
+# <<< Sizes and retention <<<
+
+# >>> Sizing per environment (ADR-0044; platform/sizing.md, https://docs.hardstaq.com/mainbus/environments.html) >>>
+# environment.yml's optional sizing section: only what differs from the
+# code's defaults, sizing.<dir>.<workload>.<requests|limits>.<cpu|memory>.
+# The registry of valid keys is scanned from the code checkout
+# (ansible/filter_plugins/mainbus_sizing.py; mainbus_sizing_code_dir, which
+# a test may point at a fixture). Without the section nothing changes: no
+# ConfigMap key, no patch, the same kube-vip and FluxInstance.
+mainbus_sizing_code_dir: "{{ mainbus_code_dir }}"
+mainbus_sizing_section: "{{ (mainbus_env | default({})).sizing | default({}, true) }}"
+# Its requests and memory limits of Flux-applied workloads, as ConfigMap keys
+# sizing_<dir>_<workload>_<requests|limits>_<cpu|memory> (part of
+# mainbus_flux_variables): each manifest reads its key with the code's
+# default, ${sizing_...:=<default>}. A key removed from the section stays in
+# the ConfigMap until the next mainbus up (mainbus start only adds keys).
+mainbus_sizing_overrides: "{{ mainbus_sizing_section | mainbus_sizing_flatten }}"
+# What is wrong with the section (problems, part of mainbus_env_problems) and
+# what the preflight says without refusing it (warnings, part of
+# mainbus_env_warnings): an unknown directory, workload or field, bad units,
+# a request above its limit, a memory limit where the code has none, the
+# database's memory (db.memory_mib), VM keys without a virtualization
+# section; a CPU limit is accepted with a warning and refused below its
+# request; a Flux controller's CPU request above upstream's CPU limit 1000m
+# is refused without a limits.cpu of its own; on stage prod a request below
+# the code's default is a warning.
+mainbus_sizing_judgement: >-
+  {{ mainbus_env | default({}) | mainbus_sizing_judgement(mainbus_env_file, mainbus_stage, mainbus_sizing_code_dir,
+                                                          mainbus_provider) }}
+# The FluxInstance's extra patches (roles/flux, flux-instance.yaml.j2): the
+# Flux controllers' sizing, and the CPU limits of Flux-applied workloads
+# through nested Kustomization patches. [] without them.
+mainbus_sizing_flux_patches: >-
+  {{ mainbus_env | default({}) | mainbus_sizing_flux_patches(mainbus_sizing_code_dir, mainbus_provider,
+                                                             {'alerting_receiver': mainbus_alerting_receiver}) }}
+# <<< Sizing per environment <<<
+
+# >>> MainBus's own image (ADR-0029, platform/mainbus-ui/README.md "Image") >>>
+# In the installation's own Forgejo registry, by digest: the release file's
+# repository, version and digest under git.<domain>. The registry account
+# (mainbus-images, generated, created by the Job forgejo-customer-objects)
+# pushes it (mainbus_image role) and the nodes' containerd pulls with it
+# (rke2_server, registries.yaml), trusting mainbus-ca from this file on the
+# node (written by cluster_access once the CA exists).
+mainbus_own_image_registry: "{{ mainbus_hosts.forgejo }}"
+mainbus_own_image: >-
+  {{ mainbus_own_image_registry }}/{{ release.mainbus.repository }}:{{ release.mainbus.version
+  }}@{{ release.mainbus.digest }}
+mainbus_registry_ca_file: /etc/rancher/rke2/mainbus-ca.crt
+mainbus_registry_secret_file: >-
+  {{ mainbus_data_dir }}/clusters/{{ mainbus_environment }}/secrets/customer-objects/forgejo-images.sops.yaml
+# <<< MainBus's own image <<<
+
+# >>> CI runners (platform/ci-runners) >>>
+# The job image, MainBus's second (platform/ci-runners/job-image): in the
+# same registry and organisation as MainBus's own, pushed by the same role
+# (mainbus_image) after Flux, pulled by the nodes with the same account. As
+# mainbus_image, Flux keeps the one it runs (ci_job_image, roles/flux
+# tasks/image.yml) until the mainbus_image role has pushed the new one.
+mainbus_ci_job_image: >-
+  {{ mainbus_own_image_registry }}/{{ release.ci_runners.job_image.repository }}:{{
+  release.ci_runners.job_image.version }}@{{ release.ci_runners.job_image.digest }}
+# What the CI boundary closes to mainbus-ci beyond the cluster's pods
+# (platform/ci-runners/README.md, "Network"): the private and link-local
+# networks, and where they fall outside them the nodes' networks, every
+# node's addresses (mainbus_node_ip and ansible_host, public on hcloud and
+# aws) and the VPN's address, which a node holds. Flux gets it as
+# ci_private_peers, one JSON list of networks peers
+# (ansible/filter_plugins/mainbus_ci.py, mainbus_ci_private_peers).
+mainbus_ci_private_peers: >-
+  {{ mainbus_env | default({}) | mainbus_ci_private_peers(
+       (mainbus_node_ips.values() | list) + (mainbus_node_hosts.values() | list)
+       + [mainbus_addresses.vpn | default('')]) }}
+# environment.yml's optional ci_runners section and the code's sizing: the
+# spawner's cap and mainbus-ci's quota (ansible/filter_plugins/mainbus_ci.py),
+# with the job image and the boundary's private peers.
+mainbus_ci_variables: >-
+  {{ (mainbus_env | default({}) | mainbus_ci_flux_variables(mainbus_sizing_code_dir))
+     | combine({'ci_job_image': mainbus_ci_job_image, 'ci_private_peers': mainbus_ci_private_peers}) }}
+# <<< CI runners <<<
+
+# >>> backups (ADR-0031, https://docs.hardstaq.com/mainbus/backups.html) >>>
+# The encrypting gateway's ClusterIP (platform/backup/service.yaml, Flux
+# variable backup_gateway_ip), mainbus_backup_gateway_ip under "Cluster
+# networks" below. Pinned like traefik-vpn's: RKE2 uploads etcd snapshots
+# from the nodes' host network, where cluster DNS does not resolve; the
+# etcd Secret in generated_secrets.yml names it. mainbus test checks the three
+# agree.
+# The Secret in kube-system with RKE2's etcd snapshot S3 settings
+# (rke2_server's config.yaml, etcd-s3-config-secret), generated by `mainbus
+# secrets-init`.
+mainbus_etcd_s3_secret: rke2-etcd-snapshot-s3
+# The object store VM, where the environment runs one (libvirt.backup_store
+# and the inventory group backup_store). Evaluated only by its roles.
+mainbus_backup_store_vm: "{{ mainbus_env.libvirt.backup_store }}"
+mainbus_backup_store_secret_file: >-
+  {{ mainbus_data_dir }}/clusters/{{ mainbus_environment }}/secrets/backup/backup-store.sops.yaml
+# <<< backups <<<
+
+# >>> Hostnames (https://docs.hardstaq.com/mainbus/naming.html#hostnames) >>>
+# Every name the platform answers under <domain>, and the one place they are
+# written. Fixed by design: the same names in every installation, only the
+# domain differs, so the manuals, runbooks and support apply to every
+# customer. Not an environment setting: making one configurable per
+# environment would break that (https://docs.hardstaq.com/mainbus/naming.html). The key is the
+# component's (its directory under platform/, - becomes _, as for
+# exposure). Each is a web name behind an Ingress: Git goes over HTTPS on
+# git.<domain> only, with no SSH name (ADR-0038). Each name reaches Flux in
+# full as <key>_host (git.<domain> as forgejo_host); mainbus test checks that
+# every Ingress, certificate and URL reads it, and that https://docs.hardstaq.com/mainbus/naming.html
+# lists the same.
+mainbus_hostnames:
+  authentik: auth
+  forgejo: git
+  headlamp: console
+  monitoring_metrics: grafana
+  vaultwarden: pass
+  wg_portal: vpn
+  mainbus_ui: ui
+# The same, with the domain: key to full name.
+mainbus_hosts: >-
+  {{ dict(mainbus_hostnames.keys()
+          | zip(mainbus_hostnames.values() | map('regex_replace', '$', '.' ~ mainbus_domain))) }}
+# <<< Hostnames <<<
+
+# >>> Exposure (ADR-0026, platform/traefik/README.md) >>>
+# What each exposure.<component> value in environment.yml makes the
+# component's Ingress entrypoints. Any other value fails the lookup, so a
+# typo never publishes anything; the flux role also checks the values and
+# that authentik is vpn before it writes the ConfigMap.
+mainbus_exposure_entrypoints:
+  vpn: vpn
+  public: websecure,vpn
+# The ClusterIP of kube-system/traefik-vpn, Traefik's vpn entrypoint
+# (platform/traefik, Flux variable traefik_vpn_ip), is
+# mainbus_traefik_vpn_ip under "Cluster networks" below. Pinned, because it
+# is written outside the cluster too: in CoreDNS, in the network's DNS for
+# the nodes (the API server calls authentik as auth.<domain>, ADR-0017) and
+# the workstation, and it is what VPN clients reach.
+# Every platform web hostname, under <domain>: every name of
+# mainbus_hostnames. mainbus test checks these are the hosts of the platform
+# Ingresses, and that CoreDNS answers the same.
+mainbus_platform_hostnames: "{{ mainbus_hostnames.values() | list }}"
+# <<< Exposure <<<
+
+# >>> Cluster networks (ADR-0026;
+# https://docs.hardstaq.com/mainbus/environments.html#cluster-networks) >>>
+# The cluster's own ranges: environment.yml's network.service_cidr,
+# network.pod_cidr and vpn.peer_cidr, these defaults when absent. Service
+# and pod are RKE2's own defaults, the ranges local has run on since its
+# first start; the peers' is wg-portal's network (advanced.start_cidr_v4).
+# Every environment the operator reaches from one workstation needs ranges
+# of its own: the operator's tunnels route each environment's service CIDR
+# and send its domain to its CoreDNS, so two environments on the same
+# ranges cannot be up at once. The service and pod CIDRs are fixed at the
+# cluster's first start: rke2_server refuses a change on a server that has
+# them. mainbus_env_problems judges them (mainbus_network_problems), and
+# mainbus test checks that no two committed environments overlap.
+mainbus_network_defaults:
+  service_cidr: 10.43.0.0/16
+  pod_cidr: 10.42.0.0/16
+  vpn_peer_cidr: 10.44.0.0/24
+mainbus_service_cidr: "{{ mainbus_env.network.service_cidr | default(mainbus_network_defaults.service_cidr) }}"
+mainbus_pod_cidr: "{{ mainbus_env.network.pod_cidr | default(mainbus_network_defaults.pod_cidr) }}"
+mainbus_vpn_peer_cidr: "{{ mainbus_env.vpn.peer_cidr | default(mainbus_network_defaults.vpn_peer_cidr) }}"
+# The pinned ClusterIPs, by their offset in the service CIDR: all in its
+# first 256 addresses, which kube-apiserver keeps for static assignment (it
+# allocates dynamic ClusterIPs from the upper range first; the service CIDR
+# is a /20 or larger, so the band is 256 addresses). .1 is the kubernetes
+# Service. cluster_dns is CoreDNS (RKE2's cluster-dns), traefik_vpn
+# Traefik's vpn entrypoint, backup_gateway the encrypting gateway, vpn_dns
+# the VPN peers' DNS (platform/vpn-dns). With the default range: 10.43.0.10,
+# 10.43.0.44, 10.43.0.45 and 10.43.0.53.
+mainbus_service_ip_offsets:
+  cluster_dns: 10
+  traefik_vpn: 44
+  backup_gateway: 45
+  vpn_dns: 53
+mainbus_cluster_dns_ip: "{{ mainbus_service_cidr | mainbus_cidr_address(mainbus_service_ip_offsets.cluster_dns) }}"
+mainbus_vpn_dns_ip: "{{ mainbus_service_cidr | mainbus_cidr_address(mainbus_service_ip_offsets.vpn_dns) }}"
+mainbus_traefik_vpn_ip: "{{ mainbus_service_cidr | mainbus_cidr_address(mainbus_service_ip_offsets.traefik_vpn) }}"
+mainbus_backup_gateway_ip: >-
+  {{ mainbus_service_cidr | mainbus_cidr_address(mainbus_service_ip_offsets.backup_gateway) }}
+# <<< Cluster networks <<<
+
+# The edge.
+mainbus_domain: "{{ mainbus_env.domain }}"
+mainbus_vip: "{{ mainbus_env.api_vip }}"
+
+# >>> Provider (ADR-0038, ADR-0046, https://docs.hardstaq.com/mainbus/environments.html) >>>
+# Who provides the nodes: libvirt (VMs on the workstation, the lab),
+# hcloud (Hetzner Cloud) or aws (Amazon Web Services, ADR-0046), from which
+# of the three sections environment.yml has. Exactly one: with more or
+# none it is '' and mainbus_env_problems refuses the environment.
+mainbus_provider_sections: >-
+  {{ ['libvirt', 'hcloud', 'aws'] | select('in', mainbus_env | default({})) | list }}
+mainbus_provider: >-
+  {{ mainbus_provider_sections[0] if mainbus_provider_sections | length == 1 else '' }}
+# What the provider puts in front of the nodes (ADR-0038, ADR-0046): on
+# hcloud and aws a load balancer carries ingress and the API (6443, whose
+# health check reads /readyz anonymously), and keepalived moves the VPN's
+# address between the nodes; on libvirt kube-vip does both. Read by the
+# node roles (node_base, node_firewall, cluster_access, node_maintenance)
+# instead of the provider's name.
+mainbus_api_on_loadbalancer: "{{ mainbus_provider in ['hcloud', 'aws'] }}"
+mainbus_vpn_address_keepalived: "{{ mainbus_provider in ['hcloud', 'aws'] }}"
+# Each node's address on the nodes' own network: RKE2's node-ip and join
+# address, the host firewall's nodes set. On libvirt the node's only
+# address, ansible_host; on hcloud the private one, a host variable in
+# environment.yml, while ansible_host (provider.yml) is the Primary IPv4
+# that SSH uses. Every node's, by name.
+mainbus_node_ip: "{{ ansible_host | default('') }}"
+mainbus_node_ips: >-
+  {{ dict(groups['mainbus_nodes'] | default([])
+          | zip(groups['mainbus_nodes'] | default([]) | map('extract', hostvars, 'mainbus_node_ip'))) }}
+# Every node's ansible_host by name, '' where none is set (on hcloud before
+# mainbus reserve wrote provider.yml).
+mainbus_node_hosts: >-
+  {{ dict(groups['mainbus_nodes'] | default([])
+          | zip(groups['mainbus_nodes'] | default([]) | map('extract', hostvars)
+                | map(attribute='ansible_host', default=''))) }}
+# The public addresses Flux gets as <name>_ip, by name: on libvirt
+# loadbalancer.addresses (kube-vip announces them); on hcloud what mainbus
+# reserve wrote to provider.yml (mainbus_provider_addresses, never set in
+# group_vars, which would win over it): ingress on the Load Balancer's
+# IPv4, the VPN on its Floating IP. On aws ingress is the load balancer's
+# Elastic IP (provider.yml), the VPN the floating secondary private address
+# aws.network.vpn_private_ip, which its Elastic IP is associated to: AWS
+# translates the Elastic IP to it, so it is what the packets arrive at and
+# what wg-portal's externalIPs match (ADR-0046, "VPN address").
+mainbus_addresses: >-
+  {{ mainbus_env.loadbalancer.addresses if mainbus_provider == 'libvirt'
+     else ({'ingress': mainbus_provider_addresses.loadbalancer,
+            'vpn': mainbus_env.aws.network.vpn_private_ip} if mainbus_provider == 'aws'
+           else {'ingress': mainbus_provider_addresses.loadbalancer,
+                 'vpn': mainbus_provider_addresses.vpn}) }}
+# The proxies Traefik trusts PROXY protocol and X-Forwarded-* from, on
+# hcloud only (platform/traefik/hcloud, Flux variable ingress_trusted_ips):
+# the Load Balancer's private address alone, never the node subnet, which
+# customer pods can masquerade as (ADR-0038, "Addresses"). Comma separated.
+# Not read on libvirt, where kube-vip and kube-proxy bring the client's own
+# address and Traefik trusts no proxy. On aws the load balancer's subnet,
+# aws.network.loadbalancer: the Network Load Balancer takes an address there
+# that it does not let us fix, and nothing else lives in it (ADR-0046,
+# "Ingress and API").
+mainbus_ingress_trusted_ips: >-
+  {{ mainbus_env.aws.network.loadbalancer if mainbus_provider == 'aws'
+     else mainbus_env.hcloud.network.loadbalancer_ip ~ '/32' }}
+# Where the API answers outside the cluster: the VIP on libvirt, the Load
+# Balancer's IPv4 on hcloud, its Elastic IP on aws.
+mainbus_api_endpoint: >-
+  {{ mainbus_env.api_vip if mainbus_provider == 'libvirt' else mainbus_provider_addresses.loadbalancer }}
+# <<< Provider <<<
+
+# >>> Node firewall (ADR-0028, https://docs.hardstaq.com/mainbus/node-firewall.html) >>>
+# Who the node_firewall role lets in, from environment.yml's firewall
+# section. Enabled when the key is absent, so a new environment is closed by
+# default; it then needs firewall.operator_sources, or the role stops.
+mainbus_firewall: "{{ mainbus_env.firewall | default({}) }}"
+mainbus_firewall_enabled: "{{ mainbus_firewall.enabled | default(true) | bool }}"
+mainbus_firewall_operator_sources: "{{ mainbus_firewall.operator_sources | default([]) }}"
+# Every node's address on the nodes' network (mainbus_node_ip, RKE2's
+# node-ip), plus the provider's private network between the nodes where
+# there is one.
+mainbus_firewall_node_sources: >-
+  {{ groups['mainbus_nodes'] | map('extract', hostvars, 'mainbus_node_ip') | list
+     + (mainbus_firewall.node_networks | default([])) }}
+# The Load Balancer's address on the private Network (hcloud, ADR-0038,
+# "Firewalls"), or its subnet on aws (ADR-0046): the API's traffic and
+# health check arrive from it. Empty on libvirt, where nothing is in front
+# of the nodes.
+mainbus_firewall_lb_sources: >-
+  {{ [mainbus_env.hcloud.network.loadbalancer_ip ~ '/32'] if mainbus_provider == 'hcloud'
+     else ([mainbus_env.aws.network.loadbalancer] if mainbus_provider == 'aws' else []) }}
+# <<< Node firewall <<<
+
+# >>> Pod traffic encryption (https://docs.hardstaq.com/mainbus/node-firewall.html#pod-traffic-encryption)
+# >>>
+# environment.yml's network.encrypt_pod_traffic, false when absent: flannel
+# carries pod traffic between nodes over WireGuard instead of VXLAN. Read by
+# rke2_server (rke2-canal's values, before RKE2's first start), node_firewall
+# (the UDP port between nodes) and the preflight (no change on a running
+# cluster without preflight_pod_network_change=true).
+mainbus_pod_traffic_encryption: "{{ mainbus_env.network.encrypt_pod_traffic | default(false) | bool }}"
+# flannel's backend as rke2-canal names it, and as its ConfigMap reports it.
+mainbus_pod_network_backend: "{{ 'wireguard' if mainbus_pod_traffic_encryption | bool else 'vxlan' }}"
+# flannel's WireGuard port on every node (its IPv4 default; IPv6, unused
+# here, would be 51821), named so that rke2-canal and the firewall agree.
+# A hostPort 51820 for wg-portal would move this one (its DNAT would take
+# flannel's packets); none has one: on Hetzner the VPN is the Floating IP on
+# 51821 (platform/wg-portal/hcloud), which matches only that address.
+mainbus_flannel_wireguard_port: 51820
+# The pods' MTU: the MTU of the network between the nodes less flannel's
+# overhead, 80 bytes for WireGuard and 50 for VXLAN. On libvirt 1500, so
+# 1420 and the chart's 1450; on Hetzner's private Network 1450, fixed by
+# Hetzner (ADR-0038, "Network"), so 1370 and 1400. On aws 1500 too: the
+# ENI runs at 9001 inside the VPC, but pod traffic also leaves through the
+# internet gateway and the load balancer, which carry 1500 (ADR-0046,
+# "Network"). Canal's CNI reads it
+# from rke2-canal's calico.vethuMTU, not from flannel, so it is set with the
+# backend.
+mainbus_node_network_mtu: "{{ 1450 if mainbus_provider == 'hcloud' else 1500 }}"
+mainbus_flannel_overhead:
+  wireguard: 80
+  vxlan: 50
+mainbus_pod_mtu: "{{ mainbus_node_network_mtu | int - mainbus_flannel_overhead[mainbus_pod_network_backend] }}"
+# <<< Pod traffic encryption <<<
+
+# The kubectl RKE2 ships, with its admin kubeconfig, run on a server node:
+# the local API server, or through the API endpoint (the VIP on libvirt, the
+# Load Balancer's IPv4 on hcloud; the name stays from the VIP's days). In
+# all, not mainbus_nodes: the kubeconfig role runs on the hypervisor and
+# delegates to a server, and a delegated task reads the hypervisor's
+# variables.
+mainbus_rke2_kubectl: /var/lib/rancher/rke2/bin/kubectl --kubeconfig /etc/rancher/rke2/rke2.yaml
+mainbus_rke2_kubectl_vip: "{{ mainbus_rke2_kubectl }} --server https://{{ mainbus_api_endpoint }}:6443"
+mainbus_api_name: api.{{ mainbus_domain }}
+# Traefik's Service. *.<domain> resolves here (libvirt_network).
+mainbus_ingress_ip: "{{ mainbus_addresses.ingress }}"
+
+# The platform's web names go to traefik-vpn's address, not to the public
+# ingress: their Ingresses are on Traefik's vpn entrypoint (ADR-0026). The
+# nodes' API servers reach authentik this way (kube-proxy routes the ClusterIP on
+# the node), and the workstation does once its WireGuard peer is up; CoreDNS
+# gives the same answer to pods and VPN clients.
+mainbus_dns_hosts: >-
+  {{ dict(mainbus_platform_hostnames | map('regex_replace', '$', '.' ~ mainbus_domain)
+          | zip([mainbus_traefik_vpn_ip] * (mainbus_platform_hostnames | length)))
+     | dict2items(key_name='name', value_name='ip') }}
+
+# The nodes' own answer for the platform names (ADR-0026), in /etc/hosts:
+# the API servers run on the host network and resolve auth.<domain> with
+# the node's resolver, not CoreDNS, and Hetzner's resolvers know nothing
+# of <domain>. node_base writes it before RKE2's first start, because the
+# kubelet gives a host-network pod a copy of /etc/hosts made when the pod
+# is created; cluster_access writes it again and recreates the API
+# server's pod when that copy lacks it. The web
+# names go to traefik-vpn's pinned ClusterIP, which kube-proxy routes on
+# the node; libvirt's dnsmasq gives the same answer.
+mainbus_node_hosts_marker: "# {mark} MainBus: platform names to Traefik's vpn entrypoint (ADR-0026)"
+mainbus_node_hosts_block: >-
+  {{ mainbus_traefik_vpn_ip }} {{ mainbus_platform_hostnames
+     | map('regex_replace', '$', '.' ~ mainbus_domain) | join(' ') }}
+
+# What pods resolve through: these nameservers and no search domain of the
+# node. Only needed on libvirt: the network hands the nodes `search <domain>`
+# by DHCP, and its wildcard answers every name under that domain. Pods
+# inherit the node's search list and use ndots:5, so without this a pod
+# looking up github.com first tries github.com.<domain>, gets Traefik's
+# address and never reaches GitHub: Flux could not fetch anything. RKE2 hands
+# this file to the kubelet (rke2_server, resolv-conf) instead of the node's
+# /etc/resolv.conf. Empty elsewhere: pods use the node's resolv.conf.
+# mainbus test checks it.
+mainbus_pod_nameservers: "{{ [mainbus_env.network.gateway] if mainbus_provider == 'libvirt' else [] }}"
+
+# Each node's disk for container images (RKE2's containerd), off the root
+# disk that holds etcd. libvirt_vm gives it this serial (domain.xml.j2);
+# the guest shows it as /dev/disk/by-id/virtio-<serial>, which node_base
+# formats and mounts. virtio-blk keeps 20 bytes of a serial.
+mainbus_node_images_disk_serial: mainbus-images
+# Where node_base finds each node's disk for Longhorn and its disk for
+# container images. On libvirt the devices libvirt_vm gives the VM (the
+# data disk second, the images disk by its serial). On hcloud the Volumes
+# by the filesystem labels their first boot gave them (ADR-0038, "Disks by
+# label"), so mainbus maintain and mainbus rebuild need neither a token nor a
+# Volume id to find them.
+mainbus_node_data_disk: >-
+  {{ '/dev/vdb' if mainbus_provider == 'libvirt' else '/dev/disk/by-label/longhorn' }}
+mainbus_node_images_disk: >-
+  {{ ('/dev/disk/by-id/virtio-' ~ mainbus_node_images_disk_serial) if mainbus_provider == 'libvirt'
+     else '/dev/disk/by-label/rke2-images' }}
+
+# >>> hcloud: the nodes' side of the provider (ADR-0038, "Network" and
+# "Addresses"; node_base) >>>
+# The private Network's gateway, the first address of its range, which the
+# private interface routes the Network through.
+mainbus_hcloud_gateway: "{{ mainbus_env.hcloud.network.cidr | mainbus_network_gateway }}"
+# The VPN's Floating IP, as mainbus reserve names it: the servers' reconcile
+# looks it up by this name and moves it only if its address is
+# mainbus_addresses.vpn.
+mainbus_hcloud_vpn_floating_ip: mainbus-{{ mainbus_environment }}-vpn
+# The project's SSH key, as mainbus reserve names it and uploads the
+# environment's public key under: the one key the rescue system takes
+# (mainbus node-image, the nodes' first boot, mainbus rebuild's check).
+mainbus_hcloud_ssh_key: mainbus-{{ mainbus_environment }}
+mainbus_hcloud_api_endpoint: https://api.hetzner.cloud/v1
+# The nodes' OS snapshot (mainbus node-image builds it, roles/hcloud_image):
+# found by these labels and mainbus/env, since a snapshot has no name. The
+# OS is the release's raw image (releases/<release>.yaml, nodes.os.raw), its
+# file name without .raw.xz; the architecture in Hetzner's words.
+mainbus_hcloud_os_labels:
+  mainbus/os: "{{ release.nodes.os.raw.image | regex_replace('\\.raw\\.xz$', '') }}"
+  mainbus/arch: "{{ {'x86_64': 'x86', 'aarch64': 'arm'}[release.nodes.os.raw.arch] | default('') }}"
+# <<< hcloud <<<
+
+# >>> aws: Amazon Web Services (ADR-0046; https://docs.hardstaq.com/mainbus/aws.html) >>>
+# The aws section and what every aws role derives from it. Evaluated only
+# where mainbus_provider is aws. The names are ADR-0046's ("Names and
+# tags"; mainbus_aws_names, ansible/filter_plugins/mainbus_aws.py).
+mainbus_aws: "{{ (mainbus_env | default({})).aws | default({}) }}"
+mainbus_aws_region: "{{ mainbus_aws.region }}"
+mainbus_aws_backup_region: "{{ mainbus_aws.backup_region }}"
+mainbus_aws_account_id: "{{ mainbus_aws.account_id | string }}"
+# The stack of the environment's stable objects (mainbus reserve) and the
+# prefix of the bootstrap stack's IAM users (mainbus aws-bootstrap).
+mainbus_aws_stack: mainbus-{{ mainbus_environment }}
+mainbus_aws_user_prefix: mainbus-{{ mainbus_environment }}-
+# The nodes' role and instance profile (IMDSv2): keepalived's reconcile
+# moves the VPN address with it, no static key on any node.
+mainbus_aws_node_role: mainbus-{{ mainbus_environment }}-node
+# The tag on every resource MainBus makes for the environment; the cluster
+# kinds' policies deny any resource tagged for another one.
+mainbus_aws_tags:
+  mainbus/env: "{{ mainbus_environment }}"
+# The nodes' AMI and its snapshot (mainbus node-image, roles/aws_image):
+# found by these tags with mainbus/env, the release's raw image's file name
+# without .raw.xz, its architecture in AWS's words and the pinned sha256 of
+# the file it was built from (a tag, where hcloud has the description);
+# mainbus/disk-size is the build's own.
+mainbus_aws_os_tags:
+  mainbus/os: "{{ release.nodes.os.raw.image | regex_replace('\\.raw\\.xz$', '') }}"
+  mainbus/arch: "{{ release.nodes.os.raw.arch }}"
+  mainbus/sha256: "{{ release.nodes.os.raw.sha256 }}"
+# Where every call goes: the region's endpoints when empty; the tests set
+# their local harness, http://127.0.0.1:<port> (tests/aws_stub), and the
+# module refuses anything else.
+mainbus_aws_endpoint_override: ""
+# The instance metadata service, as the nodes reach it (IMDSv2, hop limit
+# 1); the tests set their stub.
+mainbus_aws_imds_endpoint: http://169.254.169.254
+# The VPN's Elastic IP, by its allocation (provider.yml, mainbus reserve):
+# keepalived's reconcile associates it to the holder's floating address.
+mainbus_aws_vpn_allocation_id: "{{ (mainbus_provider_aws | default({})).vpn_allocation_id | default('') }}"
+# <<< aws <<<
+
+# >>> libvirt: environments with a libvirt section only (mainbus_env.libvirt) >>>
+# Evaluated only by the hypervisor and VM roles.
+mainbus_libvirt_uri: "{{ mainbus_env.libvirt.uri }}"
+mainbus_vm_prefix: "{{ mainbus_env.libvirt.vm_prefix }}"
+# XML namespace that marks a domain as created by MainBus (libvirt_vm writes
+# it). Teardown and power only touch domains that carry it, on top of the
+# name prefix.
+mainbus_vm_namespace: https://hardstaq.com/ns/mainbus/1
+# The backup store VM's own namespace (backup_store_vm's domain.xml.j2): not
+# a node, so teardown never selects it and power selects it apart
+# (env_power_store, first on start and last on stop). env_teardown and
+# env_secrets look for it to know the store exists: it accepts only the
+# environment SSH key it got at its first boot.
+mainbus_backup_store_vm_namespace: https://hardstaq.com/ns/mainbus-backup-store/1
+# Which store is this environment's: the installation its metadata names
+# (<backup:installation>, domain.xml.j2), as a regex on the domain's XML,
+# whatever the namespace prefix. backup_store_vm, env_teardown and
+# env_secrets count a store only when it matches: another environment's
+# store whose name also starts with this one's vm_prefix (a lab2's
+# mainbus-lab2-backup-store under local's mainbus-) is not this one's.
+mainbus_backup_store_vm_installation: >-
+  <([A-Za-z][A-Za-z0-9_.-]*):installation>\s*{{ mainbus_environment | regex_escape }}\s*</\1:installation>
+# Base volumes are shared read-only backing files for node disks; named after
+# the image so a new OS build gets a new volume and never alters an old one.
+# base_image uploads it, libvirt_vm backs node disks with it, purge deletes it.
+mainbus_base_volume: "{{ mainbus_vm_prefix }}base-{{ release.nodes.os.image }}"
+mainbus_network: >-
+  {{ mainbus_env.libvirt.network | combine(mainbus_env.network, {'domain': mainbus_domain}) }}
+mainbus_pool: "{{ mainbus_env.libvirt.pool }}"
+mainbus_node_vcpus: "{{ mainbus_env.libvirt.node.vcpus }}"
+mainbus_node_memory_mib: "{{ mainbus_env.libvirt.node.memory_mib }}"
+mainbus_node_root_disk_gib: "{{ mainbus_env.libvirt.node.root_disk_gib }}"
+mainbus_node_data_disk_gib: "{{ mainbus_env.libvirt.node.data_disk_gib }}"
+mainbus_node_images_disk_gib: "{{ mainbus_env.libvirt.node.images_disk_gib }}"
+# Every node VM's volumes, <node>-<kind>.qcow2 in the pool: libvirt_vm
+# creates them, env_teardown and node_rebuild delete them all.
+mainbus_node_volume_kinds: [root, data, images]
+# <<< libvirt <<<
+
+# >>> secrets: SOPS bootstrap secrets (ADR-0003) >>>
+# Pinned workstation tools (release.toolchain.workstation), in a user cache:
+# each version once under tools/, and one bin directory of links per
+# release, so environments on different releases keep their own kubectl and
+# sops side by side. scripts/tools-bin.sh gives the CLI, bin/mainbus
+# and the scripts the same path.
+mainbus_tools_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.cache/mainbus/tools"
+mainbus_bin_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.cache/mainbus/bin/{{ mainbus_release }}"
+# The environment's age key. Every *.sops.yaml under clusters/<env>/ is
+# encrypted to its public key; Flux gets the private key as the sops-age
+# Secret. `mainbus purge` keeps it. Losing it makes those files unreadable:
+# back it up outside this machine (https://docs.hardstaq.com/mainbus/secrets.html).
+mainbus_age_key: "{{ mainbus_secrets_dir }}/age.key"
+mainbus_sops_config: "{{ mainbus_data_dir }}/.sops.yaml"
+# The environment's root CA, kept outside the cluster (ADR-0030,
+# platform/mainbus-ca/README.md): its certificate, public, what every client
+# trusts; and its key, only ever encrypted to the age key above. Created
+# once by env_secrets with scripts/mainbus-ca.sh; the key is irreplaceable
+# once the environment has nodes (https://docs.hardstaq.com/mainbus/operator-records.html). Purge keeps
+# both, with the age key.
+mainbus_ca_root_crt: "{{ mainbus_secrets_dir }}/mainbus-ca.crt"
+mainbus_ca_root_key: "{{ mainbus_secrets_dir }}/mainbus-ca.key.age"
+mainbus_ca_script: "{{ mainbus_code_dir }}/scripts/mainbus-ca.sh"
+# The script's environment: the secrets directory, the pinned age, and the
+# domain the root and the intermediate are name-constrained to (ADR-0030,
+# "Name constraints").
+mainbus_ca_script_env:
+  MAINBUS_SECRETS_DIR: "{{ mainbus_secrets_dir }}"
+  AGE: "{{ mainbus_bin_dir }}/age"
+  AGE_KEYGEN: "{{ mainbus_bin_dir }}/age-keygen"
+  MAINBUS_DOMAIN: "{{ mainbus_domain }}"
+# <<< secrets <<<
+
+# >>> Preflight (roles/preflight, https://docs.hardstaq.com/mainbus/local-environment.html#preflight) >>>
+# What is wrong with environment.yml, each problem with its fix; empty when
+# nothing is. mainbus test checks the same for every environment in Git; this
+# catches an environment.yml edited since, in the preflight of up, rebuild
+# and maintain, and again where the flux role publishes the values.
+# The keys the shared code reads, dotted; then the provider's own: on
+# libvirt the network, the VIP, the LoadBalancer pool, the libvirt section
+# and a MAC for every node; on aws the aws section (the rest judged by
+# mainbus_aws_problems, ansible/filter_plugins/mainbus_aws.py);
+# on hcloud the hcloud section (the nodes'
+# private addresses and provider.yml are judged by mainbus_hcloud_problems,
+# ansible/filter_plugins/mainbus_env.py); the VM component, when it is
+# selected, needs its virtualization section.
+mainbus_env_required_keys:
+  - release
+  - domain
+  - storage.replicas
+  - metrics.retention
+  - metrics.volume_gib
+  - forgejo.volume_gib
+  - forgejo.quota_gib
+  - forgejo.lfs_max_file_mib
+  - logs.retention
+  - logs.volume_gib
+  - logs.bucket
+  - db.volume_gib
+  - db.wal_gib
+  - db.memory_mib
+  - vaultwarden.volume_gib
+  - backups.db_days
+  - backups.volumes.daily
+  - backups.volumes.weekly
+  - backups.volumes.concurrency
+  - backups.etcd.daily
+  - backups.etcd.weekly
+  - customer_namespaces.quota
+  - customer_namespaces.max_quota
+  - customer_namespaces.container
+  - mail.upstream.host
+  - mail.upstream.port
+  - mail.from
+  - mail.from_name
+  - mail.reply_to
+  - mail.sender_domain
+  - support.email
+  - exposure
+  - vpn.endpoint
+  - flux_sync.url
+  - flux_sync.ref
+  - flux_sync.known_hosts
+  - backup_store.endpoint
+  - backup_store.bucket
+  - backup_store.region
+  - kubelet.system_reserved.cpu
+  - kubelet.system_reserved.memory
+  - kubelet.kube_reserved.cpu
+  - kubelet.kube_reserved.memory
+  - kubelet.eviction.hard_memory
+  - kubelet.eviction.soft_memory
+  - kubelet.eviction.soft_grace_seconds
+  - kubelet.eviction.max_pod_grace_seconds
+# The webhook receiver's (alerting.webhook); Discord has no key of its own.
+mainbus_env_required_webhook_keys:
+  - alerting.webhook.url
+  - alerting.webhook.port
+mainbus_env_required_vm_keys:
+  - virtualization.infra_replicas
+# With two sources (a code section): the code's URL and ref.
+mainbus_env_required_code_keys:
+  - code.url
+  - code.ref
+mainbus_env_required_libvirt_keys:
+  - network.cidr
+  - network.gateway
+  - api_vip
+  - loadbalancer.pool.start
+  - loadbalancer.pool.end
+  - loadbalancer.addresses.ingress
+  - loadbalancer.addresses.vpn
+  - libvirt.uri
+  - libvirt.vm_prefix
+  - libvirt.network.name
+  - libvirt.network.bridge
+  - libvirt.network.netmask
+  - libvirt.network.dhcp_start
+  - libvirt.network.dhcp_end
+  - libvirt.pool.name
+  - libvirt.pool.path
+  - libvirt.node.vcpus
+  - libvirt.node.memory_mib
+  - libvirt.node.root_disk_gib
+  - libvirt.node.data_disk_gib
+  - libvirt.node.images_disk_gib
+# The hcloud section (ADR-0038; https://docs.hardstaq.com/mainbus/hcloud.html has each key).
+mainbus_env_required_hcloud_keys:
+  - hcloud.location
+  - hcloud.projects.cluster
+  - hcloud.projects.backup
+  - hcloud.backup_location
+  - hcloud.network.cidr
+  - hcloud.network.nodes
+  - hcloud.network.loadbalancer
+  - hcloud.network.loadbalancer_ip
+  - hcloud.server_type
+  - hcloud.nodes
+# The aws section (ADR-0046; https://docs.hardstaq.com/mainbus/aws.html has each key).
+mainbus_env_required_aws_keys:
+  - aws.account_id
+  - aws.region
+  - aws.zone_id
+  - aws.backup_region
+  - aws.instance_type
+  - aws.nodes
+  - aws.network.cidr
+  - aws.network.nodes
+  - aws.network.loadbalancer
+  - aws.network.vpn_private_ip
+mainbus_env_missing_text: >-
+  {%- set env = mainbus_env | default({}) -%}
+  {%- for path in mainbus_env_required_keys
+        + ((mainbus_env_required_libvirt_keys
+            + (groups['mainbus_nodes'] | default([]) | map('regex_replace', '^', 'libvirt.macs.') | list))
+           if mainbus_provider == 'libvirt' else [])
+        + (mainbus_env_required_hcloud_keys if mainbus_provider == 'hcloud' else [])
+        + (mainbus_env_required_aws_keys if mainbus_provider == 'aws' else [])
+        + (mainbus_env_required_webhook_keys if mainbus_alerting_receiver == 'webhook' else [])
+        + (mainbus_env_required_vm_keys if mainbus_vm_component | bool else [])
+        + mainbus_env_required_code_keys -%}
+  {%- set ns = namespace(v=env, ok=true) -%}
+  {%- for part in path.split('.') -%}
+  {%- if ns.ok and ns.v is mapping and part in ns.v and ns.v[part] is not none -%}
+  {%- set ns.v = ns.v[part] -%}
+  {%- else -%}
+  {%- set ns.ok = false -%}
+  {%- endif -%}
+  {%- endfor -%}
+  {%- if not ns.ok -%}{{ path }};{%- endif -%}
+  {%- endfor -%}
+mainbus_env_missing: "{{ mainbus_env_missing_text | default('', true) | split(';') | select | list }}"
+mainbus_env_file: "{{ mainbus_env_dir }}/inventory/environment.yml"
+mainbus_env_problems: >-
+  {{ ([mainbus_env_file ~ ' lacks ' ~ mainbus_env_missing | join(', ')
+       ~ '. Add them (https://docs.hardstaq.com/mainbus/environments.html#the-configuration-file, lists every key'
+       ~ ('; examples/environments/hcloud-sample has each of hcloud' if mainbus_provider == 'hcloud' else '')
+       ~ ('; examples/environments/aws-sample has each of aws' if mainbus_provider == 'aws' else '') ~ ').']
+      if mainbus_env_missing | length > 0 else [])
+     + ([mainbus_env_file ~ ' needs exactly one provider section: libvirt (VMs on this workstation),'
+         ~ ' hcloud (Hetzner Cloud, ADR-0038) or aws (Amazon Web Services, ADR-0046). Found: '
+         ~ ('neither' if mainbus_provider_sections | length == 0
+            else ('both' if mainbus_provider_sections == ['libvirt', 'hcloud']
+                  else mainbus_provider_sections | join(' and ')))]
+        if mainbus_provider == '' else [])
+     + ((mainbus_env | mainbus_hcloud_problems(mainbus_env_file, mainbus_node_ips,
+                                               mainbus_provider_addresses | default({}), mainbus_node_hosts))
+        if mainbus_provider == 'hcloud' else [])
+     + ((mainbus_env | mainbus_aws_problems(mainbus_env_file, mainbus_node_ips,
+                                            mainbus_provider_addresses | default({}), mainbus_node_hosts,
+                                            mainbus_environment))
+        if mainbus_provider == 'aws' else [])
+     + (['release ' ~ mainbus_env.release ~ ' in ' ~ mainbus_env_file ~ ' has no release file '
+         ~ mainbus_release_file ~ '. Name a release that has one.']
+        if 'release' not in mainbus_env_missing and not (mainbus_release_file is file) else [])
+     + (['release ' ~ mainbus_env.release ~ ' in ' ~ mainbus_env_file ~ ' is not the release this checkout'
+         ~ ' builds: its image is ' ~ (release.mainbus.version | default('none') | string) ~ ', the checkout'
+         ~ ' (' ~ mainbus_code_dir ~ ') builds ' ~ (mainbus_checkout_image_version or 'none') ~ ' (the'
+         ~ ' Dockerfile' ~ "'" ~ 's ARG VERSION; scripts/image-check.sh). The roles of this checkout would run'
+         ~ ' beside another release' ~ "'" ~ 's image, which the registry may already hold. Set release to the'
+         ~ ' file of releases/ whose mainbus.version that is (CHANGELOG.md, "Upgrade notes"), or check out'
+         ~ ' the code at release ' ~ mainbus_env.release ~ "'" ~ 's tag.']
+        if 'release' not in mainbus_env_missing and mainbus_release_file is file
+           and (release.mainbus.version | default('') | string) != mainbus_checkout_image_version else [])
+     + (['exposure in ' ~ mainbus_env_file ~ ' must map each platform component to vpn or public,'
+         ~ ' and authentik must be vpn (ADR-0026). Found: ' ~ mainbus_env.exposure | string]
+        if 'exposure' not in mainbus_env_missing
+           and not (mainbus_env.exposure is mapping
+                    and mainbus_env.exposure.values() | difference(mainbus_exposure_entrypoints.keys()) | length == 0
+                    and mainbus_env.exposure.authentik | default('') == 'vpn') else [])
+     + (['support.email in ' ~ mainbus_env_file ~ ' must be one mail address, like support@example.com'
+         ~ ' (ADR-0025). Found: ' ~ mainbus_env.support.email | string]
+        if 'support.email' not in mainbus_env_missing
+           and not (mainbus_env.support.email | string
+                    is match('^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$')) else [])
+     + (['stage in ' ~ mainbus_env_file ~ ' must be lab, pre or prod (ADR-0027), or absent for prod.'
+         ~ ' Found: ' ~ mainbus_stage | string]
+        if mainbus_stage not in ['lab', 'pre', 'prod'] else [])
+     + (['metrics in ' ~ mainbus_env_file ~ ' needs retention in whole days (like 14d), volume_gib a whole'
+         ~ ' number of at least 2, and at least 7d on stage prod'
+         ~ ' (https://docs.hardstaq.com/mainbus/environments.html). Found: '
+         ~ mainbus_env.metrics | string]
+        if 'metrics.retention' not in mainbus_env_missing and 'metrics.volume_gib' not in mainbus_env_missing
+           and not (mainbus_env.metrics.retention | string is match('^[1-9][0-9]*d$')
+                    and mainbus_env.metrics.volume_gib is integer and mainbus_env.metrics.volume_gib >= 2
+                    and (mainbus_stage != 'prod'
+                         or mainbus_env.metrics.retention | string | regex_replace('d$', '') | int >= 7)) else [])
+     + (['forgejo in ' ~ mainbus_env_file ~ ' needs volume_gib, quota_gib and lfs_max_file_mib as whole numbers'
+         ~ ' of at least 1, an LFS object no bigger than the quota, and room on the volume for one owner at its'
+         ~ ' quota plus one LFS object plus ' ~ mainbus_forgejo_reserve_mib ~ ' MiB for what the operator keeps'
+         ~ ' with ' ~ mainbus_forgejo_alert_free_percent ~ '% still free'
+         ~ ' (https://docs.hardstaq.com/mainbus/environments.html#the-forgejo-section).'
+         ~ ' Raise volume_gib or lower the others. Found: ' ~ mainbus_env.forgejo | string]
+        if ('forgejo.volume_gib' not in mainbus_env_missing and 'forgejo.quota_gib' not in mainbus_env_missing
+            and 'forgejo.lfs_max_file_mib' not in mainbus_env_missing)
+           and not (mainbus_env.forgejo.volume_gib is integer and mainbus_env.forgejo.quota_gib is integer
+                    and mainbus_env.forgejo.lfs_max_file_mib is integer
+                    and mainbus_env.forgejo.volume_gib >= 1 and mainbus_env.forgejo.quota_gib >= 1
+                    and mainbus_env.forgejo.lfs_max_file_mib >= 1
+                    and mainbus_env.forgejo.lfs_max_file_mib <= mainbus_env.forgejo.quota_gib * 1024
+                    and (mainbus_env.forgejo.quota_gib * 1024 + mainbus_env.forgejo.lfs_max_file_mib
+                         + mainbus_forgejo_reserve_mib) * 100
+                        <= mainbus_env.forgejo.volume_gib * 1024 * (100 - mainbus_forgejo_alert_free_percent))
+        else [])
+     + (['firewall.operator_sources is empty in ' ~ mainbus_env_file ~ ': with the firewall on, nobody'
+         ~ " could reach SSH or the API. Add the operator's addresses, or set firewall.enabled to false"
+         ~ ' (https://docs.hardstaq.com/mainbus/node-firewall.html).']
+        if mainbus_firewall_enabled | bool and mainbus_firewall_operator_sources | length == 0 else [])
+     + (mainbus_env | default({}) | mainbus_network_problems(mainbus_env_file, mainbus_network_defaults,
+                                                            groups['mainbus_nodes'] | default([]) | length))
+     + (['alerting in ' ~ mainbus_env_file ~ ' needs exactly one receiver for operator alerts: webhook'
+         ~ ' (url, port and cidr or cidrs) or discord ({}, its URL the typed secret alertmanager-discord);'
+         ~ ' https://docs.hardstaq.com/mainbus/environments.html#the-alerting-section. Found: '
+         ~ mainbus_alerting | string]
+        if not (mainbus_alerting is mapping
+                and (('webhook' in mainbus_alerting) != ('discord' in mainbus_alerting))
+                and (mainbus_alerting.discord | default({}) == {})
+                and (mainbus_alerting.keys() | difference(['webhook', 'discord']) | length == 0)) else [])
+     + (['alerting.webhook in ' ~ mainbus_env_file ~ ' needs exactly one of cidr (one network) or cidrs'
+         ~ ' (a non-empty list of networks): the addresses its url reaches, all that the egress of'
+         ~ ' Alertmanager allows (https://docs.hardstaq.com/mainbus/environments.html#the-alerting-section). Found: '
+         ~ mainbus_alerting_webhook | string]
+        if mainbus_alerting_receiver == 'webhook'
+           and not ((('cidr' in mainbus_alerting_webhook) != ('cidrs' in mainbus_alerting_webhook))
+                and (mainbus_alerting_webhook.cidr | default('x') | string | length > 0)
+                and (mainbus_alerting_webhook.cidrs | default(['x']) is sequence)
+                and (mainbus_alerting_webhook.cidrs | default(['x']) is not string)
+                and (mainbus_alerting_webhook.cidrs | default(['x']) | length > 0)) else [])
+     + (['network.encrypt_pod_traffic in ' ~ mainbus_env_file ~ ' is true or false'
+         ~ ' (https://docs.hardstaq.com/mainbus/node-firewall.html#pod-traffic-encryption). Found: '
+         ~ mainbus_env.network.encrypt_pod_traffic | string]
+        if mainbus_env.network.encrypt_pod_traffic is defined
+           and mainbus_env.network.encrypt_pod_traffic is not boolean else [])
+     + mainbus_sizing_problems
+     + mainbus_sizing_judgement.problems
+     + (mainbus_env | default({}) | mainbus_env_key_problems(mainbus_env_file))
+     + (mainbus_env | default({}) | mainbus_ci_problems(mainbus_env_file))
+     + mainbus_authentik_problems
+     + mainbus_node_recovery_problems
+     + mainbus_kubelet_problems
+     + (mainbus_env | default({}) | mainbus_stage_problems(mainbus_env_file, mainbus_stage, mainbus_provider,
+                                                           mainbus_vm_component | bool, mainbus_prod_accepted))
+     + (mainbus_env | default({}) | mainbus_code_problems(mainbus_env_file, mainbus_stage, mainbus_code_ref_judged,
+                                                          mainbus_release_status))
+     + (mainbus_env | default({}) | mainbus_maintenance_problems(mainbus_env_file)) }}
+# The version this checkout builds MainBus's image as: the Dockerfile's
+# ARG VERSION, the mainbus.version of the release in the making
+# (scripts/image-check.sh). An environment's release must be that one
+# (mainbus_env_problems): on an existing installation the registry already
+# holds the old release's image, so mainbus_image would find it and never
+# build, and the roles of this checkout would run beside it.
+mainbus_checkout_image_version: >-
+  {{ (lookup('ansible.builtin.file', mainbus_code_dir ~ '/Dockerfile', errors='ignore') | default('', true)
+      | regex_findall('^ARG VERSION=(.+)$', multiline=True) | map('trim') | list + [''])[0] }}
+# Which code each stage runs (ADR-0040; mainbus_code_problems,
+# ansible/filter_plugins/mainbus_env.py): the code's ref this run uses
+# (environment.yml's code.ref, or MAINBUS_CODE_REF's through bin/mainbus's
+# mainbus_code), and the release file's status, '' without one.
+mainbus_code_ref_judged: >-
+  {{ mainbus_code.ref if 'code.ref' not in mainbus_env_missing else '' }}
+mainbus_release_status: >-
+  {{ (release.status | default('') | string) if 'release' in (mainbus_env | default({}))
+                                                and mainbus_release_file is file else '' }}
+# What environment.yml chooses that mainbus up says on every run without
+# refusing it (the preflight prints them): on hcloud and aws, operator
+# sources open to the internet; the sizing section's warnings (a CPU limit, a request
+# below its default on stage prod).
+mainbus_env_warnings: >-
+  {{ ((mainbus_env | mainbus_hcloud_warnings) if mainbus_provider == 'hcloud' else [])
+     + ((mainbus_env | mainbus_aws_warnings) if mainbus_provider == 'aws' else [])
+     + mainbus_sizing_judgement.warnings }}
+# What this environment shares with another one the workstation knows that
+# only one may have: one next to it (the same environments directory), one
+# of any registered environment repository (mainbus_registry_env_docs). On the same libvirt
+# its network, bridge, node range, pools, VM names, MACs and VM name prefix;
+# anywhere its domain, backup and logs buckets, Hetzner projects and VPN endpoint
+# (mainbus_cross_env_problems, ansible/filter_plugins/mainbus_env.py); never
+# the cluster's service, pod and VPN peer ranges, which may repeat
+# (ADR-0040). The preflight refuses them; mainbus check --all runs the same
+# pass (scripts/mainbus_check.py), and mainbus test judges every pair of a data
+# root the same way (tests/render/validate.py). A registry that cannot be
+# read (an entry that is not an absolute path) is refused with them.
+mainbus_env_cross_problems: >-
+  {{ mainbus_env_registry.problems
+     + (mainbus_env_dir | dirname | mainbus_registry_env_docs(mainbus_env_repos)
+        | mainbus_cross_env_problems(mainbus_environment)) }}
+# The registered environment repositories that pass reads, a list of paths;
+# null reads the registry as bin/mainbus does (MAINBUS_REPOS, else
+# ~/.config/mainbus/repos). The preflight's tests name their own.
+mainbus_env_repos: null
+# What the preflight says about that registry (mainbus_registry_judgement):
+# problems, a registry it cannot read; warnings, a registered repository
+# that does not exist, so its environments are not compared.
+mainbus_env_registry: "{{ mainbus_env_repos | mainbus_registry_judgement }}"
+
+# >>> Stage prod (ADR-0027; https://docs.hardstaq.com/mainbus/environments.html#stage-prod) >>>
+# What a production installation may not run with
+# (mainbus_stage_problems, ansible/filter_plugins/mainbus_env.py): fewer
+# Longhorn replicas than 3 (2 on hcloud), fewer KubeVirt infra replicas than
+# 2, the host firewall off, or SSH and the API open to the internet without
+# firewall.open_accepted. Each can be accepted for one run with its -e flag,
+# never in a file: bin/mainbus up <env> -e mainbus_prod_accept_<clause>=true.
+mainbus_prod_accept_storage_replicas: false
+mainbus_prod_accept_infra_replicas: false
+mainbus_prod_accept_firewall_off: false
+mainbus_prod_accept_open_sources: false
+mainbus_prod_accepted:
+  storage_replicas: "{{ mainbus_prod_accept_storage_replicas | bool }}"
+  infra_replicas: "{{ mainbus_prod_accept_infra_replicas | bool }}"
+  firewall_off: "{{ mainbus_prod_accept_firewall_off | bool }}"
+  open_sources: "{{ mainbus_prod_accept_open_sources | bool }}"
+# <<< Stage prod <<<
+
+# >>> Maintenance window (ADR-0032; https://docs.hardstaq.com/mainbus/environments.html#the-maintenance-section) >>>
+# On stage prod, mainbus maintain and mainbus rebuild run only in
+# maintenance.window, unless the run gives its reason (mainbus maintain
+# --reason ..., bin/mainbus --reason, or -e mainbus_maintenance_reason=...),
+# which the preflight then prints as a warning, so the log keeps it. Judged
+# in their preflights (the check group window, roles/preflight) at the
+# moment the run starts: mainbus_maintenance_now, Unix seconds.
+mainbus_maintenance_reason: ""
+mainbus_maintenance_now: "{{ now().timestamp() | int }}"
+mainbus_maintenance_window: >-
+  {{ mainbus_env | default({}) | mainbus_maintenance_judgement(mainbus_env_file, mainbus_stage,
+                                                               preflight_command | default('maintain'),
+                                                               mainbus_maintenance_now | int,
+                                                               mainbus_maintenance_reason) }}
+# <<< Maintenance window <<<
+# <<< Preflight <<<

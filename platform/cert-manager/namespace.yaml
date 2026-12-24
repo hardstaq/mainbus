@@ -1,0 +1,11 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cert-manager
+  annotations:
+    # Holds the intermediate CA's key (Secret mainbus-ca, platform/mainbus-ca;
+    # the root is kept outside the cluster, ADR-0030): without it nothing is
+    # issued until mainbus up writes a new one. Flux never prunes it; removing
+    # it is a deliberate kubectl delete.
+    kustomize.toolkit.fluxcd.io/prune: disabled

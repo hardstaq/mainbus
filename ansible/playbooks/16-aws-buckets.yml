@@ -1,0 +1,18 @@
+---
+# The buckets on S3 (roles/aws_buckets; ADR-0046, "The buckets";
+# https://docs.hardstaq.com/mainbus/aws.html#the-buckets): Loki's bucket with the cluster_write key and
+# the backup bucket with the backup_write key, both in aws.backup_region,
+# created when missing and kept as the ADR has them; a second run reads
+# only. mainbus up runs it on aws where 15-backup-store.yml runs on libvirt
+# and 16-object-store.yml on hcloud, on the workstation, before Flux starts
+# Loki and the backups on them. Run by bin/mainbus, which holds the
+# environment's lock and hands this process the two kinds only.
+- name: AWS, the buckets
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  roles:
+    - aws_buckets

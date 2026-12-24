@@ -1,0 +1,3 @@
+---
+# The device KVM needs; tests point it elsewhere.
+hypervisor_check_kvm_device: /dev/kvm

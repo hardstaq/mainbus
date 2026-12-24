@@ -1,0 +1,1639 @@
+---
+# MainBus's own alerts (https://docs.hardstaq.com/mainbus/alerts.html, the catalog and a runbook per
+# alert). Every alert carries:
+#   severity  critical, warning or info: critical and warning reach the
+#             operator's channel, info is recorded only (https://docs.hardstaq.com/mainbus/alerts.html#routing);
+#   audience  operator, customer or both: who can remediate it. customer
+#             goes to "null" (Alertmanager's route), labelled so that a
+#             receiver can be routed to it;
+#   summary and runbook_url, the alert's section in https://docs.hardstaq.com/mainbus/alerts.html.
+# mainbus test checks all of that, and runs `promtool test rules` with
+# tests/alerts/rules_test.yaml, which has a firing case for every alert.
+#
+# The kube-prometheus-stack rules stay (monitoring-metrics, defaultRules), without
+# an audience label: Alertmanager sends them to the operator. The few they
+# cover differently are disabled there and replaced here
+# (platform/monitoring-metrics/helmrelease.yaml).
+#
+# Down means no ready pod: kube-state-metrics' available replicas, which
+# follow the readiness probes. MainBusCoreChecksBlind fires when those
+# metrics are missing, so a silent kube-state-metrics or Alloy does not
+# pass for a healthy platform.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: mainbus-alerts
+  namespace: mainbus-monitoring
+  labels:
+    app.kubernetes.io/part-of: monitoring
+  annotations:
+    # Prometheus templates ({{ $labels.x }}) are not Flux variables.
+    kustomize.toolkit.fluxcd.io/substitute: disabled
+spec:
+  groups:
+    # >>> Core components (the default alert set): what the
+    # customer works with; any of them down is critical >>>
+    - name: mainbus.core
+      rules:
+        - alert: MainBusAuthentikDown
+          expr: >-
+            kube_deployment_status_replicas_available{namespace="mainbus-authentik", deployment="authentik-server"} ==
+            0
+          for: 5m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: authentik is down, no ready authentik-server pod for 5 minutes; nobody can sign in.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusauthentikdown
+        # What MainBusAuthentikDown cannot see: under load both
+        # server pods can restart again and again, taking
+        # turns, so there are never 5 minutes without a ready pod
+        # while sign-ins fail. Either of: 3 or more restarts of the
+        # server container in 15 minutes (a restart loop; a rolling update
+        # makes new pods, not restarts), or fewer ready servers than asked
+        # through a whole 5 minutes (a pod lost and not back, one serving
+        # every sign-in). Each side keeps only the namespace, so they merge.
+        # changes(), not increase(): each restart adds exactly 1, and
+        # changes() counts them without increase()'s extrapolation.
+        - alert: MainBusAuthentikDegraded
+          expr: |
+            sum by (namespace) (
+              changes(kube_pod_container_status_restarts_total{namespace="mainbus-authentik", container="server"}[15m])
+            ) >= 3
+            or
+            max by (namespace) (
+              kube_deployment_spec_replicas{namespace="mainbus-authentik", deployment="authentik-server"}
+            )
+            > max by (namespace) (
+              max_over_time(
+                kube_deployment_status_replicas_available{
+                  namespace="mainbus-authentik", deployment="authentik-server"
+                }[5m]
+              )
+            )
+          for: 5m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              authentik's servers are restarting or short of capacity for 5 minutes; sign-ins fail or slow down.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusauthentikdegraded
+        # What neither of the two above can see: in a load
+        # test both servers failed readiness at once and the Service
+        # had no endpoint for 30 s, every sign-in a 503,
+        # with no restart and far less than 5 minutes. Any check of the last
+        # 15 minutes with no ready server fires at once and stays 15 minutes:
+        # kube-state-metrics is scraped every 30 s, so a 30 s outage is
+        # about one sample, which a count of two or more would miss. A
+        # rolling update surges and never reaches 0; an outage that lasts
+        # fires MainBusAuthentikDown as well, 5 minutes in.
+        - alert: MainBusAuthentikInterrupted
+          expr: >-
+            min_over_time(kube_deployment_status_replicas_available{namespace="mainbus-authentik",
+            deployment="authentik-server"}[15m]) == 0
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              authentik had no ready authentik-server pod at least once in the last 15 minutes; sign-ins failed
+              while it lasted.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusauthentikinterrupted
+        # Sign-ins slow for a long time:
+        # through the hour of 1x after the stress phases a password sign-in
+        # took 13 s at p95 (2 to 4 s before them), with no error, no restart
+        # and nothing firing, while its node ran at 90% CPU. Slow
+        # sign-ins are accepted as long as authentik stays up, so this is a
+        # warning, for a slowness that lasts. A sign-in
+        # is about 10 requests to authentik, one after the other (the flow
+        # page, the executor's challenges and answers, the redirect to the
+        # tool); when the node starves them they are slow together, so a
+        # sign-in near 3 s or more is close to a request p95 above 0.3 s
+        # (a starting point: at the load tests' normal load the
+        # sign-in's p50 was 2.3 s).
+        # Read at Traefik, which sees the time queued in authentik too and
+        # keeps answering when authentik's own metrics go blank under load
+        # (platform/authentik/README.md, "Blind spots"): more than 5% of
+        # authentik's requests above 0.3 s, one of Traefik's default
+        # buckets (0.1, 0.3, 1.2, 5; validate.py holds that no bucket is
+        # set), over 5 minutes, for 10 minutes. At least 50 requests in the
+        # 5 minutes, about five sign-ins, so one slow admin page on a quiet
+        # evening does not fire. The Monday storm's 4 minutes (12 s at p95)
+        # do not either. Only protocol "http": up to authentik 2026.8 the
+        # flow page opened a WebSocket to /ws/client/ (the flow executor),
+        # which Traefik records once, when it closes, as long as the page
+        # was open, so every sign-in would add one "slow" request. 2026.11's
+        # login page opens none (its release notes, "Flow messages are no
+        # longer sent over WebSockets"); the filter stays, harmless, and the
+        # count of about 10 requests per sign-in above is 2026.8's, to be
+        # measured again in the next load test.
+        - alert: MainBusAuthentikSignInSlow
+          expr: |
+            (
+              1 - sum(rate(traefik_service_request_duration_seconds_bucket{
+                    service="mainbus-authentik-authentik-server-80@kubernetes", protocol="http", le="0.3"}[5m]))
+                / sum(rate(traefik_service_request_duration_seconds_count{
+                    service="mainbus-authentik-authentik-server-80@kubernetes", protocol="http"}[5m]))
+            ) > 0.05
+            and
+            sum(increase(traefik_service_request_duration_seconds_count{
+              service="mainbus-authentik-authentik-server-80@kubernetes", protocol="http"}[5m])) >= 50
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              {{ $value | humanizePercentage }} of authentik's requests take longer than 0.3 s at Traefik, for
+              10 minutes; a sign-in takes about 3 s or more, but succeeds.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusauthentiksigninslow
+        - alert: MainBusAuthentikWorkerDown
+          expr: >-
+            kube_deployment_status_replicas_available{namespace="mainbus-authentik", deployment="authentik-worker"} ==
+            0
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: authentik's worker is down for 10 minutes; blueprints, mail and the invariant alerts stop.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusauthentikworkerdown
+        - alert: MainBusForgejoDown
+          expr: kube_deployment_status_replicas_available{namespace="mainbus-forgejo", deployment="forgejo"} == 0
+          for: 5m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: Forgejo is down, no ready pod for 5 minutes; Git, tickets and customer namespaces stop.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusforgejodown
+        # Everything Forgejo keeps is on forgejo-data: repositories, LFS,
+        # packages, MainBus's own image, Actions' logs, its queue. A full
+        # volume stops pushes while /api/healthz still answers 200, so
+        # MainBusForgejoDown never fires; the chart's
+        # KubePersistentVolumeFillingUp (3% free, or 15% and filling) comes
+        # late for a core component. A share of the capacity, so it follows
+        # the volume's size (environment.yml forgejo.volume_gib); the Forgejo
+        # limits keep one owner at its quota below it
+        # (mainbus_forgejo_alert_free_percent in ansible/inventory/group_vars,
+        # which mainbus test holds equal to this threshold;
+        # platform/forgejo/README.md, "Limits").
+        - alert: MainBusForgejoVolumeFillingUp
+          expr: |
+            max by (namespace, persistentvolumeclaim) (
+              kubelet_volume_stats_available_bytes{namespace="mainbus-forgejo", persistentvolumeclaim="forgejo-data"})
+              / max by (namespace, persistentvolumeclaim) (
+              kubelet_volume_stats_capacity_bytes{namespace="mainbus-forgejo", persistentvolumeclaim="forgejo-data"})
+              < 0.2
+          for: 10m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: >-
+              Forgejo's volume forgejo-data has {{ $value | humanizePercentage }} free; when it is full pushes,
+              packages and the MainBus UI's commits fail, while Forgejo still reports healthy.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusforgejovolumefillingup
+        - alert: MainBusVaultwardenDown
+          expr: >-
+            kube_deployment_status_replicas_available{namespace="mainbus-vaultwarden", deployment="vaultwarden"} == 0
+          for: 5m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: Vaultwarden is down, no ready pod for 5 minutes; nobody reaches their passwords.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusvaultwardendown
+        - alert: MainBusGrafanaDown
+          expr: kube_deployment_status_replicas_available{namespace="mainbus-monitoring", deployment="grafana"} == 0
+          for: 5m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: Grafana is down, no ready pod for 5 minutes; no dashboards and no logs for anyone.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusgrafanadown
+        # The VPN itself (ADR-0026 makes its loss critical): wg-portal's one
+        # pod holds wg0 and is what Service wg-portal-wireguard forwards the
+        # UDP port to, so with no ready pod no client can connect and no peer
+        # already connected keeps its tunnel (the interface is in the pod's
+        # network namespace). A rollout of this one-replica Deployment
+        # (strategy Recreate) has no ready pod from the old pod's end until
+        # the new one passes its probe: the database wait, the firewall, the
+        # start, normally under a minute, and "for: 5m" is the same margin
+        # the other Down alerts have, which also rides out a slow database
+        # (the init container waits for it). Two things differ from them.
+        # The average of the last 5 minutes, not "== 0": a pod that becomes
+        # ready for a few seconds and then crashes (an OOM kill at its 192Mi
+        # limit comes after the web port opens) would reset a plain "for" at
+        # every ready sample, and the other Down alerts have an Interrupted
+        # or Degraded sibling for that; here it is the one alert, so ready
+        # less than half the time counts as down. And a Deployment that is
+        # gone: its series are absent then (kube-state-metrics exports none
+        # for an object that does not exist), which is down as well, read only
+        # while kube-state-metrics itself answers (the series MainBusCoreChecksBlind
+        # reads), so that its own silence is not taken for the VPN's. wg-portal
+        # exports no metric of the interface being up (see mainbus.vpn
+        # below), so what a ready pod says about wg0 is the web port's
+        # readiness; MainBusVPNNoPeers reads the rest. This alert must not
+        # need the VPN to reach anyone: the receivers are reached from
+        # Alertmanager over the internet (https://docs.hardstaq.com/mainbus/alerts.html#receivers), never
+        # through the tunnel.
+        - alert: MainBusVPNDown
+          expr: |
+            avg_over_time(
+              kube_deployment_status_replicas_available{namespace="mainbus-vpn", deployment="wg-portal"}[5m]
+            ) < 0.5
+              or
+            absent(kube_deployment_status_replicas_available{namespace="mainbus-vpn", deployment="wg-portal"})
+              and on ()
+            kube_deployment_status_replicas_available{namespace="mainbus-authentik", deployment="authentik-server"}
+          for: 5m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: >-
+              The VPN is down, no ready wg-portal pod for 5 minutes (or the Deployment is gone, or the pod is ready
+              less than half the time); no client can connect and every tool behind it is out of reach (break-glass:
+              kubectl through the API VIP).
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusvpndown
+        # The VPN clients' resolver (platform/vpn-dns): without it a peer
+        # created since resolves no tool's name, and on the WireGuard apps
+        # that send it every query, no name at all.
+        - alert: MainBusVPNDNSDown
+          expr: kube_deployment_status_replicas_available{namespace="mainbus-vpn-dns", deployment="vpn-dns"} == 0
+          for: 5m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: >-
+              The VPN resolver is down, no ready vpn-dns pod for 5 minutes; VPN clients resolve no tool's name.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusvpndnsdown
+        # What MainBusVPNDNSDown cannot see: the pods stay ready when the
+        # nodes' resolvers fail, and the forward plugin then answers
+        # SERVFAIL. More than a fifth of all answers for 10 minutes. With
+        # no query at all the ratio has no value and nothing fires.
+        - alert: MainBusVPNDNSUpstreamFailing
+          expr: >-
+            sum(rate(coredns_dns_responses_total{namespace="mainbus-vpn-dns", rcode="SERVFAIL"}[5m]))
+              / sum(rate(coredns_dns_responses_total{namespace="mainbus-vpn-dns"}[5m])) > 0.2
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The VPN resolver answers {{ $value | humanizePercentage }} of queries with SERVFAIL; VPN clients
+              resolve no public name, the nodes' upstream resolvers are failing.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusvpndnsupstreamfailing
+        # Replaces the chart's KubeAPIDown (absent for 15 minutes), disabled
+        # in monitoring-metrics: up == 1 for no API server at all.
+        - alert: MainBusKubernetesAPIDown
+          expr: absent(up{job="apiserver"} == 1)
+          for: 5m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: No Kubernetes API server answers its scrape for 5 minutes; kubectl, Headlamp and Flux stop.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuskubernetesapidown
+        - alert: MainBusCoreChecksBlind
+          expr: >-
+            absent(kube_deployment_status_replicas_available{namespace="mainbus-authentik",
+            deployment="authentik-server"})
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The core component checks have had no data for 10 minutes (kube-state-metrics or Alloy); the Down alerts
+              cannot fire.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuscorechecksblind
+    # <<< Core components <<<
+    # >>> Backups (ADR-0031, https://docs.hardstaq.com/mainbus/backups.html): nothing the customer
+    # works with is down, but every minute widens what a restore would lose,
+    # and a stalled archive fills the platform database's WAL volume, which stops the
+    # database. Read from CloudNativePG's exporter (port 9187, both
+    # PostgreSQL's pg_stat_archiver and the Barman Cloud plugin's metrics);
+    # nothing outside the cluster is scraped, so an object store that is down
+    # behind a running gateway shows only here (https://docs.hardstaq.com/mainbus/alerts.html#mainbusbackupgatewaydown)
+    # >>>
+    - name: mainbus.backups
+      rules:
+        # archive_timeout is 300 s (CloudNativePG's default), so a primary
+        # that writes at all archives a segment at least every 5 minutes.
+        # WAL waiting in archive_status (.ready) keeps an idle primary, with
+        # nothing to archive, from firing. barman-cloud-wal-archive has no
+        # timeout against a gateway whose store is gone: each attempt hangs
+        # about 9 minutes before it counts as a failure, so this one, not MainBusDatabaseArchiveFailing, is the
+        # first to see an outage of the store.
+        - alert: MainBusDatabaseArchivingStalled
+          expr: |
+            cnpg_pg_stat_archiver_seconds_since_last_archival{namespace="mainbus-db"} > 900
+              and on (namespace, pod) cnpg_pg_replication_in_recovery{namespace="mainbus-db"} == 0
+              and on (namespace, pod)
+                cnpg_collector_pg_wal_archive_status{namespace="mainbus-db", value="ready"} > 0
+          for: 5m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The platform database's primary {{ $labels.pod }} has archived no WAL for
+              {{ $value | humanizeDuration }} while WAL waits; backups stopped and its WAL volume fills.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabasearchivingstalled
+        # The last attempt failed and none succeeded since: failed_count
+        # went up and is still the newest event.
+        - alert: MainBusDatabaseArchiveFailing
+          expr: |
+            cnpg_pg_stat_archiver_last_failed_time{namespace="mainbus-db"}
+              > cnpg_pg_stat_archiver_last_archived_time{namespace="mainbus-db"}
+              and on (namespace, pod) cnpg_pg_replication_in_recovery{namespace="mainbus-db"} == 0
+          for: 5m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The platform database's primary {{ $labels.pod }} fails to archive WAL to the backup store,
+              and has not succeeded since.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabasearchivefailing
+        # Daily at 01:00, so 26 hours is one missed backup and some slack.
+        # The plugin's timestamp, not cnpg_collector_*_backup_timestamp
+        # (that one is the in-tree Barman's, 0 here). 0 before the first
+        # backup: a fresh install does not fire; one that never managed a
+        # backup fires once its oldest instance is 26 hours old.
+        - alert: MainBusDatabaseBackupTooOld
+          expr: |
+            (
+              time() - max by (namespace) (
+                barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="mainbus-db"} > 0
+              )
+              or
+              (time() - min by (namespace) (cnpg_pg_postmaster_start_time{namespace="mainbus-db"}))
+                unless on (namespace)
+                barman_cloud_cloudnative_pg_io_last_available_backup_timestamp{namespace="mainbus-db"} > 0
+            ) > 26 * 3600
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: The platform database has had no successful base backup for {{ $value | humanizeDuration }}.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabasebackuptooold
+        # Earlier than the chart's KubePersistentVolumeFillingUp (3% free,
+        # or 15% and filling within four days for an hour): a 2 GiB WAL
+        # volume uses about a third normally (wal_keep_size) and a stalled
+        # archive adds at least a 16 MB segment every 5 minutes.
+        - alert: MainBusDatabaseWALVolumeFillingUp
+          expr: |
+            kubelet_volume_stats_available_bytes{namespace="mainbus-db", persistentvolumeclaim=~".+-wal"}
+              / kubelet_volume_stats_capacity_bytes{namespace="mainbus-db", persistentvolumeclaim=~".+-wal"}
+              < 0.4
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The platform database's WAL volume {{ $labels.persistentvolumeclaim }} has
+              {{ $value | humanizePercentage }} free; PostgreSQL stops when it is full.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabasewalvolumefillingup
+        # The gateway's readiness is a TCP probe: it stays ready with the
+        # object store gone, which only the archiving alerts above see.
+        - alert: MainBusBackupGatewayDown
+          expr: >-
+            kube_deployment_status_replicas_available{namespace="mainbus-backup", deployment="backup-gateway"} == 0
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: The backup gateway is down for 10 minutes; no backup leaves the cluster.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusbackupgatewaydown
+        # The backup bucket's Object Lock (platform/backup/object-lock), on
+        # hcloud stage pre and prod: the CronJob backup-object-lock reads it
+        # daily at 06:30 UTC. Either its newest run has not succeeded an hour
+        # after it was scheduled (a failed check: no lock, not Compliance, too
+        # few days, or the key or the store refused), also when no run ever
+        # succeeded (kube-state-metrics has no last_successful_time before the
+        # first success), or no run succeeded for 26 hours (one missed run and
+        # some slack; the CronJob's creation counts as the start before its
+        # first schedule). A suspended
+        # CronJob (stage lab, Garage: backup_object_lock_check_suspend) never
+        # fires. Critical: a backup bucket without the lock can lose every
+        # backup to one stolen key.
+        - alert: MainBusBackupObjectLockMissing
+          expr: |
+            (
+              (
+                kube_cronjob_status_last_schedule_time{namespace="mainbus-backup", cronjob="backup-object-lock"}
+                  > on (namespace, cronjob)
+                kube_cronjob_status_last_successful_time{namespace="mainbus-backup", cronjob="backup-object-lock"}
+              )
+              and on (namespace, cronjob)
+              (time() - kube_cronjob_status_last_schedule_time{namespace="mainbus-backup",
+                                                                cronjob="backup-object-lock"} > 3600)
+              or
+              (time() - kube_cronjob_status_last_schedule_time{namespace="mainbus-backup",
+                                                                cronjob="backup-object-lock"} > 3600)
+                unless on (namespace, cronjob)
+                kube_cronjob_status_last_successful_time{namespace="mainbus-backup", cronjob="backup-object-lock"}
+              or
+              time() - kube_cronjob_status_last_successful_time{namespace="mainbus-backup",
+                                                                cronjob="backup-object-lock"} > 26 * 3600
+              or
+              (time() - kube_cronjob_created{namespace="mainbus-backup", cronjob="backup-object-lock"} > 26 * 3600)
+                unless on (namespace, cronjob)
+                kube_cronjob_status_last_successful_time{namespace="mainbus-backup", cronjob="backup-object-lock"}
+            )
+            and on (namespace, cronjob)
+            kube_cronjob_spec_suspend{namespace="mainbus-backup", cronjob="backup-object-lock"} == 0
+          for: 5m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: >-
+              The backup bucket's Object Lock check failed or has not succeeded for 26 hours: the bucket may
+              have no Compliance lock, and a stolen key could delete every backup.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusbackupobjectlockmissing
+    # <<< Backups <<<
+    # >>> The platform database (CloudNativePG Cluster mainbus-db/platform):
+    # whether it takes writes, and how far from healthy it is. When
+    # a primary thrashes at its memory limit, its liveness fails and its
+    # shutdown hangs, CloudNativePG stays "Failing over", waiting for the
+    # replicas' WAL receivers, still connected to the hung primary, to stop.
+    # No write succeeds for minutes (9.5 measured), and the backup alerts above
+    # do not see it: they need the primary's own metrics, and the primary's scrape failed (up 0
+    # from 23:30:00 to 23:40:00), so its series went stale. These read
+    # kube-state-metrics as well (the Cluster's custom resource state and
+    # the instances' readiness, platform/monitoring-metrics), which keep
+    # answering when an instance does not. A Cluster that asks for no
+    # instances (kube_cnpg_cluster_spec_instances 0) is left out. >>>
+    - name: mainbus.database
+      rules:
+        # No primary: the Cluster asks for instances and its read-write
+        # Service has no ready endpoint, which is what the clients see. The
+        # operator points the -rw Service at the pod labelled
+        # cnpg.io/instanceRole=primary and the kubelet's readiness gates the
+        # endpoint, so a hung primary is still
+        # caught: it fails its readiness probe, whether or not its scrape
+        # answers. The rule no longer reads the instances' own exporter,
+        # because a ready primary can serve scrapes without any cnpg_pg_*
+        # series: a new primary did so
+        # for 26 percent of its scrapes for 30 minutes while a former primary
+        # hung, which would page falsely.
+        # The pooler's slice (platform-pooler-authentik-*) does not
+        # match the pattern, so a ready pooler does not count. Anchored
+        # on what the Cluster asks for, so no endpoint at all is "no
+        # primary", not silence. A switchover or a failover leaves no ready
+        # endpoint for 15 to 43 s (measured); with
+        # 30 s evaluations a gap must pass about a minute to fire, so the
+        # margin over 43 s is small but real. Anchored on
+        # platform-rw, so a ready -rw of another Cluster in the namespace
+        # (a restore that reuses a name) does not hide that platform has
+        # none. A ready endpoint whose pod is read only is
+        # MainBusDatabasePrimaryReadOnly, below.
+        - alert: MainBusDatabaseNoPrimary
+          expr: |
+            max by (namespace) (kube_cnpg_cluster_spec_instances{namespace="mainbus-db"} > 0)
+              unless on (namespace)
+            count by (namespace) (
+              kube_endpointslice_endpoints{
+                namespace="mainbus-db", endpointslice=~"platform-rw-[a-z0-9]{5}", ready="true"
+              }
+            )
+          for: 1m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: >-
+              The platform database has had no ready primary for 1 minute; authentik, and with it every sign-in, and
+              anything else that writes to it fail.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabasenoprimary
+        # The -rw Service has a ready endpoint but the pod behind it is in
+        # recovery: read only, so nothing can write either (a demoted former
+        # primary still in -rw, or a failover stuck with the old primary
+        # restarted as a replica). NoPrimary reads only the endpoint, so
+        # this is the other half. The endpoint series carries
+        # pod=kube-state-metrics-* (kube-state-metrics' own target label,
+        # checked on the lab), so the pod is read from targetref_name. The
+        # last value within 2 minutes is read, so the exporter's short
+        # bodies (up to three missed scrapes) neither fire it nor reset it; a
+        # series absent for longer is not 1.
+        # 2 minutes, because a new primary can report in_recovery 1 for a
+        # few seconds after it takes -rw.
+        - alert: MainBusDatabasePrimaryReadOnly
+          expr: |
+            max by (namespace, pod) (
+              label_replace(
+                kube_endpointslice_endpoints{
+                  namespace="mainbus-db", endpointslice=~"platform-rw-[a-z0-9]{5}", ready="true"
+                },
+                "pod", "$1", "targetref_name", "(.+)"
+              )
+                and on (namespace, pod)
+              (last_over_time(cnpg_pg_replication_in_recovery{namespace="mainbus-db"}[2m]) == 1)
+            )
+          for: 2m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: >-
+              The platform database's read-write Service points at {{ $labels.pod }}, which is ready but read only (in
+              recovery) for 2 minutes; nothing can write.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabaseprimaryreadonly
+        # CloudNativePG's own phase (status.phase). A failover or a
+        # switchover takes seconds when the old primary is gone, and
+        # minutes (9.5 measured) when the old primary hangs. Only the reason:
+        # MainBusDatabaseNoPrimary is the page.
+        - alert: MainBusDatabaseFailoverSlow
+          expr: |
+            max by (namespace, cluster, phase) (
+              kube_cnpg_cluster_info{namespace="mainbus-db", phase=~"Failing over|Switchover in progress"}
+            ) == 1
+          for: 3m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The platform database's Cluster {{ $labels.cluster }} has been in phase "{{ $labels.phase }}" for 3
+              minutes; CloudNativePG cannot promote a new primary.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabasefailoverslow
+        # Fewer ready instances than the Cluster asks for. Left out while a
+        # node is cordoned: maintain reboots the node of an instance, which
+        # waits for it (https://docs.hardstaq.com/mainbus/maintenance.html).
+        - alert: MainBusDatabaseInstanceNotReady
+          expr: |
+            (
+              max by (namespace, cluster) (kube_cnpg_cluster_spec_instances{namespace="mainbus-db"})
+                - max by (namespace, cluster) (kube_cnpg_cluster_status_ready_instances{namespace="mainbus-db"})
+            ) > 0
+              unless on () max(kube_node_spec_unschedulable) == 1
+          for: 5m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The platform database's Cluster {{ $labels.cluster }} has had {{ $value }} instance(s) not ready for 5
+              minutes; one more failure and it may lose its primary or its last replica.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabaseinstancenotready
+        # A database pod that is being deleted and has not gone. The series
+        # exists only while a pod is being deleted, and its value is the
+        # delete time PLUS the grace period (1800 s here, stopDelay), so
+        # never compare it with time(). A normal deletion takes 18 to 20 s.
+        # CloudNativePG 1.30.1 and 1.30.2 can keep a deleted former primary for its whole stopDelay although
+        # PostgreSQL has stopped (cloudnative-pg#11982): the
+        # cluster runs with one instance fewer for 30 minutes.
+        - alert: MainBusDatabasePodStuckTerminating
+          expr: max by (namespace, pod) (kube_pod_deletion_timestamp{namespace="mainbus-db"}) > 0
+          for: 5m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The platform database pod {{ $labels.pod }} has been terminating for 5 minutes; the cluster runs with
+              one instance fewer until it is gone.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabasepodstuckterminating
+        # The metrics of an instance are missing: its postgres container is
+        # ready but fewer than half of the scrapes of the last 5 minutes
+        # carried the SQL families (cnpg_pg_replication_in_recovery stands
+        # for all of them), or none did. A target that fails its scrape
+        # counts too (up 0, no series). The 5 minutes of `for` give an
+        # instance that has just started time to export.
+        - alert: MainBusDatabaseMetricsMissing
+          expr: |
+            max by (namespace, pod) (kube_pod_container_status_ready{namespace="mainbus-db", container="postgres"} == 1)
+              unless on (namespace, pod)
+            (
+              sum by (namespace, pod) (count_over_time(cnpg_pg_replication_in_recovery{namespace="mainbus-db"}[5m]))
+                / on (namespace, pod)
+              sum by (namespace, pod) (count_over_time(up{namespace="mainbus-db", job="mainbus-db/platform"}[5m]))
+                >= 0.5
+            )
+          for: 5m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The database instance {{ $labels.pod }} is ready but has exported no, or only partial, database metrics
+              for 5 minutes; the backup, replication and dashboard alerts cannot see it.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabasemetricsmissing
+        # The primary streams to fewer replicas than the Cluster's other
+        # instances: one of them is down or no longer follows. Silent without
+        # a primary (MainBusDatabaseNoPrimary); left out while a node is
+        # cordoned, as above.
+        - alert: MainBusDatabaseReplicationDegraded
+          expr: |
+            (
+              max by (namespace) (kube_cnpg_cluster_spec_instances{namespace="mainbus-db"}) - 1
+                - max by (namespace) (
+                  cnpg_pg_replication_streaming_replicas{namespace="mainbus-db"}
+                    and on (namespace, pod) cnpg_pg_replication_in_recovery{namespace="mainbus-db"} == 0
+                )
+            ) > 0
+              unless on () max(kube_node_spec_unschedulable) == 1
+          for: 5m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The platform database's primary has streamed to {{ $value }} replica(s) fewer than it should for 5
+              minutes; a failover now could lose writes or find no replica.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabasereplicationdegraded
+        # cnpg_pg_replication_lag is 0 on a replica that has replayed all it
+        # received, else the seconds since its last replayed transaction
+        # (CloudNativePG's default pg_replication query).
+        - alert: MainBusDatabaseReplicationLagging
+          expr: |
+            max by (namespace, pod) (
+              cnpg_pg_replication_lag{namespace="mainbus-db"}
+                and on (namespace, pod) cnpg_pg_replication_in_recovery{namespace="mainbus-db"} == 1
+            ) > 300
+          for: 5m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The platform database's replica {{ $labels.pod }} is {{ $value | humanizeDuration }} behind its
+              primary; a failover to it would lose those writes.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbusdatabasereplicationlagging
+    # <<< The platform database <<<
+    # >>> Any platform workload (every namespace but c-*): the net under the
+    # per-component alerts, so a component without one of its own still
+    # pages (platform/monitoring-coverage.yaml). The chart's
+    # KubeDeploymentReplicasMismatch, KubeStatefulSetReplicasMismatch and
+    # KubePodNotReady wait 15 minutes, longer than most outages: KubePodNotReady
+    # was pending for a hung database primary for 9 min 15 s and never
+    # fired. >>>
+    - name: mainbus.workloads
+      rules:
+        # Short of ready pods during more than 5 of the last 15 minutes,
+        # counted every 30 s, not a 5 minute stretch: an outage that
+        # comes and goes (four gaps without a ready pod in 30 minutes, seen
+        # with Grafana) fires a "for: 5m" twice or not at all. Fires about 5 minutes
+        # into an outage that lasts, and clears 10 minutes after it ends.
+        # A DaemonSet is short on every node rebooting in maintain, so it
+        # counts only while no node is cordoned.
+        - alert: MainBusPlatformWorkloadDegraded
+          expr: |
+            sum_over_time((
+              max by (namespace, deployment) (kube_deployment_spec_replicas{namespace!~"c-.+"})
+                > bool max by (namespace, deployment) (kube_deployment_status_replicas_available{namespace!~"c-.+"})
+            )[15m:30s]) * 30 > 300
+            or
+            sum_over_time((
+              max by (namespace, statefulset) (kube_statefulset_replicas{namespace!~"c-.+"})
+                > bool max by (namespace, statefulset) (kube_statefulset_status_replicas_ready{namespace!~"c-.+"})
+            )[15m:30s]) * 30 > 300
+            or
+            sum_over_time((
+              (
+                max by (namespace, daemonset) (kube_daemonset_status_desired_number_scheduled{namespace!~"c-.+"})
+                  > bool max by (namespace, daemonset) (kube_daemonset_status_number_ready{namespace!~"c-.+"})
+              )
+              * on () group_left () (1 - (max(kube_node_spec_unschedulable) or vector(0)))
+            )[15m:30s]) * 30 > 300
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              {{ $labels.namespace }}/{{ $labels.deployment }}{{ $labels.statefulset }}{{ $labels.daemonset }} had
+              fewer ready pods than it asks for during {{ $value | humanizeDuration }} of the last 15 minutes;
+              what it serves is down or short of capacity.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusplatformworkloaddegraded
+        # Any platform container that is running or waiting to (a crash
+        # loop, an image that does not pull) and not ready, for 5 minutes:
+        # also pods no workload above owns, such as the database's instances
+        # (CloudNativePG owns them directly) and the control plane's static
+        # pods. A pod younger than 15 minutes is left out (Grafana takes
+        # about 8 to start, https://docs.hardstaq.com/mainbus/maintenance.html; its old pod serves
+        # meanwhile), as is one on a cordoned node (maintain).
+        - alert: MainBusPlatformContainerNotReady
+          expr: |
+            max by (namespace, pod, container) (kube_pod_container_status_ready{namespace!~"c-.+"}) == 0
+              and on (namespace, pod, container) (
+                max by (namespace, pod, container) (kube_pod_container_status_running{namespace!~"c-.+"}) == 1
+                or
+                max by (namespace, pod, container) (kube_pod_container_status_waiting{namespace!~"c-.+"}) == 1
+              )
+              unless on (namespace, pod)
+                max by (namespace, pod) (time() - kube_pod_start_time{namespace!~"c-.+"}) < 900
+              unless on (namespace, pod) (
+                max by (namespace, pod, node) (kube_pod_info{namespace!~"c-.+"})
+                  * on (node) group_left () (max by (node) (kube_node_spec_unschedulable) == 1)
+              )
+          for: 5m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Container {{ $labels.container }} of {{ $labels.namespace }}/{{ $labels.pod }} has not been ready for 5
+              minutes; whatever it serves gets no traffic from it.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusplatformcontainernotready
+    # <<< Any platform workload <<<
+    # >>> Ingress (Traefik, RKE2's DaemonSet rke2-traefik; platform/traefik,
+    # scraped through traefik-monitoring) >>>
+    - name: mainbus.ingress
+      rules:
+        # No ready Traefik pod on any node: every tool and every customer
+        # application is unreachable. One node's pod missing (a drain, a
+        # node down) is the chart's KubeDaemonSetRolloutStuck and the node
+        # alerts, at warning: kube-proxy still forwards the LoadBalancer
+        # address to the pods on the other nodes.
+        - alert: MainBusIngressDown
+          expr: kube_daemonset_status_number_ready{namespace="kube-system", daemonset="rke2-traefik"} == 0
+          for: 5m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: No Traefik pod is ready for 5 minutes; no tool and no customer application is reachable.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusingressdown
+        # Platform services only: Traefik names a Kubernetes Ingress backend
+        # <namespace>-<service>-<port>@kubernetes, and every platform Ingress
+        # is in a mainbus-* namespace. Customer applications (c-*) answering
+        # 5xx are the customer's, and do not page the operator. At least ten
+        # errors in 5 minutes, so one failed request on a quiet tool does
+        # not fire.
+        - alert: MainBusIngressErrorsHigh
+          expr: |
+            (
+              sum by (service) (rate(traefik_service_requests_total{service=~"mainbus-.+@kubernetes", code=~"5.."}[5m]))
+                / sum by (service) (rate(traefik_service_requests_total{service=~"mainbus-.+@kubernetes"}[5m]))
+            ) > 0.05
+            and
+            sum by (service) (
+              increase(traefik_service_requests_total{service=~"mainbus-.+@kubernetes", code=~"5.."}[5m])
+            ) >= 10
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Platform service {{ $labels.service }} answers {{ $value | humanizePercentage }} of its requests
+              through Traefik with a server error (5xx).
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusingresserrorshigh
+        # What MainBusIngressErrorsHigh cannot see: a backend with no ready
+        # pod. Traefik answers 503 "no available server" itself, and counts
+        # it on the entrypoint only, never on a service, so the 5xx ratio
+        # per service has no series for it (600 in 5 minutes
+        # with nothing firing, in a load test). The entrypoints' 503s less
+        # every backend's own 503s are Traefik's. Without router labels
+        # (off, the chart's default) it cannot name the host, nor tell a
+        # platform tool from a customer application.
+        - alert: MainBusIngressNoAvailableServer
+          expr: |
+            (
+              sum(increase(traefik_entrypoint_requests_total{entrypoint=~"websecure|vpn", code="503"}[5m]))
+                - (sum(increase(traefik_service_requests_total{code="503"}[5m])) or vector(0))
+            ) >= 20
+          for: 1m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Traefik answered {{ $value | printf "%.0f" }} requests in 5 minutes with 503 "no available server":
+              a tool or an application had no ready pod behind its Ingress.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusingressnoavailableserver
+        # What MainBusIngressNoAvailableServer cannot say: which host. Every
+        # platform Ingress path (kube_ingress_path) whose Service has no
+        # ready endpoint, which is what Traefik routes to: the same 503 "no
+        # available server", named, and without waiting for someone to ask.
+        # kube-state-metrics exports a ready="true" endpoint per address of
+        # an EndpointSlice; a slice is named <service>-<5 random characters>
+        # by the EndpointSlice controller, and carries no Service label here.
+        - alert: MainBusIngressBackendUnavailable
+          expr: |
+            max by (namespace, ingress, host, service_name) (kube_ingress_path{namespace!~"c-.+"})
+              unless on (namespace, service_name)
+            label_replace(
+              max by (namespace, endpointslice) (kube_endpointslice_endpoints{namespace!~"c-.+", ready="true"}),
+              "service_name", "$1", "endpointslice", "(.+)-[a-z0-9]{5}"
+            )
+          for: 2m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              https://{{ $labels.host }} has had no ready pod behind Service {{ $labels.namespace }}/{{
+              $labels.service_name }} for 2 minutes; Traefik answers every request with 503.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusingressbackendunavailable
+    # <<< Ingress <<<
+    # >>> Customer namespaces (ADR-0024): a limit the customer reached goes
+    # to whoever can remediate it. The chart's app and volume rules skip c-*
+    # namespaces (monitoring-metrics, appNamespacesTarget) >>>
+    - name: mainbus.customer
+      rules:
+        # The customer fixes its application or asks for more; the operator
+        # knows, and can sell or plan capacity: both.
+        - alert: MainBusCustomerQuotaNearlyFull
+          expr: |
+            max by (namespace, resourcequota, resource) (kube_resourcequota{namespace=~"c-.+", type="used"})
+              / max by (namespace, resourcequota, resource) (kube_resourcequota{namespace=~"c-.+", type="hard"} > 0)
+              > 0.9
+          for: 15m
+          labels:
+            severity: warning
+            audience: both
+          annotations:
+            summary: >-
+              Customer namespace {{ $labels.namespace }} uses {{ $value | humanizePercentage }} of its {{
+              $labels.resource }} quota.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuscustomerquotanearlyfull
+        - alert: MainBusCustomerVolumeFillingUp
+          expr: |
+            kubelet_volume_stats_available_bytes{namespace=~"c-.+"}
+              / kubelet_volume_stats_capacity_bytes{namespace=~"c-.+"}
+              < 0.1
+          for: 15m
+          labels:
+            severity: warning
+            audience: both
+          annotations:
+            summary: >-
+              Volume {{ $labels.persistentvolumeclaim }} in customer namespace {{ $labels.namespace }} has {{ $value |
+              humanizePercentage }} free.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuscustomervolumefillingup
+        # The customer's own application: nothing the operator can fix.
+        - alert: MainBusCustomerPodCrashLooping
+          expr: >-
+            max_over_time(kube_pod_container_status_waiting_reason{namespace=~"c-.+", reason="CrashLoopBackOff"}[5m])
+            >= 1
+          for: 15m
+          labels:
+            severity: warning
+            audience: customer
+          annotations:
+            summary: >-
+              Container {{ $labels.container }} of pod {{ $labels.pod }} in {{ $labels.namespace }} keeps crashing.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuscustomerpodcrashlooping
+        # A customer Ingress's certificate as Traefik serves it, whoever
+        # issued it: mainbus-ca, the customer's own Issuer, or a Secret the
+        # customer wrote, which nothing renews. A fixed threshold, since a
+        # handshake does not tell the lifetime: 14 days is below
+        # cert-manager's renewal point (a third of the lifetime left) for
+        # lifetimes of 42 days and more (90 days: 30 left; Let's Encrypt's
+        # 64-day default from 2027: about 21; its 45-day profile, opt-in now
+        # and the default from 2028: 15, one day above). Let's Encrypt's
+        # 6-day "shortlived" profile is always under 14 days, so this fires
+        # for as long as a customer uses it: harmless while audience customer
+        # is not sent. The cert-manager rules below are the ones
+        # that adapt to any lifetime.
+        - alert: MainBusCustomerCertificateExpiringSoon
+          expr: >-
+            min by (namespace, host) (probe_ssl_earliest_cert_expiry{job="certificates/ingress", namespace=~"c-.+"})
+            - time() < 14 * 86400
+          for: 1h
+          labels:
+            severity: warning
+            audience: customer
+          annotations:
+            summary: >-
+              https://{{ $labels.host }} (namespace {{ $labels.namespace }}) serves a certificate chain that expires in
+              {{ $value | humanizeDuration }}.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbuscustomercertificateexpiringsoon
+        # cert-manager Certificates in customer namespaces, served or not,
+        # through an Ingress or to a pod directly: past their renewal time and
+        # more than halfway from it to their expiry, so whatever lifetime and
+        # renewBefore the customer chose (90 days renewed at 30 left: fires
+        # at 15; 6 days renewed at 2: at 1). The two issuers a customer may
+        # name (platform/customer-namespaces/policy/certificates.yaml): an
+        # Issuer of its own namespace, the customer's to fix, here; the
+        # ClusterIssuer mainbus-ca, the operator's,
+        # MainBusPlatformCACustomerCertificateOverdue. A Certificate never
+        # issued exports 0: left out.
+        - alert: MainBusCustomerCertificateRenewalOverdue
+          expr: |
+            (
+              time()
+                - max by (namespace, name) (certmanager_certificate_renewal_timestamp_seconds{namespace=~"c-.+"} > 0)
+            )
+              / (
+                max by (namespace, name) (certmanager_certificate_expiration_timestamp_seconds{namespace=~"c-.+"} > 0)
+                  - max by (namespace, name) (certmanager_certificate_renewal_timestamp_seconds{namespace=~"c-.+"} > 0)
+              )
+              > 0.5
+              unless on (namespace, name)
+                certmanager_certificate_expiration_timestamp_seconds{issuer_kind="ClusterIssuer"}
+          for: 1h
+          labels:
+            severity: warning
+            audience: customer
+          annotations:
+            summary: >-
+              Certificate {{ $labels.namespace }}/{{ $labels.name }} is {{ $value | humanizePercentage }} of the way
+              from its renewal time to its expiry; cert-manager has not renewed it.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbuscustomercertificaterenewaloverdue
+        - alert: MainBusPlatformCACustomerCertificateOverdue
+          expr: |
+            (
+              time()
+                - max by (namespace, name) (certmanager_certificate_renewal_timestamp_seconds{namespace=~"c-.+"} > 0)
+            )
+              / (
+                max by (namespace, name) (certmanager_certificate_expiration_timestamp_seconds{namespace=~"c-.+"} > 0)
+                  - max by (namespace, name) (certmanager_certificate_renewal_timestamp_seconds{namespace=~"c-.+"} > 0)
+              )
+              > 0.5
+              and on (namespace, name)
+                certmanager_certificate_expiration_timestamp_seconds{issuer_kind="ClusterIssuer",
+                issuer_name="mainbus-ca"}
+          for: 1h
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Certificate {{ $labels.namespace }}/{{ $labels.name }} of mainbus-ca is {{ $value |
+              humanizePercentage }} of the way from its renewal time to its expiry; cert-manager or the platform CA
+              cannot renew it.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbusplatformcacustomercertificateoverdue
+    # <<< Customer namespaces <<<
+    # >>> Customer data (ADR-0045): the backups of what
+    # customers keep in their c-* namespaces (Longhorn's nightly volume
+    # backups, their CloudNativePG databases' WAL archive and base backups,
+    # their VolumeSnapshots) and the customer backup gateway they go
+    # through. Read from kube-state-metrics' custom resource state
+    # (platform/monitoring-metrics/helmrelease.yaml). Customer audiences reach
+    # the operator too. Platform volumes and the rest of Longhorn's backups
+    # (a failed backup, the backup target) are not in this group. >>>
+    - name: mainbus.customer-data
+      rules:
+        # A c-* claim's volume in the group backup (its class longhorn) whose
+        # newest backup is over 26 hours old while it is attached, or that
+        # never had one and is over 26 hours old, attached or not: the
+        # nightly job runs at 02:00, so 26 hours is one missed run and some
+        # slack. Longhorn's RecurringJobs skip a volume detached at 02:00
+        # (allowRecurringJobWhileVolumeDetached is unset). A stale one fires
+        # only while attached, since its data changes only then; one never
+        # backed up fires whatever its state, since nothing of it is in the
+        # store. Volumes outside c-* are not judged here.
+        - alert: MainBusCustomerVolumeBackupTooOld
+          expr: |
+            (
+              time() - max by (volume, pvc_namespace, pvc) (
+                kube_longhorn_volume_last_backup_timestamp_seconds{pvc_namespace=~"c-.+", backup_group="enabled"} > 0
+              ) > 26 * 3600
+                and on (volume)
+                max by (volume) (kube_longhorn_volume_state{state="attached"}) == 1
+            )
+            or
+            (
+              time() - max by (volume, pvc_namespace, pvc) (
+                kube_longhorn_volume_created_timestamp_seconds{pvc_namespace=~"c-.+", backup_group="enabled"}
+              ) > 26 * 3600
+                unless on (volume)
+                kube_longhorn_volume_last_backup_timestamp_seconds > 0
+            )
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Customer volume {{ $labels.pvc_namespace }}/{{ $labels.pvc }} (Longhorn {{ $labels.volume }}) has had
+              no backup for {{ $value | humanizeDuration }}.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbuscustomervolumebackuptooold
+        # The Cluster's ContinuousArchiving condition, which CloudNativePG
+        # sets False when an archive attempt fails and True again at the
+        # next success (with the plugin too: the platform database's went
+        # False in a restore drill, https://docs.hardstaq.com/mainbus/backups.html). 30 minutes: a gateway restart
+        # or one bad segment does not fire.
+        - alert: MainBusCustomerDatabaseArchiveFailing
+          expr: |
+            max by (namespace, cluster) (
+              kube_cnpg_cluster_condition{namespace=~"c-.+", type="ContinuousArchiving"}
+            ) == 0
+          for: 30m
+          labels:
+            severity: warning
+            audience: both
+          annotations:
+            summary: >-
+              Customer database {{ $labels.namespace }}/{{ $labels.cluster }} has failed to archive its WAL for 30
+              minutes; it cannot be recovered past its last archived WAL, and its WAL volume fills.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbuscustomerdatabasearchivefailing
+        # The newest completed base backup (a CloudNativePG Backup in phase
+        # completed) of each c-* Cluster that still exists is over 26 hours
+        # old, or there is none and the Cluster is over 26 hours old: a
+        # daily ScheduledBackup missed, or none was written.
+        - alert: MainBusCustomerDatabaseBackupTooOld
+          expr: |
+            (
+              time() - max by (namespace, cluster) (
+                kube_cnpg_backup_stopped_timestamp_seconds{namespace=~"c-.+", phase="completed"} > 0
+              )
+              or
+              (time() - max by (namespace, cluster) (kube_cnpg_cluster_created_timestamp_seconds{namespace=~"c-.+"}))
+                unless on (namespace, cluster)
+                kube_cnpg_backup_stopped_timestamp_seconds{phase="completed"} > 0
+            ) > 26 * 3600
+              and on (namespace, cluster)
+              kube_cnpg_cluster_spec_instances{namespace=~"c-.+"}
+          for: 10m
+          labels:
+            severity: warning
+            audience: both
+          annotations:
+            summary: >-
+              Customer database {{ $labels.namespace }}/{{ $labels.cluster }} has had no completed base backup for
+              {{ $value | humanizeDuration }}.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbuscustomerdatabasebackuptooold
+        # A c-* VolumeSnapshot with an error (status.error) that is not ready
+        # to use. The snapshot-controller and Longhorn retry; 30 minutes is
+        # past a slow first upload's retries.
+        - alert: MainBusCustomerVolumeSnapshotFailing
+          expr: |
+            max by (namespace, volumesnapshot, pvc) (kube_volumesnapshot_error_timestamp_seconds{namespace=~"c-.+"}) > 0
+              unless on (namespace, volumesnapshot)
+              max by (namespace, volumesnapshot) (kube_volumesnapshot_ready{namespace=~"c-.+"}) == 1
+          for: 30m
+          labels:
+            severity: warning
+            audience: both
+          annotations:
+            summary: >-
+              VolumeSnapshot {{ $labels.namespace }}/{{ $labels.volumesnapshot }} has failed and is not ready for
+              30 minutes; there is no copy of that claim from it.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbuscustomervolumesnapshotfailing
+        # The customer backup gateway (platform/backup/customer): customer
+        # databases archive through it. Also what an installation shows
+        # before `mainbus secrets-init` wrote its Secret.
+        - alert: MainBusCustomerBackupGatewayDown
+          expr: >-
+            kube_deployment_status_replicas_available{namespace="mainbus-backup",
+            deployment="customer-backup-gateway"} == 0
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The customer backup gateway is down for 10 minutes; customer databases cannot archive their WAL or
+              take base backups.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbuscustomerbackupgatewaydown
+    # <<< Customer data <<<
+    # >>> Platform components (https://docs.hardstaq.com/mainbus/alerts.html#catalog): what the core
+    # components stand on, beyond the chart's pod and volume rules >>>
+    - name: mainbus.platform
+      rules:
+        # Prometheus's size limit (80% of metrics.volume_gib) deleted blocks
+        # before the time retention would: it keeps less than the
+        # environment promises (platform/monitoring-metrics/README.md, "Retention").
+        - alert: MainBusMetricsRetentionCutBySize
+          expr: sum by (namespace, pod) (increase(prometheus_tsdb_size_retentions_total[1h])) > 0
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Prometheus ({{ $labels.pod }}) deleted data at its size limit, before its time retention; the volume is
+              too small for the retention.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusmetricsretentioncutbysize
+        # Loki's writes to its object store (platform/monitoring-logs/README.md,
+        # "When the store fails"): chunk flushes that failed, or uploads (chunks
+        # and the index) the store refused or never answered (the S3 client
+        # counts an unreachable store as 500), in every 10 minutes for 15
+        # minutes: one failure a retry got past does not fire. Loki keeps
+        # what it could not flush in memory and its WAL and retries; it does
+        # not start again while the store does not answer, which
+        # MainBusPlatformWorkloadDegraded sees. Checked against Garage on
+        # the workstation (Loki 3.7.8): the store stopped,
+        # both counters rose within a minute; started again, the chunks
+        # flushed. A wrong key stops Loki at its start (403).
+        - alert: MainBusLogsStoreWriteFailing
+          expr: |
+            sum by (namespace) (
+              increase(loki_ingester_chunks_flush_failures_total{namespace="mainbus-monitoring"}[10m])
+            ) > 0
+              or
+            sum by (namespace) (
+              increase(loki_s3_request_duration_seconds_count{namespace="mainbus-monitoring",
+                       operation="S3.PutObject", status_code!~"2.."}[10m])
+            ) > 0
+          for: 15m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Loki has failed to write to its object store for 15 minutes; its logs wait in memory and on its
+              volume, and a restarted Loki does not start until the store answers.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuslogsstorewritefailing
+        # Longhorn's volumes, from the robustness in each Volume's status
+        # (kube-state-metrics, platform/monitoring-metrics). Degraded is normal
+        # for minutes while a node reboots in maintain and Longhorn rebuilds
+        # its replicas (it waits 10 minutes for the node first), hence 30.
+        - alert: MainBusLonghornVolumeDegraded
+          expr: max by (volume, pvc_namespace, pvc) (kube_longhorn_volume_robustness{robustness="degraded"}) == 1
+          for: 30m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Longhorn volume {{ $labels.volume }} ({{ $labels.pvc_namespace }}/{{ $labels.pvc }}) has been degraded
+              for 30 minutes: fewer healthy replicas than it asks for.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuslonghornvolumedegraded
+        - alert: MainBusLonghornVolumeFaulted
+          expr: max by (volume, pvc_namespace, pvc) (kube_longhorn_volume_robustness{robustness="faulted"}) == 1
+          for: 2m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: >-
+              Longhorn volume {{ $labels.volume }} ({{ $labels.pvc_namespace }}/{{ $labels.pvc }}) is faulted: no
+              healthy replica, its workload can neither read nor write it.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuslonghornvolumefaulted
+        # The data disk's real free space (Alloy's unix exporter), not what
+        # Longhorn has promised: storageOverProvisioningPercentage 200 lets
+        # the claims on a disk add up to more than the disk
+        # (platform/longhorn/helmrelease.yaml), so it can fill while every
+        # volume still has room. Longhorn counts free blocks (ext4's 5%
+        # root reserve included) and places no new replica below 15% of
+        # them, about 10% here (available blocks); 25% warns well before,
+        # and before the chart's NodeFilesystemSpaceFillingUp (15%, and
+        # only if filling within a day).
+        - alert: MainBusLonghornDiskFillingUp
+          expr: |
+            max by (instance) (node_filesystem_avail_bytes{job="node-exporter", mountpoint="/var/lib/longhorn"})
+              / max by (instance) (node_filesystem_size_bytes{job="node-exporter", mountpoint="/var/lib/longhorn"})
+              < 0.25
+          for: 15m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Longhorn's data disk on {{ $labels.instance }} has {{ $value | humanizePercentage }} free; under about
+              10% Longhorn places no new replica there, and when it is full every replica on it fails.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuslonghorndiskfillingup
+        # cert-manager's Certificates outside customer namespaces: the
+        # platform's own, issued by mainbus-ca (platform/cert-manager/monitoring).
+        - alert: MainBusCertificateNotReady
+          expr: >-
+            max by (namespace, name) (certmanager_certificate_ready_status{namespace!~"c-.+", condition!="True"}) == 1
+          for: 15m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Certificate {{ $labels.namespace }}/{{ $labels.name }} has not been Ready for 15 minutes; cert-manager
+              cannot issue or renew it.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuscertificatenotready
+        # cert-manager renews a third of the lifetime ahead (30 days for
+        # the default 90), so under 14 days means renewal has failed for
+        # more than two weeks. A Certificate never issued exports 0
+        # (cert-manager v1.21.2, pkg/metrics/certificates_test.go): left
+        # out, MainBusCertificateNotReady covers it.
+        - alert: MainBusCertificateExpiringSoon
+          expr: >-
+            min by (namespace, name) (certmanager_certificate_expiration_timestamp_seconds{namespace!~"c-.+"} > 0)
+            - time() < 14 * 86400
+          for: 1h
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Certificate {{ $labels.namespace }}/{{ $labels.name }} expires in {{ $value | humanizeDuration }};
+              cert-manager has not renewed it.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuscertificateexpiringsoon
+        # RKE2's own certificates (the API server, the supervisor, the
+        # kubelet, the controller manager, the scheduler, etcd's client port;
+        # etcd's peer certificate is made with them): one year, made together, renewed only when RKE2 starts
+        # and has 120 days or fewer left. Alloy on each node reads the chain
+        # each port serves, on 127.0.0.1, without a client certificate
+        # (platform/monitoring-collector, "Certificates"). Under 30 days, RKE2
+        # has not started on the node for at least 90 days, which
+        # MainBusNodeMaintenanceOverdue (40 days up) has said all along: maintain
+        # restarts RKE2 only when it reboots (https://docs.hardstaq.com/mainbus/maintenance.html). The chart's
+        # four kubelet certificate rules read the kubelet's certificate
+        # manager, which RKE2 does not use: disabled in monitoring-metrics,
+        # replaced by this.
+        - alert: MainBusRKE2CertificateExpiringSoon
+          expr: >-
+            min by (instance, component) (probe_ssl_earliest_cert_expiry{job="certificates/rke2"}) - time() < 30 *
+            86400
+          for: 1h
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              RKE2's {{ $labels.component }} certificate on {{ $labels.instance }} expires in {{ $value |
+              humanizeDuration }}; RKE2 renews its certificates only when it starts.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbusrke2certificateexpiringsoon
+        # What Traefik really serves for each platform Ingress host, read by
+        # Alloy through traefik-vpn with the host as the TLS name: the
+        # earliest date of the chain, so the leaf and the platform CA's
+        # intermediate (ADR-0030; mainbus up renews it with 90 days left)
+        # together. cert-manager renews a leaf of mainbus-ca with 30 days
+        # left; under 21 a renewal has failed for 9 days, or the intermediate
+        # was not renewed. Also what MainBusCertificateExpiringSoon cannot
+        # see: a Secret written by hand, or Traefik serving an old one.
+        - alert: MainBusIngressCertificateExpiringSoon
+          expr: >-
+            min by (namespace, host) (probe_ssl_earliest_cert_expiry{job="certificates/ingress",
+            namespace!~"c-.+"}) - time() < 21 * 86400
+          for: 1h
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              https://{{ $labels.host }} serves a certificate chain that expires in {{ $value | humanizeDuration }};
+              cert-manager renews a leaf with 30 days left, so a renewal or the platform CA's intermediate is overdue.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbusingresscertificateexpiringsoon
+        # The same chain under 7 days: critical. A leaf of mainbus-ca whose
+        # renewal has failed for 23 days, or the platform CA's intermediate
+        # about to take every platform host down with it. The
+        # chain shows the intermediate only once it is closer than the leaf,
+        # so this gives no long notice of the intermediate's own expiry.
+        - alert: MainBusIngressCertificateExpiryImminent
+          expr: >-
+            min by (namespace, host) (probe_ssl_earliest_cert_expiry{job="certificates/ingress",
+            namespace!~"c-.+"}) - time() < 7 * 86400
+          for: 1h
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: >-
+              https://{{ $labels.host }} serves a certificate chain that expires in {{ $value | humanizeDuration }};
+              when it does, the tool's HTTPS fails for every client.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbusingresscertificateexpiryimminent
+        # The probes behind the three alerts above and
+        # MainBusCustomerCertificateExpiringSoon: a target whose handshake
+        # fails gives no date, and a job with no target gives no series, so
+        # either would leave an expiry silent until the certificate is gone.
+        # Every MainBus node is a server, so every RKE2 port answers on every
+        # node; a component down for 30 minutes has its own alerts too.
+        - alert: MainBusCertificateChecksBlind
+          expr: |
+            max by (job, instance, component) (probe_success{job=~"certificates/.+"}) == 0
+              or absent(probe_success{job="certificates/rke2"})
+              or absent(probe_success{job="certificates/ingress"})
+          for: 30m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The certificate probe {{ $labels.job }}{{ with $labels.instance }} of {{ . }}{{ end }}{{ with
+              $labels.component }} {{ . }}{{ end }} has read no certificate for 30 minutes; the expiry alerts that
+              depend on it cannot fire.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuscertificatechecksblind
+        # Down as for the core components: no ready pod (kube-state-metrics).
+        # Its own metrics come through platform/cnpg/monitoring.
+        - alert: MainBusCNPGOperatorDown
+          expr: kube_deployment_status_replicas_available{namespace="cnpg-system", deployment="cloudnative-pg"} == 0
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The CloudNativePG operator has had no ready pod for 10 minutes; PostgreSQL keeps serving, but failover,
+              scheduled backups and changes to the databases wait.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbuscnpgoperatordown
+        # Flux's objects, from the Flux Operator's flux_resource_info
+        # (platform/flux/monitoring). Waiting for a dependency is left out:
+        # the dependency alerts by itself.
+        - alert: MainBusFluxNotReady
+          expr: >-
+            max by (kind, exported_namespace, name) (flux_resource_info{ready="False",
+            reason!="DependencyNotReady", exported_namespace!~"c-.+"}) == 1
+          for: 20m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Flux {{ $labels.kind }} {{ $labels.exported_namespace }}/{{ $labels.name }} has not been Ready for 20
+              minutes; what Git says does not reach the cluster.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusfluxnotready
+        # A restore suspends Flux objects on purpose (https://docs.hardstaq.com/mainbus/backups.html);
+        # a day later one was forgotten.
+        - alert: MainBusFluxSuspended
+          expr: >-
+            max by (kind, exported_namespace, name) (flux_resource_info{suspended="True",
+            exported_namespace!~"c-.+"}) == 1
+          for: 24h
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Flux {{ $labels.kind }} {{ $labels.exported_namespace }}/{{ $labels.name }} has been suspended for 24
+              hours; nothing in Git reaches it until it is resumed.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusfluxsuspended
+        # Nodes never update or reboot by themselves (ADR-0014, ADR-0032):
+        # maintain does, one node at a time, in a monthly window. Uptime past
+        # 40 days (the window plus ten days) means a node missed it. Alloy's
+        # unix exporter, labelled job="node-exporter" and instance = node
+        # (platform/monitoring-collector).
+        - alert: MainBusNodeMaintenanceOverdue
+          expr: max by (instance) (time() - node_boot_time_seconds{job="node-exporter"}) > 40 * 86400
+          for: 1h
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Node {{ $labels.instance }} has not rebooted for {{ $value | humanizeDuration }}; it has missed its
+              monthly maintain.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusnodemaintenanceoverdue
+        # A cordon mutes MainBusDatabaseInstanceNotReady,
+        # MainBusDatabaseReplicationDegraded, the DaemonSet part of
+        # MainBusPlatformWorkloadDegraded (any node), and
+        # MainBusNodeNotReady and MainBusPlatformContainerNotReady (that
+        # node), and a failed maintain leaves its node cordoned on purpose
+        # (https://docs.hardstaq.com/mainbus/maintenance.html). One node's maintain takes about 10 minutes:
+        # a cordon of an hour is no maintain, and this says the alerts above
+        # are muted.
+        - alert: MainBusNodeCordonedTooLong
+          expr: max by (node) (kube_node_spec_unschedulable) == 1
+          for: 1h
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Node {{ $labels.node }} has been cordoned for an hour; while it is, the database's instance and
+              replication alerts, the DaemonSet alerts and this node's own alerts stay silent.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusnodecordonedtoolong
+        # Earlier than the chart's KubeNodeNotReady (15 minutes): a node cut
+        # off its network can hang and need a reset
+        # (https://docs.hardstaq.com/mainbus/maintenance.html#a-node-cut-off-from-the-network), and with
+        # three nodes it is the one spare. A cordoned node is left out, as
+        # the chart does: maintain cordons before it drains and reboots.
+        - alert: MainBusNodeNotReady
+          expr: |
+            max by (node) (kube_node_status_condition{condition="Ready", status="true"}) == 0
+              and on (node) max by (node) (kube_node_spec_unschedulable) == 0
+          for: 5m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Node {{ $labels.node }} has not been Ready for 5 minutes and nobody cordoned it; its pods move after
+              the eviction timeout and the cluster has no spare node left.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusnodenotready
+        # A platform container killed at its memory limit: a restart in the
+        # last 10 minutes whose last termination was OOMKilled. The chart
+        # has no such rule, and KubePodCrashLooping needs CrashLoopBackOff
+        # for 15 minutes; a container back in
+        # about 30 s fires nothing. The reason
+        # stays OOMKilled until the container's next termination, so the
+        # restart side keeps an old one from firing for ever; changes() as
+        # in MainBusAuthentikDegraded.
+        - alert: MainBusPlatformContainerOOMKilled
+          expr: |
+            max by (namespace, pod, container) (
+              changes(kube_pod_container_status_restarts_total{namespace=~"mainbus-.+"}[10m])
+            ) > 0
+            and on (namespace, pod, container)
+            max by (namespace, pod, container) (
+              kube_pod_container_status_last_terminated_reason{namespace=~"mainbus-.+", reason="OOMKilled"}
+            ) == 1
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Container {{ $labels.container }} of {{ $labels.namespace }}/{{ $labels.pod }} was killed at its
+              memory limit (OOMKilled) and restarted; what it served failed until it was back.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbusplatformcontaineroomkilled
+        # authentik's Pooler (PgBouncer, platform/db/pooler-authentik.yaml,
+        # scraped by platform/db/monitoring): clients waiting for a server
+        # connection at every evaluation for 2 minutes. Every sign-in waits
+        # on top of its own work, and fails after query_wait_timeout (30 s).
+        # In a load test it reached 211 waiting and over 1 s: a
+        # symptom of the CPU, read with the dashboard authentik under load
+        # (platform/authentik/README.md).
+        # No maxwait condition: SHOW POOLS takes maxwait from the first
+        # client of the waiting list and its query_start, and reports 0 when
+        # that client has sent no query yet (PgBouncer 1.25, admin.c). A
+        # client still logging in (CL_WAITING_LOGIN: CloudNativePG's
+        # auth_query needs a server connection too) is on that list with
+        # query_start 0, and authentik opens a connection per request. In
+        # a failure drill (the Pooler paused 190 s) maxwait
+        # read 0 once the clients with a query had hit
+        # query_wait_timeout, while cl_waiting stayed 3 to 12 for two more
+        # minutes: a rule with maxwait never fires. A blip (under a second, one
+        # sample) cannot last the 5 evaluations of the 2 minutes; waiting at
+        # every one of them is the pool full the whole time.
+        - alert: MainBusAuthentikPoolerQueueing
+          expr: |
+            max by (namespace, pod) (
+              cnpg_pgbouncer_pools_cl_waiting{namespace="mainbus-db", pod=~"platform-pooler-authentik-.+",
+              database="authentik"}
+            ) > 0
+          for: 2m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              authentik's Pooler {{ $labels.pod }} has had clients waiting for a database connection at every
+              check for 2 minutes ({{ $value }} waiting now); sign-ins slow down, and fail after 30 s of waiting.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusauthentikpoolerqueueing
+    # <<< Platform components <<<
+
+    # >>> The VPN address on Hetzner Cloud (ADR-0038, "Addresses"): the
+    # servers' reconcile writes these to a textfile Alloy's unix exporter
+    # reads (job="node-exporter", instance = node; ansible/roles/node_base,
+    # files/mainbus-vpn-address.sh). On libvirt the series do not exist and
+    # nothing fires. >>>
+    - name: mainbus.vpn-address
+      rules:
+        # Only the VRRP MASTER calls Hetzner, so only its runs can fail: a
+        # 429 or 5xx that lasts, a refused or missing token, a Floating IP
+        # that is not the one of provider.yml.
+        - alert: MainBusVPNAddressReconcileFailing
+          expr: mainbus_vpn_address_reconcile_ok{job="node-exporter"} == 0
+          for: 2m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              The VPN address's reconcile on {{ $labels.instance }}, keepalived's MASTER, has failed for 2 minutes;
+              if the address's holder fails now, the VPN does not move.
+            runbook_url: >-
+              https://docs.hardstaq.com/mainbus/alerts.html#mainbusvpnaddressreconcilefailing
+        # Held is 1 only on the MASTER that read or made Hetzner name it.
+        # None for 2 minutes: no healthy MASTER (every server's etcd check
+        # failing, keepalived down), or the MASTER cannot reach Hetzner.
+        - alert: MainBusVPNAddressUnheld
+          expr: max(mainbus_vpn_address_held{job="node-exporter"}) == 0
+          for: 2m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: >-
+              No server has held the VPN Floating IP for 2 minutes, as far as keepalived's MASTER knows; the VPN
+              may be unreachable.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusvpnaddressunheld
+    # <<< The VPN address <<<
+
+    # >>> The VPN's own metrics (platform/wg-portal/monitoring, PodMonitor
+    # mainbus-vpn/wg-portal, scraped by Alloy as job="mainbus-vpn/wg-portal").
+    # wg-portal v2.3.1 exports six gauges and nothing else of its own (no Go
+    # or process metrics; platform/wg-portal/README.md, "Metrics"):
+    # wireguard_interface_{received,sent}_bytes_total{interface} and
+    # wireguard_peer_{up,last_handshake_seconds,received_bytes_total,
+    # sent_bytes_total}{interface,addresses,id,name,user}. The PodMonitor
+    # drops name, user and addresses, so only id (the peer's public key)
+    # tells peers apart. last_handshake_seconds is a Unix timestamp (despite
+    # its name), set only once the peer has had a handshake since the pod
+    # started. The series of a peer that is disabled or deleted stay at their
+    # last value until the pod restarts, so these rules look at the peers as
+    # a set (the newest handshake of all, the existence of any), never at one
+    # peer. >>>
+    - name: mainbus.vpn
+      rules:
+        # The scrape itself, so that a broken PodMonitor, NetworkPolicy or
+        # metrics port (or Alloy) does not look like a healthy VPN: no
+        # wg-portal target answers although the Deployment has a ready pod.
+        # Left to MainBusVPNDown while the pod is down or the Deployment is
+        # gone, which have no target either (a ready pod is read from
+        # kube-state-metrics: with it silent too, MainBusCoreChecksBlind
+        # speaks). Does not say the tunnel is affected: the pod is ready, only
+        # its metrics are gone, and MainBusVPNNoPeers and
+        # MainBusVPNNoHandshakes are blind with them.
+        - alert: MainBusVPNMetricsMissing
+          expr: |
+            absent(up{job="mainbus-vpn/wg-portal"} == 1)
+              and on ()
+            kube_deployment_status_replicas_available{namespace="mainbus-vpn", deployment="wg-portal"} > 0
+          for: 10m
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              No wg-portal metrics target has answered for 10 minutes while the pod is ready; the VPN's own
+              alerts cannot see it.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusvpnmetricsmissing
+        # A ready pod that serves no peer at all: the metrics answer (up is
+        # 1) and wireguard_peer_up has no series, which is what wg-portal's
+        # collector exports when the kernel interface has no peers. Every
+        # finished installation has the operator's peer (mainbus up), so
+        # this is a wg0 that is missing or down in a pod that is ready, and
+        # the source of v2.3.1 says how it lasts: RestoreInterfaceState
+        # (internal/app/wireguard/wireguard_interfaces.go) saves the
+        # interface as disabled in the database BEFORE creating wg0, and
+        # the next start loads it as disabled, sets its link down and
+        # deletes its peers, then serves the web port and becomes ready: a
+        # restart does not bring it back, it reloads the same state.
+        # MainBusVPNDown stays quiet (a pod is ready), so does
+        # MainBusVPNMetricsMissing (up is 1) and MainBusVPNNoHandshakes
+        # (no peer series, nothing to count). The pod's metrics are
+        # collected once a minute, so the series of a healthy start are
+        # there well inside the "for". Quiet while an installation is being
+        # made (mainbus up creates the operator's peer after the pod is up):
+        # only a Deployment older than an hour counts, which also keeps the
+        # first minutes of any recreated Deployment out. An installation
+        # whose peers were all deleted by hand fires it too, rightly: nobody
+        # can connect.
+        - alert: MainBusVPNNoPeers
+          expr: |
+            absent(wireguard_peer_up{job="mainbus-vpn/wg-portal"})
+              and on ()
+            (up{job="mainbus-vpn/wg-portal"} == 1)
+              and on ()
+            (time() - max(kube_deployment_created{namespace="mainbus-vpn", deployment="wg-portal"}) > 3600)
+          for: 15m
+          labels:
+            severity: critical
+            audience: operator
+          annotations:
+            summary: >-
+              wg-portal's pod is ready but exports no peer for 15 minutes: wg0 is missing, down or disabled and
+              nobody can connect; a restart alone may not bring it back.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusvpnnopeers
+        # Peers exist and none has completed a handshake for 3 days: a
+        # connected client re-handshakes about every 2 minutes (WireGuard
+        # rekeys after 120 s, and the keepalive keeps the session alive), so
+        # a working VPN with anyone using it shows a handshake within
+        # minutes, and 3 days spans a long weekend. What is wrong then is
+        # between the client and the pod (the Floating IP or load balancer,
+        # a provider firewall closing the UDP port, kube-proxy) or in the
+        # pod's own interface (a wg0 with another key): the pod is ready and
+        # MainBusVPNDown is silent. The newest handshake of the last 3 days
+        # is read from Prometheus's own history (a subquery), so a pod
+        # restart, which starts the kernel's handshake times from zero, does
+        # not make three days of silence out of nothing; with less history
+        # kept (metrics.retention is 1d or 2d, or the size limit cut it:
+        # MainBusMetricsRetentionCutBySize) the subquery sees less and
+        # degrades safely, to what is there. The alert waits for the
+        # Deployment to be 3 days old (kube_deployment_created), so a new
+        # installation nobody has connected to yet does not fire; no sample
+        # of the past is needed, which is why it is not "up offset 3d" (that
+        # one is out of retention at 2d, and one missed scrape at that
+        # instant would have ended the alert). An existing installation
+        # whose Deployment is old, upgraded to this rule, can fire an hour
+        # after the first deploy if nobody is connected then: a warning, and
+        # right to ask. A series that is absent all the while (no handshake
+        # since a start) counts as none. No peer series at all is not this
+        # alert's: MainBusVPNNoPeers.
+        - alert: MainBusVPNNoHandshakes
+          expr: |
+            count(wireguard_peer_up{job="mainbus-vpn/wg-portal"}) > 0
+              unless on ()
+            max_over_time(max(wireguard_peer_last_handshake_seconds{job="mainbus-vpn/wg-portal"})[3d:5m])
+              > time() - 3 * 86400
+              and on ()
+            (time() - max(kube_deployment_created{namespace="mainbus-vpn", deployment="wg-portal"}) > 3 * 86400)
+          for: 1h
+          labels:
+            severity: warning
+            audience: operator
+          annotations:
+            summary: >-
+              Peers exist but none has completed a WireGuard handshake in 3 days; the VPN may be unreachable from
+              outside although its pod is ready.
+            runbook_url: https://docs.hardstaq.com/mainbus/alerts.html#mainbusvpnnohandshakes
+    # <<< The VPN's own metrics <<<

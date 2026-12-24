@@ -1,0 +1,45 @@
+---
+# `mainbus stop <environment>`: gracefully shuts down the environment's VMs
+# in place. Unlike `down`, nothing is deleted: disks, pool, network and
+# secrets (including the in-cluster CA) are untouched, so `start` brings back
+# the same cluster. Meant for freeing the workstation's CPU/RAM between dev
+# sessions without a reprovision on the way back.
+#
+# First the platform database is hibernated, so PostgreSQL shuts down cleanly rather than
+# being powered off running (https://docs.hardstaq.com/mainbus/local-environment.html#stop-and-start).
+# Then the pods that use Longhorn volumes are stopped on cordoned nodes and
+# the volumes detached, so no node shuts down with one attached ("A VM that
+# does not power off"). If the API does not answer, a warning says so and
+# the VMs are shut down anyway. The shutdown then waits for every node and
+# fails naming any still running; last, once every node is off, the backup
+# store is shut down the same way (https://docs.hardstaq.com/mainbus/backups.html#the-store). On an
+# environment whose nodes are all off already, neither the hibernation nor
+# the drain runs.
+- name: Hibernate the platform database
+  hosts: hypervisor
+  gather_facts: false
+  tasks:
+    - name: Check whether any VM is still running
+      ansible.builtin.include_role:
+        name: env_power
+        tasks_from: stop_needed
+
+    - name: Hibernate the platform database before the VMs power off
+      when: env_power_stop_needed | bool
+      ansible.builtin.include_role:
+        name: env_power
+        tasks_from: hibernate
+
+    - name: Stop what uses Longhorn volumes before the VMs power off
+      when: env_power_stop_needed | bool
+      ansible.builtin.include_role:
+        name: env_power
+        tasks_from: quiesce
+
+- name: Stop the environment's VMs
+  hosts: hypervisor
+  gather_facts: false
+  roles:
+    - role: env_power
+      vars:
+        env_power_state: shutdown

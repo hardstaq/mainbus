@@ -1,0 +1,20 @@
+---
+# Forgejo's largest LFS object (README.md, "Limits"; environment.yml
+# forgejo.lfs_max_file_mib), as an additional configuration source of the
+# chart (gitea.additionalConfigSources in helmrelease.yaml): one file per
+# app.ini section, each line KEY=value, merged into app.ini by the chart's
+# init-app-ini at every pod start.
+#
+# Not an inline value of the HelmRelease: kustomize writes
+# "${forgejo_lfs_max_file_size}" without its quotes before Flux substitutes
+# it, so the number reaches Helm, which reads it as a float, and the chart
+# writes 5.36870912e+08 into app.ini (seen with helm template). Here the
+# variable is part of a longer string and stays one. Bytes: Forgejo reads
+# LFS_MAX_FILE_SIZE as a plain integer (modules/setting/lfs.go).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: forgejo-limits
+  namespace: mainbus-forgejo
+data:
+  server: LFS_MAX_FILE_SIZE=${forgejo_lfs_max_file_size}

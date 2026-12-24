@@ -1,0 +1,30 @@
+---
+# The FluxInstance sets networkPolicy: true (ansible/roles/flux), so every pod
+# in flux-system, the operator's included, is under Flux's own policies:
+# allow-egress admits ingress from pods of flux-system only, allow-scraping
+# admits TCP 8080 from pods of any namespace (fluxcd/flux2 v2.10.1,
+# manifests/policies, as in v2.9.6). Alloy scrapes from the nodes' host
+# network, and a scrape from another node arrives from that node's tunnel
+# address, which is no pod: both would drop it. Only from the pod's own node does it pass,
+# since a pod is always reachable from its node.
+#
+# This adds the one path missing: TCP 8080 of the operator's pod from any
+# source, as the MainBus UI's and Traefik's metrics ports are open (the
+# nodes' addresses are per environment, and a tunnel address is not the
+# node's). 8080 serves the operator's metrics only, and pods of every
+# namespace reach it already; its web UI (9080) stays closed. Ingress only:
+# egress stays as Flux's policies leave it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mainbus-flux-operator-metrics
+  namespace: flux-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: flux-operator
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080

@@ -1,0 +1,18 @@
+---
+# The platform CA's intermediate in the cluster (ADR-0030,
+# platform/mainbus-ca/README.md).
+
+# The workstation, where the root key is: scripts/mainbus-ca.sh runs there.
+mainbus_ca_workstation: "{{ groups['hypervisor'] | first }}"
+
+# The kubectl tasks/old_certificate.yml reads with: the first server's here,
+# the workstation's in the preflight.
+mainbus_ca_kubectl: "{{ mainbus_rke2_kubectl }}"
+
+# How long to wait for the namespace cert-manager after Flux, in tries 10
+# seconds apart. On a fresh environment Flux creates it within minutes.
+mainbus_ca_namespace_retries: 90
+
+# After re-issue was triggered: how long to wait for every certificate to
+# carry the current intermediate, in tries 10 seconds apart.
+mainbus_ca_reissue_retries: 30

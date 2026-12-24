@@ -1,0 +1,67 @@
+---
+# The configuration every job's runner reads (forgejo-runner one-job
+# --config /etc/runner/config.yaml; Forgejo Runner v13.3.0,
+# internal/pkg/config/config.example.yaml). The connection (URL, runner,
+# token, label) comes from the job's arguments, never from here.
+# - runner: one job, the runner's own 3 h timeout (Forgejo's default too).
+# - cache, two files: config.yaml sends actions/cache to the shared cache
+#   server (cache.yaml) through the runner's own proxy, which signs each
+#   request with the repository's name and the shared secret;
+#   config-own-cache.yaml gives the job a cache server of its own, empty,
+#   inside its pod. The spawner picks the first only while it serves one
+#   organisation (a job can read the shared secret, so the shared cache
+#   keeps repositories apart only within one customer: README.md, "Cache").
+# - container: no Docker daemon in the pod; the label mainbus is the host
+#   executor.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: runner-config
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+data:
+  config.yaml: |
+    log:
+      level: info
+      job_level: info
+    runner:
+      capacity: 1
+      timeout: 3h
+      shutdown_timeout: 30s
+      fetch_timeout: 30s
+    cache:
+      enabled: true
+      external_server: http://runner-cache.mainbus-ci.svc:4000/
+      secret_url: file:/run/runner-cache/secret
+    container:
+      docker_host: "-"
+  config-own-cache.yaml: |
+    log:
+      level: info
+      job_level: info
+    runner:
+      capacity: 1
+      timeout: 3h
+      shutdown_timeout: 30s
+      fetch_timeout: 30s
+    cache:
+      enabled: true
+    container:
+      docker_host: "-"
+---
+# BuildKit's subordinate IDs, mounted as /etc/subuid and /etc/subgid in
+# each job pod's buildkit container: 65536 IDs from 65536, inside the pod's
+# own user namespace of 131072 IDs (the kubelet's idsPerPod, rke2_server's
+# 50-mainbus-userns.conf), beside BuildKit's own user 1000 (README.md,
+# "The job pod").
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: buildkit-subid
+  namespace: mainbus-ci
+  labels:
+    app.kubernetes.io/part-of: ci-runners
+data:
+  subid: |
+    user:65536:65536

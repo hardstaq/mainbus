@@ -1,0 +1,85 @@
+{
+ "title": "MainBus UI",
+ "uid": "mainbus-mainbus-ui",
+ "description": "MainBus's own UI (platform/mainbus-ui): its counters from /metrics on the ops port (rust/src/ui/metrics.rs) and its pods from kube-state-metrics. Written for MainBus, no community source.",
+ "tags": ["mainbus", "mainbus-ui"],
+ "editable": false,
+ "schemaVersion": 41,
+ "graphTooltip": 1,
+ "time": {"from": "now-6h", "to": "now"},
+ "refresh": "1m",
+ "timezone": "utc",
+ "templating": {"list": []},
+ "annotations": {"list": [{
+  "builtIn": 1, "datasource": {"type": "grafana", "uid": "-- Grafana --"}, "enable": true, "hide": true,
+  "iconColor": "rgba(0, 211, 255, 1)", "name": "Annotations & Alerts", "type": "dashboard"
+ }]},
+ "links": [{"type": "dashboards", "tags": ["mainbus"], "asDropdown": true, "title": "MainBus",
+            "includeVars": false, "keepTime": true, "icon": "external link", "targetBlank": false}],
+ "panels": [
+  {
+   "id": 1, "type": "stat", "title": "Pods ready",
+   "description": "Ready pods of the mainbus-ui Deployment (kube-state-metrics). Red at none.",
+   "datasource": {"type": "prometheus", "uid": "prometheus"},
+   "gridPos": {"h": 4, "w": 6, "x": 0, "y": 0},
+   "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false,
+                "expr": "sum(kube_pod_status_ready{namespace=\"mainbus-ui\", condition=\"true\"}) or vector(0)"}],
+   "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "decimals": 0, "unit": "none",
+                                "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 1}]}},
+                   "overrides": []},
+   "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "value",
+               "colorMode": "background", "graphMode": "none", "justifyMode": "center", "orientation": "auto"}
+  },
+  {
+   "id": 2, "type": "stat", "title": "Scraped",
+   "description": "Whether the monitoring scrapes every UI pod (up of the PodMonitor mainbus-ui).",
+   "datasource": {"type": "prometheus", "uid": "prometheus"},
+   "gridPos": {"h": 4, "w": 6, "x": 6, "y": 0},
+   "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false,
+                "expr": "min(up{namespace=\"mainbus-ui\"})"}],
+   "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "noValue": "No target",
+                                "mappings": [{"type": "value", "options": {"0": {"text": "Down", "index": 0}, "1": {"text": "Up", "index": 1}}}],
+                                "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 1}]}},
+                   "overrides": []},
+   "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "value",
+               "colorMode": "background", "graphMode": "none", "justifyMode": "center", "orientation": "auto"}
+  },
+  {
+   "id": 3, "type": "stat", "title": "Version",
+   "description": "The running version (mainbus_ui_build_info).",
+   "datasource": {"type": "prometheus", "uid": "prometheus"},
+   "gridPos": {"h": 4, "w": 12, "x": 12, "y": 0},
+   "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}, "instant": true, "range": false,
+                "expr": "max by (version) (mainbus_ui_build_info{namespace=\"mainbus-ui\"})", "legendFormat": "{{version}}"}],
+   "fieldConfig": {"defaults": {"color": {"mode": "fixed", "fixedColor": "text"}}, "overrides": []},
+   "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "name",
+               "colorMode": "none", "graphMode": "none", "justifyMode": "center", "orientation": "auto"}
+  },
+  {
+   "id": 4, "type": "timeseries", "title": "Requests by status class",
+   "description": "Requests served on the app port per second, by status class (mainbus_ui_http_requests_total).",
+   "datasource": {"type": "prometheus", "uid": "prometheus"},
+   "gridPos": {"h": 9, "w": 12, "x": 0, "y": 4},
+   "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"},
+                "expr": "sum by (code) (rate(mainbus_ui_http_requests_total{namespace=\"mainbus-ui\"}[$__rate_interval]))",
+                "legendFormat": "{{code}}"}],
+   "fieldConfig": {"defaults": {"unit": "reqps", "custom": {"drawStyle": "line", "fillOpacity": 10, "showPoints": "never"}},
+                   "overrides": [{"matcher": {"id": "byName", "options": "5xx"},
+                                  "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "red"}}]}]},
+   "options": {"legend": {"displayMode": "list", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "desc"}}
+  },
+  {
+   "id": 5, "type": "timeseries", "title": "Sign-ins through authentik",
+   "description": "Sign-ins per second by result (mainbus_ui_logins_total). Failures are refused or broken OIDC round trips.",
+   "datasource": {"type": "prometheus", "uid": "prometheus"},
+   "gridPos": {"h": 9, "w": 12, "x": 12, "y": 4},
+   "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"},
+                "expr": "sum by (result) (rate(mainbus_ui_logins_total{namespace=\"mainbus-ui\"}[$__rate_interval]))",
+                "legendFormat": "{{result}}"}],
+   "fieldConfig": {"defaults": {"unit": "reqps", "custom": {"drawStyle": "line", "fillOpacity": 10, "showPoints": "never"}},
+                   "overrides": [{"matcher": {"id": "byName", "options": "failure"},
+                                  "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "red"}}]}]},
+   "options": {"legend": {"displayMode": "list", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "desc"}}
+  }
+ ]
+}

@@ -1,0 +1,44 @@
+---
+# mainbus node-image's names, tags and judgements on aws (ADR-0046, "Names
+# and tags"). The judgement reads only what tasks/lookup.yml registers
+# (DescribeImages), so tests/aws_image checks it on fixtures too.
+aws_image_env: "{{ mainbus_environment }}"
+aws_image_raw: "{{ release.nodes.os.raw }}"
+# The release's raw image file name without .raw.xz: the AMI's name and its
+# mainbus/os tag (mainbus_aws_os_tags, group_vars).
+aws_image_stem: "{{ aws_image_raw.image | regex_replace('\\.raw\\.xz$', '') }}"
+# What finds the AMI (and what mainbus up's nodes look for): the
+# environment, the OS, its architecture, the pinned sha256 of the file it
+# was built from; mainbus/role=image apart, so a seed snapshot is never one.
+aws_image_tags: >-
+  {{ mainbus_aws_tags | combine(mainbus_aws_os_tags) | combine({'mainbus/role': 'image'}) }}
+# Each node's root volume, which the AMI's snapshot must fit.
+aws_image_root_gb: "{{ (mainbus_aws.volumes | default({})).root_gb | default(40) | int }}"
+
+# Before any call: what the environment and the release lack. Empty when
+# nothing; each with its fix.
+aws_image_env_problems: >-
+  {{ (['mainbus node-image on aws needs an environment with an aws section, and ' ~ mainbus_env_file ~ ' is on '
+       ~ (mainbus_provider or 'no single provider') ~ ' (ADR-0046).'] if mainbus_provider != 'aws' else [])
+     + ([mainbus_env_file ~ ' names no release: mainbus node-image builds the OS its release file pins'
+         ~ ' (releases/<release>.yaml, nodes.os.raw). Add release: like examples/environments/aws-sample.']
+        if mainbus_env.release is not defined else [])
+     + (['The release file ' ~ mainbus_release_file ~ ' has no nodes.os.raw with arch x86_64, image (.raw.xz),'
+         ~ ' url (https) and sha256 (the raw.xz mainbus node-image uploads; releases/v0.2.0.yaml has them).']
+        if mainbus_env.release is defined and not aws_image_raw_complete | bool else []) }}
+aws_image_raw_complete: >-
+  {{ mainbus_release_file is file
+     and (release.nodes.os.raw | default({})).keys() | intersect(['arch', 'image', 'url', 'sha256']) | length == 4
+     and release.nodes.os.raw.arch | default('') == 'x86_64'
+     and release.nodes.os.raw.image | default('') is match('.+[.]raw[.]xz$')
+     and release.nodes.os.raw.sha256 | default('') is match('^[0-9a-f]{64}$')
+     and (release.nodes.os.raw.url | default('') is match('https://')
+          or release.nodes.os.raw.url | default('') is match('http://127[.]0[.]0[.]1:[0-9]+/')
+          or (release.nodes.os.raw.url | default('')).startswith('http://[::1]:')) }}
+
+# The AMIs of this release's OS for this environment, judged
+# (filter_plugins/aws_image.py): every tag checked again, whatever EC2
+# answered, so nothing without them is ever kept or deregistered.
+aws_image_judged: >-
+  {{ aws_image_found.result | default({})
+     | aws_image_judge(aws_image_tags, aws_image_root_gb, aws_image_rebuild | bool) }}

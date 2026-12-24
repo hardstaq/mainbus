@@ -1,0 +1,32 @@
+---
+# Virtual machines: the KubeVirt and CDI operators
+# and the CRDs of their custom resources. Ready once both operators' pods are
+# (wait); vms, which creates the custom resources, depends on this.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: vms-operators
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/vms/operators
+  prune: true
+  # Deleted (the component taken out of clusters/<env>/platform.yaml), it
+  # leaves what it applied: Flux would delete vms and vms-operators at once,
+  # with no order, and remove the operators while they still uninstall
+  # KubeVirt and CDI. mainbus up then removes them in order
+  # (platform/vms/README.md, "Turning the VM component on and off").
+  deletionPolicy: Orphan
+  wait: true
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

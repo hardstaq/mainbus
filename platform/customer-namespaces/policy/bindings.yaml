@@ -1,0 +1,69 @@
+---
+# Who a RoleBinding in a customer namespace may name, whoever writes it: the
+# customer repository's identity (customer-objects.yaml narrows that one
+# further), a customer admin's `kubectl create rolebinding` (the admin role
+# includes RoleBindings), the operator. Without it one binding would hand a
+# namespace to every signed-in person or to the platform's operators' groups.
+#
+# Refused as a subject (kind Group or User):
+#   - every name starting with system: except the ServiceAccount group of a
+#     customer namespace, system:serviceaccounts:c-<name>. That covers
+#     system:authenticated (every signed-in person, the whole installation's
+#     authentik users included), system:unauthenticated and system:anonymous
+#     (whoever reaches the API server), system:serviceaccounts (every
+#     ServiceAccount of the cluster), system:serviceaccounts:<platform
+#     namespace> (a platform namespace's workloads: the customer decides
+#     nothing about them), system:masters, system:nodes and the rest. A group
+#     of the ServiceAccounts of another customer namespace stays allowed: it
+#     is how a deployer in one customer namespace works in another, and both
+#     belong to the same customer.
+#   - every authentik group mainbus-*, in the API server's oidc: prefix
+#     (ansible/roles/cluster_access): the operator's groups (mainbus-admins,
+#     mainbus-viewers) and the base group of everybody (mainbus-vpn-users).
+#     The claim hands the first two to the operator's own user names only,
+#     but a binding to the third would give every person a namespace.
+# ServiceAccount subjects and every other group or user stay allowed: the
+# customer's application accounts, its own authentik groups, a contractor's
+# group (which the operator creates).
+#
+# A binding that exists already and names one of these is not touched: the
+# policy judges creating and updating, so only a change to it is refused, and
+# deleting it is always allowed.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-binding-subjects
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [rolebindings]
+  validations:
+    - expression: >-
+        !has(object.subjects) || object.subjects.all(s,
+        !(s.kind in ['Group', 'User']
+        && ((s.name.startsWith('system:')
+        && !(s.kind == 'Group' && s.name.matches('^system:serviceaccounts:c-[a-z0-9-]+$')))
+        || s.name.startsWith('oidc:mainbus-'))))
+      message: >-
+        A RoleBinding in a customer namespace names no system: group or user
+        (system:authenticated, system:unauthenticated, system:serviceaccounts
+        and a platform namespace's ServiceAccounts among them; only
+        system:serviceaccounts:c-<name> is allowed) and no authentik group
+        mainbus-* (oidc:mainbus-*). Name an authentik group customer-*, a user
+        or a ServiceAccount.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-binding-subjects
+spec:
+  policyName: mainbus-customer-binding-subjects
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer

@@ -1,0 +1,14 @@
+---
+# Virtual machines (KubeVirt): what the operators install from
+# (the KubeVirt and CDI custom resources) and the migratable StorageClass the
+# VMs' disks use, and the monitoring stack's read access to CDI's metrics token. Applied by
+# the Flux Kustomization vms, after vms-operators (the CRDs) and
+# longhorn (the CSI driver). ../examples is not listed here or anywhere else:
+# Flux never applies it. See ../README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - storageclass.yaml
+  - kubevirt.yaml
+  - cdi.yaml
+  - monitoring-scrape.yaml

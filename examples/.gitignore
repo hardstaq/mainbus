@@ -1,0 +1,38 @@
+# An environment repository's ignores (ADR-0040): the keys and state each
+# environment keeps on the workstation never belong in it.
+
+# Per-environment generated secrets and state, inside this checkout
+# (ADR-0040, decision 5a): the age key, the root CA and its key, SSH keys,
+# the kubeconfig, the RKE2 token. Created by the playbooks, never committed.
+# Back them up (https://docs.hardstaq.com/mainbus/operator-records.html): a `git clean -xfd` here deletes
+# them.
+environments/*/.secrets/
+
+# Key material, anywhere in the tree, in case a typo or a copy puts it
+# outside environments/*/.secrets/. The code's mainbus test refuses any file
+# git would see that holds a private key or an age secret key
+# (tests/render/validate.py, "Key material").
+*.key
+*.key.*
+*.pem
+*.age
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ecdsa*
+id_ed25519*
+age.key*
+rke2-token*
+credentials.md
+wg-*.conf
+*.dec
+*.dec.*
+*.plain
+*.unencrypted*
+*.decrypted*
+/kubeconfig*
+*.kubeconfig
+.env
+.envrc

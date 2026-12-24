@@ -1,0 +1,21 @@
+---
+# mainbus node-image on aws (ADR-0046, "Node OS image"; https://docs.hardstaq.com/mainbus/aws.html#mainbus-node-image):
+# the nodes' AMI, built once per installation and OS
+# release straight from the workstation through the EBS direct APIs (no
+# temporary instance, no rescue system). The tests (tests/aws_image) set the
+# endpoint, the release file and the waits.
+
+# true builds a new AMI even when a usable one of this release's OS exists
+# (for example after a first boot showed it bad: mainbus node-image -e <env>
+# with -e aws_image_rebuild=true through ansible-playbook); the old one is
+# deregistered, and its snapshot deleted, only once the new one is available.
+aws_image_rebuild: false
+
+# StartSnapshot's Timeout: a snapshot not completed this long after its
+# start is put in error by AWS (the upload of about 5,700 blocks takes
+# minutes, longer over a slow uplink).
+aws_image_upload_timeout_minutes: 120
+
+# The snapshot completing and the AMI becoming available: up to 40 minutes.
+aws_image_poll_retries: 240
+aws_image_poll_delay: 10

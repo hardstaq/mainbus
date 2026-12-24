@@ -1,0 +1,87 @@
+---
+# One case of stub_run.yml (case: name, flags, fails).
+- name: Clear the state and the calls of {{ case.name }}
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: ["{{ state }}", "{{ calls }}"]
+
+- name: Create the state directory
+  ansible.builtin.file:
+    path: "{{ state }}"
+    state: directory
+    mode: "0755"
+
+# pods_on (stub_run.yml) places the three pods on `where`.
+- name: Write the reads with the pods on the node, and moved
+  ansible.builtin.copy:
+    dest: "{{ state }}/{{ item.file }}"
+    content: "{{ {'items': base + pods_on} | to_json }}"
+    mode: "0644"
+  loop:
+    - {file: on.json, where: "{{ node }}"}
+    - {file: moved.json, where: mainbus-node-3}
+  loop_control:
+    label: "{{ item.file }}"
+  vars:
+    where: "{{ item.where }}"
+
+- name: Write the pods of the StatefulSet, Ready elsewhere
+  ansible.builtin.copy:
+    dest: "{{ state }}/am.json"
+    content: >-
+      {{ {'items': [{'metadata': {'name': 'am-0'}, 'spec': {'nodeName': 'mainbus-node-3'},
+                     'status': {'conditions': ready}}]} | to_json }}
+    mode: "0644"
+
+- name: Set the flags of {{ case.name }}
+  ansible.builtin.file:
+    path: "{{ state }}/{{ item }}"
+    state: touch
+    mode: "0644"
+  loop: "{{ case.flags }}"
+
+- name: Move the single replicas, {{ case.name }}
+  block:
+    - name: Run node_evacuate
+      ansible.builtin.include_role:
+        name: node_evacuate
+      vars:
+        node_evacuate_node: "{{ node }}"
+
+    - name: Keep the outcome
+      ansible.builtin.set_fact:
+        evacuate_failed: false
+  rescue:
+    - name: Keep the failure
+      ansible.builtin.set_fact:
+        evacuate_failed: true
+
+- name: Read the calls of {{ case.name }}
+  ansible.builtin.slurp:
+    src: "{{ calls }}"
+  register: case_calls
+
+- name: Check the outcome of {{ case.name }}
+  vars:
+    lines: "{{ (case_calls.content | b64decode).splitlines() }}"
+    changed: "{{ lines | select('search', writes) | list }}"
+  ansible.builtin.assert:
+    that:
+      - evacuate_failed == case.fails
+      - changed[0] == 'cordon ' ~ node
+      - changed[1] == '-n mainbus-ui rollout restart deployment/ui'
+      - changed[2] == '-n mainbus-forgejo rollout restart deployment/forgejo'
+      - >-
+        (changed | length == 3) if 'not-ready' in case.flags else
+        (changed[3] is match('-n mainbus-monitoring delete pod am-0 --ignore-not-found --wait=true')
+         and changed | length == 4)
+      - "'not-ready' in case.flags or '-n mainbus-monitoring get pods -l app=am -o json' in lines"
+      - >-
+        'not-ready' in case.flags or
+        lines.index('-n mainbus-forgejo rollout status deployment/forgejo --timeout=900s')
+        < lines.index(changed[3])
+      - case.fails or node_evacuate_timings | map(attribute='workload') | list
+        == ['restart mainbus-forgejo/forgejo', 'delete mainbus-monitoring/am']
+    fail_msg: "{{ lines | to_json }}"
+    quiet: true

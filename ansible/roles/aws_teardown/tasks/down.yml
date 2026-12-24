@@ -1,0 +1,122 @@
+---
+# mainbus down: the instances, each by its id as the listing found it with
+# this environment's tag; termination protection lifted only here, after
+# the typed code. Terminating an instance deletes its root, data and images
+# volumes (DeleteOnTermination, mainbus up) and detaches its network
+# interface, which the stack keeps with its Elastic IP: nothing here touches
+# an address. Then any volume still tagged for the environment and detached
+# (a seed volume of an interrupted first boot) is deleted, and both listed
+# again: anything left fails the run, which can simply be run again. Last,
+# the seed snapshots such a first boot left.
+- name: The instances to terminate
+  ansible.builtin.set_fact:
+    aws_teardown_targets: "{{ aws_teardown_judged.targets }}"
+
+- name: Lift the instances' termination protection
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: ModifyInstanceAttribute
+    params:
+      InstanceId: "{{ item.id }}"
+      DisableApiTermination:
+        Value: false
+  loop: "{{ aws_teardown_targets | rejectattr('state', 'eq', 'shutting-down') | list }}"
+  loop_control:
+    label: "{{ item.name or item.id }}"
+
+- name: Terminate the instances
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: TerminateInstances
+    params:
+      InstanceId: "{{ aws_teardown_targets | map(attribute='id') | list }}"
+  when: aws_teardown_targets | rejectattr('state', 'eq', 'shutting-down') | list | length > 0
+
+- name: Wait until they are terminated
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DescribeInstances
+    params:
+      InstanceId: "{{ aws_teardown_targets | map(attribute='id') | list }}"
+    paginate: true
+  register: aws_teardown_waited
+  until: >-
+    (aws_teardown_waited.result | aws_teardown_judge(aws_teardown_env)).targets | length == 0
+  retries: "{{ aws_teardown_poll_retries }}"
+  delay: "{{ aws_teardown_poll_delay }}"
+  when: aws_teardown_targets | length > 0
+
+- name: Look up the volumes still tagged for the environment
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DescribeVolumes
+    params:
+      Filter: "{{ aws_teardown_tag_filter }}"
+    paginate: true
+  register: aws_teardown_volumes
+
+# Only a detached one: an attached volume is an instance's, and every
+# instance of the environment is terminated above.
+- name: Delete the detached volumes of the environment
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DeleteVolume
+    params:
+      VolumeId: "{{ item }}"
+    allow_errors: [InvalidVolume.NotFound]
+  loop: >-
+    {{ aws_teardown_volumes.result.volumeSet | default([]) | selectattr('status', 'eq', 'available')
+       | map(attribute='volumeId') | list | intersect(aws_teardown_volumes.result
+       | aws_teardown_tagged(aws_teardown_env, 'volumeSet', 'volumeId')) }}
+
+- name: Look up the volumes again
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DescribeVolumes
+    params:
+      Filter: "{{ aws_teardown_tag_filter }}"
+    paginate: true
+  register: aws_teardown_volumes_left
+  when: aws_teardown_volumes.result.volumeSet | default([]) | length > 0
+
+- name: Stop when a volume of the environment is left
+  ansible.builtin.assert:
+    that: left | length == 0
+    fail_msg: >-
+      Still there after the terminations and deletes: {{ left | join(', ') }}. Run the command again; if they stay,
+      look at them in the console (attached to an instance that is not the environment's?).
+    quiet: true
+  vars:
+    left: >-
+      {{ aws_teardown_volumes_left.result.volumeSet | default([]) | rejectattr('status', 'eq', 'deleting')
+         | map(attribute='volumeId') | map('regex_replace', '^', 'volume ') | list }}
+
+# A seed snapshot left by a first boot that did not end is of no use once
+# its instance is gone: the next mainbus up builds its seed again, with a
+# new launch token. The AMI's snapshots stay (mainbus purge deletes them).
+- name: Look up the seed snapshots of the environment
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DescribeSnapshots
+    params:
+      Owner: [self]
+      Filter: "{{ aws_teardown_tag_filter + [{'Name': 'tag:mainbus/role', 'Value': ['seed']}] }}"
+    paginate: true
+  register: aws_teardown_seeds
+
+- name: Delete the seed snapshots of the environment
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DeleteSnapshot
+    params:
+      SnapshotId: "{{ item }}"
+    allow_errors: [InvalidSnapshot.NotFound]
+  loop: "{{ aws_teardown_seeds.result | aws_teardown_tagged(aws_teardown_env, 'snapshotSet', 'snapshotId') }}"

@@ -1,0 +1,80 @@
+---
+# One run of a playbook as bin/mainbus runs it (07-node-image.yml unless
+# run_playbook says 05-reserve.yml), with examples/environments/hcloud-sample's
+# inventory, against the stub API and the stub ssh, the token in
+# HCLOUD_TOKEN only. HCLOUD_ENDPOINT is a decoy that answers nothing: the
+# role must give every module its own endpoint. Sets `run`: rc, its text,
+# the stub's log of this run, its writes (every request but a GET, as
+# "METHOD /path"), the failed tasks' messages, and the stub ssh's calls.
+- name: Mark the stub's log before {{ run_name }}
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/log?since=0"
+    return_content: true
+  register: run_mark
+
+- name: Empty the stub ssh's log before {{ run_name }}
+  ansible.builtin.copy:
+    content: ""
+    dest: "{{ image_dir }}/ssh.log"
+    mode: "0600"
+
+- name: Run the playbook, {{ run_name }}
+  ansible.builtin.command:
+    argv: >-
+      {{ [ansible_playbook_python | dirname ~ '/ansible-playbook',
+          '-i', 'ansible/inventory', '-i', 'examples/environments/hcloud-sample/inventory',
+          'ansible/playbooks/' ~ (run_playbook | default('07-node-image.yml')),
+          '-e', ({'hcloud_reserve_endpoint': stub.url, 'hcloud_reserve_provider_file': image_dir ~ '/provider.yml',
+                  'hcloud_image_endpoint': stub.url, 'mainbus_ssh_key': image_dir ~ '/id_ed25519',
+                  'hcloud_image_ssh': repo ~ '/tests/hcloud_image/stub-ssh', 'hcloud_image_ssh_delay': 0,
+                  'hcloud_image_ssh_settle': 0,
+                  'hcloud_image_poll_delay': 0, 'hcloud_image_api_delay': 0}
+                 | combine(run_extra | default({}))) | to_json] }}
+    chdir: "{{ repo }}"
+  environment:
+    HCLOUD_TOKEN: "{{ run_token | default(write_token) }}"
+    HCLOUD_ENDPOINT: http://127.0.0.1:9/v1
+    ANSIBLE_STDOUT_CALLBACK: ansible.posix.json
+    ANSIBLE_LOCALHOST_WARNING: "False"
+    STUB_SSH_LOG: "{{ image_dir }}/ssh.log"
+    STUB_SSH_SCRIPTS: "{{ image_dir }}/scripts"
+    STUB_SSH_FAIL_SCRIPT: "{{ run_ssh_fail | default('') }}"
+    STUB_SSH_FAIL_WAIT: "{{ run_ssh_fail_wait | default('') }}"
+    STUB_SSH_DROP_SCRIPT: "{{ run_ssh_drop_script | default('') }}"
+  register: run_out
+  changed_when: false
+  failed_when: false
+
+- name: Read the stub's log of {{ run_name }}
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/log?since={{ run_mark.json.length }}"
+    return_content: true
+  register: run_log
+
+- name: The result of {{ run_name }}
+  ansible.builtin.set_fact:
+    run:
+      rc: "{{ run_out.rc }}"
+      text: "{{ run_out.stdout ~ run_out.stderr }}"
+      log: "{{ run_log.json.log }}"
+      writes: >-
+        {{ run_log.json.log | rejectattr('method', 'eq', 'GET')
+           | map(attribute='method') | zip(run_log.json.log | rejectattr('method', 'eq', 'GET')
+                                         | map(attribute='path'))
+           | map('join', ' ') | map('regex_replace', ' /v1', ' ') | list }}
+      failed: >-
+        {{ (run_out.stdout | from_json).plays | map(attribute='tasks') | flatten
+           | map(attribute='hosts.localhost') | selectattr('failed', 'defined') | selectattr('failed')
+           | map(attribute='msg', default='(no message: an until loop that ran out)') | list }}
+      ssh: "{{ lookup('ansible.builtin.file', image_dir ~ '/ssh.log') | split('\n') | select | list }}"
+
+# Nor the rescue system's root password: Hetzner answers every
+# enable_rescue with one (the stub too), and the server module returns it.
+- name: No token and no root password in the output of {{ run_name }}
+  ansible.builtin.assert:
+    that:
+      - write_token not in run.text
+      - read_token not in run.text
+      - run.text is not search('"root_password":\s*"')
+    fail_msg: a token or the rescue system's root password is in the output of {{ run_name }}
+    quiet: true

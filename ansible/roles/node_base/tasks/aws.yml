@@ -1,0 +1,147 @@
+---
+# aws only (ADR-0046, "VPN address"), from tasks/main.yml after the
+# packages: the VPN's floating private address on lo, and on the servers
+# keepalived with the reconcile that has AWS associate the VPN's Elastic IP
+# with that address on keepalived's MASTER. The same election, scripts,
+# unit, timer and paths as hcloud's (tasks/hcloud.yml), without its private
+# interface (an instance has one network interface, which holds
+# mainbus_node_ip) and without any token: the reconcile signs with the
+# instance profile's role (mainbus-<env>-node), whose temporary key the
+# instance metadata service hands it at each run. So no run of mainbus
+# hands the nodes a credential, and no key is ever written to a node.
+
+- name: Check what the VPN address needs on aws
+  ansible.builtin.assert:
+    that: node_base_aws_problems | length == 0
+    fail_msg: "Not touching {{ inventory_hostname }}: {{ node_base_aws_problems | join('; ') }}"
+    quiet: true
+
+- name: Create MainBus's directories under /etc
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ node_base_mainbus_dir }}"
+    - "{{ node_base_keepalived_dir }}"
+
+- name: Put the VPN's floating private address on lo at every boot
+  ansible.builtin.template:
+    src: mainbus-addresses.service.j2
+    dest: "{{ node_base_unit_dir }}/mainbus-addresses.service"
+    owner: root
+    group: root
+    mode: "0644"
+  register: node_base_addresses_unit
+
+- name: Start the addresses unit
+  ansible.builtin.systemd_service:
+    name: mainbus-addresses.service
+    enabled: true
+    state: "{{ 'restarted' if node_base_addresses_unit is changed else 'started' }}"
+    daemon_reload: "{{ node_base_addresses_unit is changed }}"
+
+# >>> The servers: keepalived and the reconcile >>>
+- name: Keepalived and the reconcile on the servers
+  when: inventory_hostname in groups['rke2_servers']
+  block:
+    - name: Install keepalived's scripts
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ node_base_keepalived_dir }}/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - {src: mainbus-etcd-health.sh, dest: etcd-health}
+        - {src: mainbus-vrrp-notify.sh, dest: notify}
+
+    # SELinux, as on hcloud (tasks/hcloud.yml says why).
+    - name: Read the SELinux type of keepalived's scripts
+      ansible.builtin.command:
+        argv: [stat, -c, '%C', "{{ node_base_keepalived_dir }}/etcd-health", "{{ node_base_keepalived_dir }}/notify"]
+      register: node_base_keepalived_selinux
+      changed_when: false
+
+    - name: Let keepalived run its scripts
+      ansible.builtin.command:
+        argv: [chcon, -t, keepalived_unconfined_script_exec_t, "{{ node_base_keepalived_dir }}/etcd-health",
+               "{{ node_base_keepalived_dir }}/notify"]
+      when: >-
+        node_base_keepalived_selinux.stdout_lines
+        | reject('search', ':keepalived_unconfined_script_exec_t:') | list | length > 0
+      changed_when: true
+
+    # Where hcloud's script is: the unit, the timer and keepalived's notify
+    # name only this path.
+    - name: Install the reconcile
+      ansible.builtin.copy:
+        src: mainbus-vpn-address-aws.sh
+        dest: "{{ node_base_mainbus_dir }}/vpn-address"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Configure the reconcile
+      ansible.builtin.template:
+        src: mainbus-vpn-address-aws.conf.j2
+        dest: "{{ node_base_vpn_address_conf }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the reconcile's unit and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "{{ node_base_unit_dir }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - mainbus-vpn-address.service
+        - mainbus-vpn-address.timer
+      register: node_base_vpn_address_units
+
+    - name: Configure keepalived
+      ansible.builtin.template:
+        src: keepalived.conf.j2
+        dest: /etc/keepalived/keepalived.conf
+        owner: root
+        group: root
+        mode: "0644"
+      register: node_base_keepalived_conf
+
+    - name: Give keepalived's configuration its SELinux type
+      ansible.builtin.command:
+        argv: [restorecon, -v, /etc/keepalived/keepalived.conf]
+      register: node_base_keepalived_restorecon
+      changed_when: node_base_keepalived_restorecon.stdout | length > 0
+
+    # Started before RKE2 on a new node: its etcd check fails, so it stays
+    # BACKUP or FAULT until its member is healthy. The reconcile's unit
+    # loaded first: keepalived's notify starts it.
+    - name: Enable and start keepalived
+      ansible.builtin.systemd_service:
+        name: keepalived.service
+        enabled: true
+        state: started
+        daemon_reload: "{{ node_base_vpn_address_units is changed }}"
+      register: node_base_keepalived_started
+
+    # A reload, not a restart: a restart would hand MASTER to another node
+    # and back for nothing.
+    - name: Reload keepalived's changed configuration
+      ansible.builtin.systemd_service:
+        name: keepalived.service
+        state: reloaded
+      when: node_base_keepalived_conf is changed and node_base_keepalived_started is not changed
+
+    - name: Enable and start the reconcile's timer
+      ansible.builtin.systemd_service:
+        name: mainbus-vpn-address.timer
+        enabled: true
+        state: started
+        daemon_reload: "{{ node_base_vpn_address_units is changed }}"
+# <<< The servers <<<

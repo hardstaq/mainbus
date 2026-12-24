@@ -1,0 +1,54 @@
+---
+# A definition replaced while the network runs (net-define) reaches dnsmasq
+# and the bridge only when the network starts again. Restarting it detaches
+# every running VM from the bridge, so it restarts here only when none of
+# the environment's domains (env_teardown_targets, selected by the caller,
+# and libvirt_network_pending_also) is running; otherwise it says so and
+# leaves the network alone. Run by network.yml (`up`) and by env_power
+# before `start` activates the network; env_power adds the backup store.
+# Only stops the network: the caller starts it, so a network that is not
+# this environment's is refused here, before either (by tasks/owner.yml,
+# which also reads the persistent definition the running one is compared with).
+- name: Read the network and check it is this environment's
+  ansible.builtin.include_tasks: owner.yml
+
+- name: Read the state of the network {{ mainbus_network.name }}
+  ansible.builtin.command:
+    cmd: "{{ libvirt_network_virsh }} net-info {{ mainbus_network.name }}"
+  register: libvirt_network_info
+  changed_when: false
+  failed_when: false
+
+- name: Read the running definition
+  when: libvirt_network_active | bool
+  ansible.builtin.command:
+    cmd: "{{ libvirt_network_virsh }} net-dumpxml {{ mainbus_network.name }}"
+  register: libvirt_network_live
+  changed_when: false
+
+- name: Read the state of the environment's domains
+  when: libvirt_network_pending | bool
+  ansible.builtin.command:
+    cmd: "{{ libvirt_network_virsh }} domstate {{ item }}"
+  loop: "{{ env_teardown_targets + libvirt_network_pending_also }}"
+  register: libvirt_network_domstate
+  changed_when: false
+  failed_when: false
+
+- name: Stop the network so it starts with its new definition
+  when: libvirt_network_pending | bool and libvirt_network_attached | length == 0
+  ansible.builtin.command:
+    cmd: "{{ libvirt_network_virsh }} net-destroy {{ mainbus_network.name }}"
+  register: libvirt_network_stopped
+  changed_when: true
+
+- name: Say the new definition waits for the next network start
+  when: libvirt_network_pending | bool and libvirt_network_attached | length > 0
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: network {{ mainbus_network.name }} has a new definition, but it
+      keeps running the old one: restarting it now would cut the network of
+      the running VMs ({{ libvirt_network_attached | join(', ') }}). It takes
+      effect the next time the network starts: `mainbus stop` and then `mainbus
+      start`, or `mainbus down` and `mainbus up`.
+  register: libvirt_network_pending_warning

@@ -1,0 +1,36 @@
+---
+# Run by the rke2_server role before the RKE2 installer's snapshot, next to
+# its own drop-ins, so a new server's API server starts with
+# --authentication-config and the directory mount from its first boot.
+# 45-cluster-access.yml then only rewrites the configuration, which the API
+# server reloads without a restart (tasks/main.yml). Also runs on servers
+# that are already running: nothing here restarts RKE2 (rke2_server's
+# restart goes by config.yaml, resolv.conf, containerd and the kubelet), and
+# a server installed before this file existed gets its restart from
+# cluster_access, as before.
+
+- name: Create the directory of the authentication configuration
+  ansible.builtin.file:
+    path: "{{ cluster_access_host_dir }}"
+    state: directory
+    mode: "0700"
+
+# Only if there is none (force: false): on a running server the file is the
+# real configuration that 45-cluster-access.yml wrote, and must stay.
+- name: Write an authentication configuration without authenticators, if there is none
+  ansible.builtin.template:
+    src: authentication-config-empty.yaml.j2
+    dest: "{{ cluster_access_host_dir }}/{{ cluster_access_config_name }}"
+    mode: "0600"
+    force: false
+
+# Before the first boot: the API server only watches a directory it may
+# watch. Written before the snapshot, the label goes into it (a btrfs
+# snapshot keeps extended attributes; neither the installer's transaction
+# nor the first boot relabels /etc/rancher), and cluster_access checks it
+# again on every run.
+- name: Label the directory for the API server
+  ansible.builtin.include_tasks: selinux.yml
+
+- name: Write the RKE2 drop-in
+  ansible.builtin.include_tasks: dropin.yml

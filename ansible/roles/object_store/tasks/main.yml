@@ -1,0 +1,87 @@
+---
+# mainbus up on Hetzner Cloud (playbooks/16-object-store.yml): the two buckets
+# as https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets, says. Judged again first (the preflight
+# judged the same): a run without a preflight never creates a bucket with
+# the wrong key. Then Loki's bucket, created with logs-store in the cluster
+# project when its key does not see it yet (CreateBucket; idempotent: a
+# second run lists it and sends nothing; no LocationConstraint, the
+# endpoint is the location's, as rclone's Hetzner provider). The backup bucket is never
+# created (ADR-0038). On stage pre and prod its default retention is set to
+# Compliance mainbus_backup_object_lock_days when it is anything else
+# (PutObjectLockConfiguration); on stage lab neither is read nor written.
+
+- name: Read the buckets
+  ansible.builtin.include_tasks: read.yml
+
+- name: Stop on a key or a bucket in the wrong project
+  ansible.builtin.assert:
+    that: object_store_problems | length == 0
+    fail_msg: "{{ object_store_problems | join(' ') }}"
+    quiet: true
+
+- name: Create the logs bucket with the cluster project's key, {{ object_store_logs_bucket }}
+  ansible.builtin.command:
+    argv:
+      - "{{ object_store_request }}"
+      - PUT
+      - "{{ object_store_endpoint }}/{{ object_store_logs_bucket }}"
+      - "{{ object_store_region }}"
+    stdin: "{{ object_store_key['access-key-id'] }}\n{{ object_store_key['secret-access-key'] }}"
+    stdin_add_newline: true
+  vars:
+    object_store_key: "{{ object_store_keys['logs-store'] }}"
+  register: object_store_create
+  changed_when: true
+  no_log: true
+  when: object_store_logs_bucket not in object_store_seen['logs-store']
+
+# 409 BucketAlreadyOwnedByYou: made meanwhile by this key, so it is there.
+# BucketAlreadyExists: the name is taken by another project.
+- name: Check that the logs bucket was created
+  ansible.builtin.assert:
+    that: >-
+      object_store_created.status == 200
+      or (object_store_created.status == 409 and object_store_created.code == 'BucketAlreadyOwnedByYou')
+    fail_msg: >-
+      {{ object_store_endpoint }} did not create the logs bucket {{ object_store_logs_bucket }} with logs-store
+      (HTTP {{ object_store_created.status }} {{ object_store_created.code }} {{ object_store_created.message }}).
+      {{ 'The name is taken in this location by another project: choose another logs.bucket'
+         ~ ' (https://docs.hardstaq.com/mainbus/naming.html#the-logs-bucket).'
+         if object_store_created.code == 'BucketAlreadyExists'
+         else 'Check that logs-store is an S3 key of the cluster project'
+         ~ ' (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets).' }}
+    quiet: true
+  vars:
+    object_store_created: "{{ object_store_create.stdout | s3_response }}"
+  when: object_store_create.stdout is defined
+
+- name: Set the backup bucket's default retention to Compliance, days {{ object_store_lock_days }}
+  ansible.builtin.command:
+    argv:
+      - "{{ object_store_request }}"
+      - PUT
+      - "{{ object_store_endpoint }}/{{ object_store_backup_bucket }}?object-lock"
+      - "{{ object_store_region }}"
+      - "{{ object_store_lock_days | object_store_lock_body }}"
+    stdin: "{{ object_store_key['access-key-id'] }}\n{{ object_store_key['secret-access-key'] }}"
+    stdin_add_newline: true
+  vars:
+    object_store_key: "{{ object_store_keys['backup-store'] }}"
+  register: object_store_lock_set
+  changed_when: true
+  no_log: true
+  when:
+    - object_store_lock_required | bool
+    - not (object_store_lock_state | object_store_lock_current(object_store_lock_days))
+
+- name: Check that the default retention was set
+  ansible.builtin.assert:
+    that: (object_store_lock_set.stdout | s3_response).status == 200
+    fail_msg: >-
+      {{ object_store_endpoint }} did not set the default retention of {{ object_store_backup_bucket }}
+      to Compliance {{ object_store_lock_days }} days with backup-store (HTTP
+      {{ (object_store_lock_set.stdout | s3_response).status }} {{ (object_store_lock_set.stdout | s3_response).code }}
+      {{ (object_store_lock_set.stdout | s3_response).message }}). The key needs write access to the bucket's
+      configuration: an S3 key of the backup project (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets).
+    quiet: true
+  when: object_store_lock_set.stdout is defined

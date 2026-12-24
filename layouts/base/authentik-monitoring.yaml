@@ -1,0 +1,31 @@
+---
+# Alloy scrapes authentik (platform/authentik/README.md, "Order"): its two
+# ServiceMonitors, after monitoring-metrics has installed their CRD and after
+# authentik, whose chart creates the metrics Services they select. Its own
+# Kustomization so that authentik, which Forgejo, Headlamp, the VPN and the
+# MainBus UI wait for, never waits for the monitoring stack. Nothing depends
+# on it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: authentik-monitoring
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: authentik
+    - name: monitoring-metrics
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/authentik/monitoring
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

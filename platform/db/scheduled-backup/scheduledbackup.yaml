@@ -1,0 +1,25 @@
+---
+# A base backup to the ObjectStore. WAL archiving alone cannot restore
+# anything: recovery starts from a base backup and replays WAL after it.
+# Daily, an hour before the volume backups and etcd snapshots at 02:00, so
+# the lab's one disk does not take all three at once (ADR-0031).
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: platform-daily
+  namespace: mainbus-db
+spec:
+  cluster:
+    name: platform
+  # Six fields, seconds first: every day at 01:00 (the operator's clock, UTC).
+  schedule: "0 0 1 * * *"
+  # Take the first one as soon as the ScheduledBackup is created, so the
+  # archive is restorable from day one. Only once: a Backup that fails (the
+  # object store unreachable) stays Failed and the next one is at 01:00,
+  # which is why db-backup applies this after the backup
+  # gateway is up (README.md, "Backups").
+  immediate: true
+  backupOwnerReference: self
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io

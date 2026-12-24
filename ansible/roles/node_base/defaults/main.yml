@@ -1,0 +1,106 @@
+---
+# Longhorn needs iSCSI for block volumes and an NFS client for RWX volumes
+# (which KubeVirt live migration relies on). nftables for the host firewall
+# (node_firewall, ADR-0028); Leap Micro 6.2's image ships it, other images
+# may not.
+node_base_packages:
+  - open-iscsi
+  - nfs-client
+  - nftables
+# On Hetzner Cloud also keepalived for the VPN address and jq for its
+# reconcile (tasks/hcloud.yml), both from Leap Micro 6.2's own repository
+# (keepalived 2.3.1+git86, jq 1.7.1); curl is in the image, named so that a
+# node without it gets it.
+node_base_hcloud_packages:
+  - keepalived
+  - jq
+  - curl
+# On aws keepalived and curl for the same reconcile (tasks/aws.yml), which
+# signs its calls with curl's own --aws-sigv4 (curl 7.75 and later; Leap
+# Micro 6.2 has 8.x) and reads AWS's answers with sed: no jq.
+node_base_aws_packages:
+  - keepalived
+  - curl
+# The disk for Longhorn (group_vars, mainbus_node_data_disk): /dev/vdb on
+# libvirt, the Volume labelled longhorn on hcloud.
+node_base_data_disk: "{{ mainbus_node_data_disk }}"
+# The disk for container images: RKE2's containerd keeps them in
+# node_base_rke2_images_dir, mounted from it before RKE2's first start, so
+# images never fill the root filesystem that holds etcd. Found by the serial
+# libvirt_vm gives it (group_vars, mainbus_node_images_disk_serial), not by
+# the order the kernel names disks in; on hcloud by its label (group_vars,
+# mainbus_node_images_disk). XFS, as RHCOS has under its container
+# storage: containerd's overlayfs snapshotter needs d_type, which XFS has
+# with ftype=1 (mkfs.xfs's default, passed anyway and checked); inodes are
+# allocated as needed, so many small image files cannot run out of them as
+# on an ext4 sized at mkfs time, and no blocks are reserved for root. The
+# label (XFS allows 12 characters) is what /etc/fstab mounts.
+node_base_images_disk: "{{ mainbus_node_images_disk }}"
+node_base_images_label: rke2-images
+node_base_rke2_images_dir: /var/lib/rancher/rke2/agent/containerd
+# rke2-server needs the images disk mounted (RequiresMountsFor in this
+# drop-in): if it does not mount at boot (nofail keeps the boot going), RKE2
+# stays down rather than pull every image again onto the root filesystem.
+node_base_rke2_dropin: /etc/systemd/system/rke2-server.service.d/mainbus-images.conf
+# Free space before RKE2's first start: on the images disk, room for the
+# images (a running node holds 13 to 17 GiB of them); on / for the rest RKE2
+# adds there: its binaries (300
+# MiB), its server state with etcd (470 MiB on the lab; etcd's quota is 2
+# GiB), logs (300 MiB), with room for snapshots. Once RKE2 runs, only a floor on /:
+# the kubelet's image garbage collection keeps the images disk in bounds
+# (rke2_server) and the monitoring stack's disk alerts watch both.
+node_base_min_images_free_bytes: "{{ 15 * 1024 * 1024 * 1024 }}"
+node_base_min_root_free_bytes: "{{ 5 * 1024 * 1024 * 1024 }}"
+node_base_min_root_free_bytes_running: "{{ 3 * 1024 * 1024 * 1024 }}"
+
+# >>> hcloud and aws: the VPN address, and on hcloud the private
+# interface (ADR-0038, "Addresses" and "Network", tasks/hcloud.yml;
+# ADR-0046, "VPN address", tasks/aws.yml) >>>
+# The node the templates are for: this host, or the one tests/render names.
+node_base_node: "{{ inventory_hostname }}"
+# Where the scripts, their configuration and the failover token live.
+node_base_mainbus_dir: /etc/mainbus
+node_base_keepalived_dir: /etc/mainbus/keepalived
+node_base_failover_token_file: /etc/mainbus/hcloud-failover.token
+node_base_vpn_address_conf: /etc/mainbus/vpn-address.conf
+# The metrics the reconcile writes, read by Alloy's textfile collector
+# (platform/monitoring-collector/config.alloy, /host/root/run). /run itself,
+# not a directory of its own: every node has it, so a libvirt node, which
+# writes nothing there, gives the collector no error to report
+# (node_textfile_scrape_error, the chart's NodeTextFileCollectorScrapeError).
+node_base_vpn_address_textfile: /run/mainbus-vpn-address.prom
+node_base_unit_dir: /etc/systemd/system
+node_base_nm_keyfile: /etc/NetworkManager/system-connections/mainbus-private.nmconnection
+# On aws (tasks/aws.yml): EC2's regional endpoint, which the reconcile
+# calls with the instance profile's role; the tests' harness when the
+# environment's calls go there (group_vars, mainbus_aws_endpoint_override).
+node_base_aws_ec2_endpoint: >-
+  {{ mainbus_aws_endpoint_override or ('https://ec2.' ~ mainbus_aws_region ~ '.amazonaws.com') }}
+# Hetzner's private Network: MTU 1450, not configurable (ADR-0038, facts).
+# The same value the pods' MTU is derived from (group_vars,
+# mainbus_node_network_mtu), so the interface and rke2-canal never differ.
+node_base_private_mtu: "{{ mainbus_node_network_mtu }}"
+# VRRP between the servers (keepalived.conf.j2). One instance, so any id
+# no other VRRP speaker on the private Network uses (there is none).
+node_base_vrrp_router_id: 51
+# The track script's checks of the local etcd member: every interval
+# seconds, curl --max-time 2 inside it; fall failures in a row take the
+# server out of MASTER (FAULT), rise passes bring it back.
+node_base_vrrp_check_interval: 2
+node_base_vrrp_check_fall: 2
+node_base_vrrp_check_rise: 2
+# The reconcile's timer (ADR-0038: every 15 s, 240 GETs an hour on the
+# MASTER of the project's 3600; on aws one DescribeAddresses each time, far
+# below EC2's request rate limits).
+node_base_vpn_address_interval: 15s
+# <<< hcloud and aws <<<
+
+# >>> Node recovery (tasks/recovery.yml; group_vars mainbus_node_recovery*;
+# https://docs.hardstaq.com/mainbus/maintenance.html#a-node-cut-off-from-the-network) >>>
+node_base_recovery: "{{ mainbus_node_recovery | bool }}"
+node_base_recovery_sysctl_file: /etc/sysctl.d/90-mainbus-node-recovery.conf
+node_base_recovery_watchdog_dropin: /etc/systemd/system.conf.d/90-mainbus-watchdog.conf
+# The device systemd arms (its WatchdogDevice= default): on libvirt the q35
+# chipset's iTCO (libvirt_vm's domain.xml.j2), driven by the guest's iTCO_wdt.
+node_base_recovery_watchdog_device: /dev/watchdog0
+# <<< Node recovery <<<

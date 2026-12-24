@@ -1,0 +1,28 @@
+---
+# Alertmanager's egress to the webhook receiver (environment.yml
+# alerting.webhook; https://docs.hardstaq.com/mainbus/alerts.html#network-path): selected by the Flux
+# Kustomization monitoring-alerts with components: [webhook] where
+# alerting_receiver is webhook.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      group: networking.k8s.io
+      kind: NetworkPolicy
+      name: mainbus-alertmanager-egress
+      namespace: mainbus-monitoring
+    # A JSON patch of ../networkpolicy.yaml: the receiver's rule, appended.
+    # One ipBlock per network of environment.yml's alerting.webhook.cidrs (or
+    # its one cidr). alerting_webhook_peers is the whole list, as JSON, which
+    # Flux substitutes into the YAML text before it parses it again
+    # (ansible/inventory/group_vars/all.yml, mainbus_alerting_webhook_peers);
+    # never empty, since an empty `to` would allow every address
+    # (mainbus_env_problems refuses it).
+    patch: |-
+      - op: add
+        path: /spec/egress/-
+        value:
+          to: ${alerting_webhook_peers}
+          ports:
+            - protocol: TCP
+              port: ${alerting_webhook_port}

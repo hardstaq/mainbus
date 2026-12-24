@@ -1,0 +1,14 @@
+---
+# The relay runs two replicas (helmrelease.yaml, ADR-0032): a drain keeps
+# one accepting mail. The chart's selector labels, as in networkpolicy.yaml.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mail-relay
+  namespace: mainbus-mail-relay
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mail
+      app.kubernetes.io/instance: mail-relay

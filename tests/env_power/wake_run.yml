@@ -1,0 +1,133 @@
+---
+# Runs env_power's tasks/wake.yml itself with a stub kubectl, as
+# hibernate_run.yml does for stop. The case from the lab: right
+# after the VMs boot the API answers, but CloudNativePG's webhook does not
+# yet, so the first annotate calls fail with the error below. Waking must
+# retry them. Only the wake is judged here: the health wait that follows is
+# given no time (env_power_healthy_timeout 1) and its failure is expected.
+- name: Wake with a stub kubectl
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    stub: "{{ stub_dir }}/kubectl"
+    calls: "{{ stub_dir }}/calls"
+    # Read on the lab, trimmed: the Cluster `mainbus stop` left hibernated.
+    cluster_json: >-
+      {"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "metadata":
+      {"name": "platform", "namespace": "mainbus-db", "annotations": {"cnpg.io/hibernation": "on"}}}
+    # The nodes as mainbus stop left them (tasks/quiesce.yml): node-1 and
+    # node-3 cordoned by it, node-2 cordoned before, without the mark.
+    stop_mark: {mainbus.hardstaq.com/cordoned-by: stop}
+    nodes_json: >-
+      {{ {'items': [
+           {'metadata': {'name': 'mainbus-node-1', 'annotations': stop_mark}, 'spec': {'unschedulable': true}},
+           {'metadata': {'name': 'mainbus-node-2'}, 'spec': {'unschedulable': true}},
+           {'metadata': {'name': 'mainbus-node-3', 'annotations': stop_mark}, 'spec': {'unschedulable': true}}]}
+         | to_json }}
+    # Failed pods after a graceful node shutdown (rke2_server's
+    # kubelet-shutdown.conf.j2), as the kubelet leaves them: a ReplicaSet's
+    # and a mirror pod's are deleted; a Job's is left to its Job, and one
+    # that failed for another reason stays as it is.
+    shutdown_status:
+      {phase: Failed, reason: Terminated, message: Pod was terminated in response to imminent node shutdown.}
+    failed_json: >-
+      {{ {'items': [
+           {'metadata': {'namespace': 'mainbus-authentik', 'name': 'authentik-server-7c9d-x2v4q',
+                         'ownerReferences': [{'kind': 'ReplicaSet', 'name': 'authentik-server-7c9d'}]},
+            'status': shutdown_status},
+           {'metadata': {'namespace': 'kube-system', 'name': 'kube-apiserver-mainbus-node-2',
+                         'ownerReferences': [{'kind': 'Node', 'name': 'mainbus-node-2'}]},
+            'status': shutdown_status},
+           {'metadata': {'namespace': 'mainbus-backup', 'name': 'etcd-weekly-29384-abcde',
+                         'ownerReferences': [{'kind': 'Job', 'name': 'etcd-weekly-29384'}]},
+            'status': shutdown_status},
+           {'metadata': {'namespace': 'default', 'name': 'crashed'},
+            'status': {'phase': 'Failed', 'reason': 'Evicted', 'message': 'The node was low on resource: memory.'}}]}
+         | to_json }}
+    # The lab's stderr, verbatim.
+    webhook_error: >-
+      Error from server (InternalError): Internal error occurred: failed calling webhook
+      "mcluster.cnpg.io": failed to call webhook: Post
+      "https://cnpg-webhook-service.cnpg-system.svc:443/mutate-postgresql-cnpg-io-v1-cluster?timeout=10s":
+      context deadline exceeded
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-wake-test-
+      register: stub_tmp
+
+    # The first two annotate calls fail as on the lab, the third succeeds.
+    - name: Write the stub kubectl
+      ansible.builtin.copy:
+        dest: "{{ stub }}"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          echo "$*" >> "{{ calls }}"
+          case "$*" in
+            *"get --raw /readyz"*) echo ok ;;
+            *"get clusters"*) echo '{{ cluster_json }}' ;;
+            # The uncordon read only; the health wait gets nothing (not judged here).
+            *"--request-timeout=30s get nodes"*) echo '{{ nodes_json }}' ;;
+            *"patch node"*) echo "node/patched" ;;
+            *"get pods --all-namespaces --field-selector=status.phase=Failed"*) echo '{{ failed_json }}' ;;
+            *"delete pod"*) echo "pod deleted" ;;
+            *annotate*)
+              n=$(grep -c annotate "{{ calls }}")
+              if [ "$n" -le 2 ]; then echo '{{ webhook_error }}' >&2; exit 1; fi
+              echo "cluster.postgresql.cnpg.io/platform annotated" ;;
+            *) exit 1 ;;
+          esac
+
+    - name: Wake
+      block:
+        - name: Run wake.yml
+          ansible.builtin.include_role:
+            name: env_power
+            tasks_from: wake
+          vars:
+            env_power_kubectl: "{{ stub }}"
+            env_power_healthy_timeout: 1
+            env_power_poll_delay: 1
+            env_power_wake_delay: 0
+      rescue:
+        - name: Remember which task failed
+          ansible.builtin.set_fact:
+            wake_failed_task: "{{ ansible_failed_task.name }}"
+
+    - name: Read the calls
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_file
+
+    - name: The annotate was retried until it went through
+      ansible.builtin.assert:
+        that:
+          - calls_file.content | b64decode | regex_findall('annotate') | length == 3
+          - wake_failed_task | default('') != 'Wake the platform database (remove cnpg.io/hibernation)'
+          # Only the nodes stop cordoned are uncordoned, mark and all.
+          - calls_file.content | b64decode | regex_findall('patch node ([^ ]+)') == ['mainbus-node-1', 'mainbus-node-3']
+          - >-
+            ('patch node mainbus-node-1 --type=merge --field-manager=mainbus-power -p '
+             ~ '{"spec": {"unschedulable": null}, "metadata": {"annotations": '
+             ~ '{"mainbus.hardstaq.com/cordoned-by": null}}}') in calls_file.content | b64decode
+          # The pods the shutdown stopped are deleted, without waiting, but the Job's.
+          - >-
+            calls_file.content | b64decode | regex_findall('-n ([^ ]+) delete pod ([^ ]+)') | map('join', '/') | list
+            == ['mainbus-authentik/authentik-server-7c9d-x2v4q', 'kube-system/kube-apiserver-mainbus-node-2']
+          - >-
+            '-n mainbus-authentik delete pod authentik-server-7c9d-x2v4q --ignore-not-found --wait=false'
+            in calls_file.content | b64decode
+          # Past the uncordon: what fails is the health wait, given no time.
+          - >-
+            wake_failed_task | default('')
+            in ['Read the cluster until nothing is missing', 'Check the cluster is healthy']
+        fail_msg: "failed task: {{ wake_failed_task | default('none') }}; calls: {{ calls_file.content | b64decode }}"
+        quiet: true
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

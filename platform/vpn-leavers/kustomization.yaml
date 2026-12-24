@@ -1,0 +1,9 @@
+---
+# The VPN leavers job (README.md), in wg-portal's namespace mainbus-vpn,
+# where wg-portal-admin already is. Its authentik token is per environment, in
+# clusters/<env>/secrets/vpn-leavers.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - cronjob.yaml
+  - networkpolicy.yaml

@@ -1,0 +1,104 @@
+---
+# The backup bucket's Object Lock, checked every 24 hours (README.md, "Object
+# Lock"). On hcloud stage pre and prod
+# the bucket must have Object Lock, its default retention Compliance at
+# least backup_object_lock_retention (mainbus_backup_object_lock_days), and a
+# recent object must carry it: check.sh reads them with the backup store's
+# own key (the Secret backup-store), straight from the store, signed by
+# curl (--aws-sigv4). Read only: GET ?object-lock, one page of
+# ListObjectsV2, one HEAD. A failed run or no successful run for 26 hours
+# fires MainBusBackupObjectLockMissing (https://docs.hardstaq.com/mainbus/alerts.html).
+#
+# Suspended everywhere else (backup_object_lock_check_suspend 'true'):
+# stage lab buckets have no lock (by choice), Garage has none at all.
+# The alert ignores a suspended CronJob.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-object-lock
+  namespace: mainbus-backup
+  labels:
+    app.kubernetes.io/name: backup-object-lock
+    app.kubernetes.io/part-of: backup
+  annotations:
+    # Reads only: a re-run changes nothing (scripts/rerun-cronjobs.sh).
+    mainbus.hardstaq.com/rerun-safe: "true"
+spec:
+  suspend: ${backup_object_lock_check_suspend}
+  schedule: "30 6 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: backup-object-lock
+            app.kubernetes.io/part-of: backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: check
+              # Must match releases/<version>.yaml (backup.object_lock_check.image).
+              # yamllint disable-line rule:line-length
+              image: docker.io/curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+              command: [/bin/sh, /script/check.sh]
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: ENDPOINT
+                  value: ${backup_store_endpoint}
+                - name: BUCKET
+                  value: ${backup_store_bucket}
+                - name: REGION
+                  value: ${backup_store_region}
+                - name: MIN_RETENTION
+                  value: ${backup_object_lock_retention}
+                - name: ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: backup-store
+                      key: access-key-id
+                - name: SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: backup-store
+                      key: secret-access-key
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: ${sizing_backup_check_requests_cpu:=10m}
+                  memory: ${sizing_backup_check_requests_memory:=16Mi}
+                limits:
+                  memory: ${sizing_backup_check_limits_memory:=64Mi}
+              volumeMounts:
+                - name: script
+                  mountPath: /script
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: script
+              configMap:
+                name: backup-object-lock-script
+            - name: tmp
+              emptyDir:
+                sizeLimit: 8Mi

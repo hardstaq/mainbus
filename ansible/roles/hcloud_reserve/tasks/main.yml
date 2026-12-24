@@ -1,0 +1,58 @@
+---
+# mainbus reserve (ADR-0038; https://docs.hardstaq.com/mainbus/hcloud.html#mainbus-reserve). Every call goes
+# through a hetzner.hcloud module, which reads the token from HCLOUD_TOKEN:
+# no task carries it. In check mode (mainbus drift, with the
+# Read token) only GETs are sent: the modules report what they would change.
+- name: Stop without a token
+  ansible.builtin.assert:
+    that: lookup('ansible.builtin.env', 'HCLOUD_TOKEN') | length > 0
+    fail_msg: >-
+      No Hetzner API token: HCLOUD_TOKEN is empty. Run mainbus reserve -e {{ hcloud_reserve_env }}, which
+      decrypts the cluster project's Write token
+      (https://docs.hardstaq.com/mainbus/hcloud.html#how-a-run-gets-the-token).
+    quiet: true
+
+- name: Stop unless the token goes over https (http only to a stub on loopback)
+  ansible.builtin.assert:
+    that: >-
+      hcloud_reserve_endpoint is match('https://')
+      or hcloud_reserve_endpoint is match('http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/')
+    fail_msg: >-
+      hcloud_reserve_endpoint must be https://, or http:// to a loopback address.
+      Found: {{ hcloud_reserve_endpoint }}
+    quiet: true
+
+- name: Stop when the environment cannot be reserved
+  ansible.builtin.assert:
+    that: hcloud_reserve_problems | length == 0
+    fail_msg: "{{ hcloud_reserve_problems | join(' ') }}"
+    quiet: true
+
+- name: Stop unless the state is present or absent
+  ansible.builtin.assert:
+    that: hcloud_reserve_state in ['present', 'absent']
+    fail_msg: "hcloud_reserve_state is present or absent. Found: {{ hcloud_reserve_state }}"
+    quiet: true
+
+# Every hetzner.hcloud module below is given hcloud_reserve_endpoint, so an
+# HCLOUD_ENDPOINT in the operator's shell never redirects the token, whichever
+# playbook includes the role (05-reserve.yml, and down.yml's hcloud_teardown
+# for mainbus purge, which sets it to hcloud_teardown_endpoint).
+- name: The objects, every module on hcloud_reserve_endpoint
+  module_defaults:
+    group/hetzner.hcloud.all:
+      api_endpoint: "{{ hcloud_reserve_endpoint }}"
+  block:
+    - name: The environment's SSH key
+      ansible.builtin.include_tasks: ssh_key.yml
+
+    - name: Refuse objects of another environment
+      ansible.builtin.include_tasks: guard.yml
+
+    - name: Create or converge the objects, then write provider.yml
+      ansible.builtin.include_tasks: present.yml
+      when: hcloud_reserve_state == 'present'
+
+    - name: Delete the objects, then provider.yml
+      ansible.builtin.include_tasks: absent.yml
+      when: hcloud_reserve_state == 'absent'

@@ -1,0 +1,66 @@
+---
+# Restarts RKE2 on this running server so it reads config.yaml, its drop-ins
+# and resolv.conf again, regenerates its containerd config and restarts
+# containerd (and the kubelet and the control-plane static pods) with it. rke2-server.service has
+# KillMode=process: the containers' shims keep running, so pods are not
+# restarted. The cluster is checked before and after, with the same checks
+# as cluster_access's restart, so a problem stops the run on this server.
+
+- name: Check that the cluster is healthy before restarting {{ inventory_hostname }}
+  ansible.builtin.include_role:
+    name: cluster_access
+    tasks_from: health
+
+- name: Restart rke2-server
+  ansible.builtin.systemd_service:
+    name: rke2-server.service
+    state: restarted
+
+- name: Wait for the local API server to be ready after the restart
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} get --raw /readyz"
+  register: rke2_server_restart_ready
+  until: rke2_server_restart_ready.rc == 0
+  retries: 60
+  delay: 5
+  changed_when: false
+
+# The restart is only useful if containerd now runs with the option: fail
+# here, before the next server, if the drop-in did not take.
+- name: Check that the running containerd gives block devices to non-root pods
+  ansible.builtin.command:
+    cmd: "{{ rke2_server_crictl }} info"
+  register: rke2_server_crictl_info
+  until: rke2_server_crictl_info.rc == 0 and rke2_server_nonroot_devices_running | bool
+  retries: 30
+  delay: 5
+  changed_when: false
+
+# The same for the kubelet: the VPN pod's sysctl, the image garbage
+# collection thresholds, the reservations and memory eviction, the
+# graceful shutdown table and the ID range per user namespace.
+- name: Check that the running kubelet has IPv4 forwarding, image GC, reservations, shutdown and userns
+  ansible.builtin.command:
+    cmd: "{{ rke2_server_kubelet_configz_cmd }}"
+  register: rke2_server_kubelet_configz
+  until: >-
+    rke2_server_kubelet_configz.rc == 0 and rke2_server_ip_forward_running | bool
+    and rke2_server_image_gc_running | bool and rke2_server_kubelet_reserves_running | bool
+    and rke2_server_shutdown_running | bool and rke2_server_userns_running | bool
+  retries: 30
+  delay: 5
+  changed_when: false
+
+# And for the API server: RKE2 rewrites its static pod at the start.
+- name: Check that the running API server evicts pods from a lost node in time
+  ansible.builtin.slurp:
+    src: "{{ rke2_server_apiserver_manifest }}"
+  register: rke2_server_apiserver_pod
+  until: rke2_server_pod_eviction_running | bool
+  retries: 30
+  delay: 5
+
+- name: Check that the cluster is healthy after restarting {{ inventory_hostname }}
+  ansible.builtin.include_role:
+    name: cluster_access
+    tasks_from: health

@@ -1,0 +1,82 @@
+---
+# The plugin's cluster permissions, in place of the chart's (rbac.create:
+# false in helmrelease.yaml). The chart grants create, delete, get, list and
+# watch on every Secret of the cluster, which reaches the CA key (mainbus
+# ca-key-readers). Read from plugin-barman-cloud v0.15.1, the operator only,
+# and again for v0.16.0 (chart templates/rbac.yaml and
+# config/rbac unchanged; the Role it makes per Cluster now binds the
+# Cluster's serviceAccountName when one is set, with the same rules):
+# - gets ObjectStores (cached client, so list and watch);
+# - creates and patches, per CNPG Cluster, a Role and RoleBinding for the
+#   instance sidecar (internal/cnpgi/operator/rbac/ensure.go), owned by the
+#   Cluster (so update on clusters/finalizers).
+# It never reads or writes a Secret (its TLS comes from cert-manager). It
+# needs on Secrets only what the sidecar's Role grants, since Kubernetes
+# refuses a Role that grants more than its creator holds; that is a Role in
+# each namespace with a backed up cluster (platform/db/backup/
+# plugin-rbac.yaml). The same holds for objectstores/status update.
+# Recheck these rules against the chart's templates/rbac.yaml and the
+# operator's code on every chart upgrade. Named apart from the chart's
+# objects, so the upgrade that removes those never removes these.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: plugin-barman-cloud-least
+rules:
+  - apiGroups: [barmancloud.cnpg.io]
+    resources: [objectstores]
+    verbs: [get, list, watch]
+  - apiGroups: [barmancloud.cnpg.io]
+    resources: [objectstores/status]
+    verbs: [update]
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters/finalizers]
+    verbs: [update]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [create, get, list, patch, update, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: plugin-barman-cloud-least
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: plugin-barman-cloud-least
+subjects:
+  - kind: ServiceAccount
+    name: plugin-barman-cloud
+    namespace: cnpg-system
+---
+# What the sidecar's Role grants on Secrets in a customer namespace with a
+# database (ADR-0045), held by the plugin for the same escalation rule as
+# platform/db/backup/plugin-rbac.yaml. Customer namespaces come and go, so
+# a ClusterRole, narrowed to the one name the customer layer's policy
+# allows an ObjectStore to read (db-backup: the customer gateway's key, in
+# the customer's namespace). In mainbus-db no Secret has that name, and no
+# platform namespace holds one; the CA key is never in reach
+# (tests/ca_key_readers honours resourceNames). Rename it here, in the
+# customer layer's policy and in the manual together.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: plugin-barman-cloud-customer-credentials
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [db-backup]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: plugin-barman-cloud-customer-credentials
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: plugin-barman-cloud-customer-credentials
+subjects:
+  - kind: ServiceAccount
+    name: plugin-barman-cloud
+    namespace: cnpg-system

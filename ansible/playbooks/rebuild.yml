@@ -1,0 +1,164 @@
+---
+# `mainbus rebuild <environment> <node>` (mainbus rebuild --node <node>): evacuate
+# one server and bring it back as new, health-gated like maintain
+# (https://docs.hardstaq.com/mainbus/maintenance.html#rebuild-a-node). bin/mainbus holds the lock and
+# asks for the typed code; it passes -e mainbus_rebuild_node=<node>.
+#
+# Never connects to the node being rebuilt before its new machine exists,
+# nor to any other node: the cluster through the API (the workstation's
+# kubectl through the VIP, etcdctl in another server's etcd pod), the
+# machine through its provider (node_rebuild's seam, tasks/libvirt.yml or
+# tasks/hcloud.yml). So it also works when the node's SSH key is lost or its
+# sshd is broken; a lost key is replaced here (env_secrets), and the new
+# machine gets the new one (https://docs.hardstaq.com/mainbus/operator-records.html). A lost rke2-token
+# stops it: no node could join with a new one. Every play stops the whole
+# run at the first failure.
+#
+# The provider (mainbus_provider) decides only how the machine goes and
+# comes back: on libvirt a new VM with new disks (libvirt_vm); on Hetzner
+# Cloud the same server, its disk written again from the snapshot by
+# Hetzner's rebuild action and its Volumes formatted again (hcloud_nodes,
+# ADR-0038 "Rebuild in place"). Everything from "Prepare the
+# node" on is shared.
+#
+# The preflight first, without the Flux and image checks, with the
+# maintenance window on stage prod (ADR-0032); the cluster must answer,
+# since every step works through it. On Hetzner Cloud also its hcloud
+# group, with GETs only, judging the rebuild as hcloud_nodes will (mainbus
+# node-image's snapshot, mainbus reserve's objects): a refusal there comes
+# before the node leaves the cluster.
+- name: Preflight
+  ansible.builtin.import_playbook: preflight.yml
+  vars:
+    preflight_command: rebuild
+    preflight_checks: [workstation, environment, window, running, secrets, hcloud, kubeconfig, cluster]
+    preflight_cluster_required: true
+    env_secrets_allow_new_ssh_key: true
+    hcloud_nodes_rebuild: ["{{ mainbus_rebuild_node | default('') }}"]
+- name: Hypervisor
+  ansible.builtin.import_playbook: 00-hypervisor.yml
+  vars:
+    env_secrets_allow_new_ssh_key: true
+
+# Refusals first, then cordon, drain, Longhorn elsewhere, the machine off
+# (on Hetzner Cloud with the VPN Floating IP moved off it), etcd member,
+# Node, Longhorn's node, then the machine: on libvirt the VM and its disks
+# removed, on Hetzner Cloud the server marked for its rebuild.
+- name: Evacuate the node and remove it
+  hosts: hypervisor
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    # On Hetzner Cloud each module's payload through a pipe, never a file
+    # under ~/.ansible/tmp, as 10-hcloud-nodes.yml.
+    ansible_pipelining: "{{ mainbus_provider == 'hcloud' }}"
+  roles:
+    - node_rebuild
+
+# Only once the evacuation recorded the removal: a run stopped above never
+# writes a disk of a node still in the cluster.
+- name: Create the node's machine again
+  hosts: hypervisor
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    ansible_pipelining: "{{ mainbus_provider == 'hcloud' }}"
+  tasks:
+    - name: Check that the old node was removed
+      ansible.builtin.assert:
+        that: node_rebuild_removed | default(false) | bool
+        fail_msg: The evacuation did not finish; not touching the machine of {{ mainbus_rebuild_node }}.
+        quiet: true
+
+    - name: Create the VM with new disks for {{ mainbus_rebuild_node }}
+      ansible.builtin.include_role:
+        name: libvirt_vm
+      vars:
+        libvirt_vm_nodes: ["{{ mainbus_rebuild_node }}"]
+      when: mainbus_provider == 'libvirt'
+
+    # The same server, Primary IP and private IP: its Volumes formatted again
+    # and the seed written in the rescue system, then its disk written from
+    # the snapshot (or the server created again on its Primary IP, if it is
+    # gone), Combustion's first boot, SSH with the new host key.
+    - name: Rebuild in place from the snapshot the server of {{ mainbus_rebuild_node }}
+      ansible.builtin.include_role:
+        name: hcloud_nodes
+      vars:
+        hcloud_nodes_nodes: ["{{ mainbus_rebuild_node }}"]
+        hcloud_nodes_rebuild: ["{{ mainbus_rebuild_node }}"]
+      when: mainbus_provider == 'hcloud'
+
+# From here on, `mainbus up` for that one node, and only once the old one is
+# gone: a run stopped above never reaches the node that is still there (no
+# facts are gathered before the check).
+- name: Prepare the node
+  hosts: "rke2_servers:&{{ mainbus_rebuild_node | default('none') }}"
+  gather_facts: false
+  any_errors_fatal: true
+  pre_tasks:
+    - name: Check that the old node was removed
+      ansible.builtin.assert:
+        that: hostvars[groups['hypervisor'] | first].node_rebuild_removed | default(false) | bool
+        fail_msg: The evacuation did not finish; not touching {{ inventory_hostname }}.
+        quiet: true
+
+    - name: Gather facts
+      ansible.builtin.setup:
+  roles:
+    - node_base
+
+# No peer checks (node_firewall_peers): they run over SSH from the other
+# nodes, which this run never connects to. RKE2 joining below proves the
+# nodes reach each other.
+- name: Host firewall on the node
+  hosts: "rke2_servers:&{{ mainbus_rebuild_node | default('none') }}"
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Apply the host firewall
+      ansible.builtin.include_role:
+        name: node_firewall
+      vars:
+        node_firewall_peers: []
+
+# Joins through the server the evacuation worked through, never as the
+# first server: a rebuilt first server must not start a new cluster.
+- name: Join RKE2
+  hosts: "rke2_servers:&{{ mainbus_rebuild_node | default('none') }}"
+  gather_facts: true
+  any_errors_fatal: true
+  tasks:
+    - name: Install RKE2 and join through the peer
+      ansible.builtin.include_role:
+        name: rke2_server
+      vars:
+        rke2_server_first: "{{ hostvars[groups['hypervisor'] | first].node_rebuild_through }}"
+
+# The platform CA read on the node itself (it runs the cluster's kubectl
+# now), so no other node is needed for it either.
+- name: Cluster access through authentik on the node
+  hosts: "rke2_servers:&{{ mainbus_rebuild_node | default('none') }}"
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Read mainbus-ca from the cluster
+      ansible.builtin.include_role:
+        name: cluster_access
+        tasks_from: ca
+
+    - name: Make the API server trust authentik
+      ansible.builtin.include_role:
+        name: cluster_access
+      vars:
+        cluster_access_first: "{{ inventory_hostname }}"
+
+- name: Wait until the node is back in service
+  hosts: hypervisor
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Wait for the node, etcd and Longhorn
+      ansible.builtin.include_role:
+        name: node_rebuild
+        tasks_from: back

@@ -1,0 +1,12 @@
+---
+# Mail Relay (ADR-0018). Here so mail-relay-secrets (the operator's upstream
+# credential) can land before the relay starts.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mainbus-mail-relay
+  annotations:
+    # Holds the queue's volume (Longhorn reclaims with Delete): deleting the
+    # namespace would drop mail not yet delivered. Flux never prunes it;
+    # removing it is a deliberate kubectl delete.
+    kustomize.toolkit.fluxcd.io/prune: disabled

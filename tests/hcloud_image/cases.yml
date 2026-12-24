@@ -1,0 +1,428 @@
+---
+# The cases of stub_run.yml, in order, on one stub.
+
+# Before mainbus reserve: refused, nothing written, no ssh.
+- name: A run before mainbus reserve
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run before mainbus reserve
+
+- name: Refused before mainbus reserve, with no write and no ssh
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - run.ssh == []
+      - run.failed | select('search', 'runs after mainbus reserve -e ' ~ env) | list | length == 1
+      - run.failed | select('search', 'the SSH key mainbus-' ~ env ~ ', the Firewall mainbus-' ~ env ~ '-nodes')
+        | list | length == 1
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: Make reserve
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: mainbus reserve
+    run_playbook: 05-reserve.yml
+
+- name: Make reserve ran
+  ansible.builtin.assert:
+    that: run.rc | int == 0
+    fail_msg: "{{ run.failed }}"
+    quiet: true
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: What mainbus reserve made
+  ansible.builtin.set_fact:
+    reserved_key: "{{ objects.ssh_keys | first }}"
+    reserved_firewall: "{{ objects.firewalls | first }}"
+    reserved_ips: "{{ objects.primary_ips | map(attribute='id') | sort }}"
+
+# The temporary server's type: an arm64 type (whose snapshot the x86 nodes
+# could not boot) and one not orderable in the location, both refused
+# before any write.
+- name: A run with an arm64 temporary server
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run with an arm64 temporary server
+    run_extra: {hcloud_image_server_type: cax11}
+
+- name: The arm64 type is refused, nothing written
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == [] and run.ssh == []
+      - run.failed | select('search', 'cax11 is arm and the node type cpx42 x86') | list | length == 1
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: A run with a temporary server type not orderable there
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run with a type not orderable in the location
+    run_extra: {hcloud_image_server_type: cx33}
+
+- name: The type is refused, the orderable ones named, nothing written
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == [] and run.ssh == []
+      - run.failed | select('search', 'cx33 is not orderable in nbg1') | list | length == 1
+      - >-
+        run.failed | select('search', 'smallest disk first: cx23, cpx22, cpx42\.') | list | length == 1
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# A snapshot an earlier run started and Hetzner is still taking: waited
+# for, never duplicated; still taking it when the wait ends, the run stops
+# with nothing written.
+- name: Seed a snapshot being taken
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/seed"
+    method: POST
+    body_format: json
+    body:
+      kind: images
+      name: null
+      labels: "{{ selector_labels | combine({'mainbus/disk-size': '80'}) }}"
+      fields: {status: creating, description: "{{ description }}", disk_size: 80}
+  register: seeded_creating
+
+- name: A run while a snapshot is being taken
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run while a snapshot is being taken
+    run_extra: {hcloud_image_poll_retries: 1}
+
+- name: The run waits, then stops with nothing written
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == [] and run.ssh == []
+      - run.failed | select('search', 'Snapshot ' ~ seeded_creating.json.id ~ ' is still being taken') | list
+        | length == 1
+      - >-
+        run.log | selectattr('path', 'eq', '/v1/images/' ~ seeded_creating.json.id) | list | length >= 1
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: Delete the seeded snapshot
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/images/{{ seeded_creating.json.id }}"
+    method: DELETE
+    headers: "{{ api_headers }}"
+    status_code: [204]
+
+# The first build, with what an earlier run and others left: a temporary
+# server of an earlier run (deleted first, never reused), a failed snapshot
+# of this OS (replaced: deleted once the new one is available), and a
+# snapshot of the same OS for another environment (never touched).
+- name: Seed what was left
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/seed"
+    method: POST
+    body_format: json
+    body: "{{ item }}"
+  loop:
+    - {kind: servers, name: "mainbus-{{ env }}-image", labels: {mainbus/env: "{{ env }}", mainbus/role: image},
+       fields: {}}
+    - kind: images
+      name: null
+      labels: "{{ selector_labels | combine({'mainbus/disk-size': '80'}) }}"
+      fields: {status: unavailable, description: "{{ description }}", disk_size: 80}
+    - kind: images
+      name: null
+      labels: "{{ selector_labels | combine({'mainbus/env': 'another', 'mainbus/disk-size': '80'}) }}"
+      fields: {status: available, description: "{{ description }}", disk_size: 80}
+  loop_control:
+    label: "{{ item.kind }}"
+  register: seeded
+
+- name: The first build
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: the first build
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: What the first build did
+  ansible.builtin.set_fact:
+    left_server: "{{ seeded.results[0].json.id }}"
+    failed_snapshot: "{{ seeded.results[1].json.id }}"
+    other_snapshot: "{{ seeded.results[2].json.id }}"
+    created: "{{ run.log | selectattr('method', 'eq', 'POST') | selectattr('path', 'eq', '/v1/servers') | first }}"
+    new_server: >-
+      {{ run.writes | select('match', 'POST /servers/[0-9]+/actions/enable_rescue') | first
+         | regex_replace('^POST /servers/([0-9]+)/.*$', '\1') }}
+    first_snapshot: "{{ snapshots | selectattr('labels.mainbus/env', 'eq', env) | first }}"
+
+- name: The first build deletes the old server, boots the new one into rescue, snapshots, deletes
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - >-
+        run.writes == ['DELETE /servers/' ~ left_server, 'POST /servers',
+                       'POST /servers/' ~ new_server ~ '/actions/enable_rescue',
+                       'POST /servers/' ~ new_server ~ '/actions/poweron',
+                       'POST /servers/' ~ new_server ~ '/actions/poweroff',
+                       'POST /servers/' ~ new_server ~ '/actions/create_image',
+                       'DELETE /servers/' ~ new_server, 'DELETE /images/' ~ failed_snapshot]
+      - >-
+        boots == [{'server': new_server | int, 'into': 'rescue'}]
+    fail_msg: "{{ run.writes }} {{ boots }} {{ run.failed }}"
+    quiet: true
+
+- name: The temporary server was created off, with the nodes' Firewall, the key and its labels
+  vars:
+    rescue_call: >-
+      {{ run.log | selectattr('path', 'eq', '/v1/servers/' ~ new_server ~ '/actions/enable_rescue') | first }}
+    image_call: >-
+      {{ run.log | selectattr('path', 'eq', '/v1/servers/' ~ new_server ~ '/actions/create_image') | first }}
+  ansible.builtin.assert:
+    that:
+      - created.body.start_after_create == false
+      - >-
+        created.body.firewalls == [{'firewall': reserved_firewall.id}]
+      - created.body.ssh_keys == [reserved_key.id]
+      # By id, as the collection sends them: cpx22 and nbg1 in the stub's tables.
+      - created.body.server_type == 4 and created.body.location == 2
+      - >-
+        created.body.labels == {'mainbus/env': env, 'mainbus/role': 'image'}
+      - created.body.public_net.enable_ipv6 == false
+      - created.body.networks | default([]) == []
+      - rescue_call.body.type == 'linux64' and rescue_call.body.ssh_keys == [reserved_key.id]
+      - image_call.body.type == 'snapshot' and image_call.body.description == description
+      - >-
+        image_call.body.labels == selector_labels | combine({'mainbus/disk-size': '80'})
+    fail_msg: "{{ created.body }} {{ rescue_call.body }} {{ image_call.body }}"
+    quiet: true
+
+- name: One snapshot of this environment's OS is left, the other environment's untouched, no server
+  ansible.builtin.assert:
+    that:
+      - snapshots | selectattr('labels.mainbus/env', 'eq', env) | list | length == 1
+      - first_snapshot.status == 'available' and first_snapshot.architecture == 'x86'
+      - first_snapshot.created_from.id == new_server | int
+      - snapshots | selectattr('id', 'eq', other_snapshot | int) | list | length == 1
+      - objects.servers == []
+      - objects.primary_ips | map(attribute='id') | sort == reserved_ips
+      - (objects.firewalls | first).applied_to == []
+    fail_msg: "{{ snapshots }} {{ objects.servers }} {{ objects.primary_ips }}"
+    quiet: true
+
+- name: The stub ssh waited for the rescue system, then got the script
+  vars:
+    script: "{{ lookup('ansible.builtin.file', image_dir ~ '/scripts/1.sh') }}"
+  ansible.builtin.assert:
+    that:
+      - run.ssh | length == 3
+      - run.ssh[0] is search('-i ' ~ image_dir ~ '/id_ed25519 ') and run.ssh[0] is search(' root@203\.0\.113\.')
+      - run.ssh[0] is search('StrictHostKeyChecking=accept-new') and run.ssh[0] is search('BatchMode=yes')
+      - run.ssh[0] is search(' true$') and run.ssh[1] is search(' true$') and run.ssh[2] is search(' bash -s$')
+      - script is search("url=" ~ release.nodes.os.raw.url ~ "\n")
+      - script is search("sha256=" ~ release.nodes.os.raw.sha256 ~ "\n")
+      - script is search("disk=/dev/sda\n")
+      - write_token not in script and read_token not in script
+    fail_msg: "{{ run.ssh }}"
+    quiet: true
+
+- name: The script is valid bash and does what it says on a file instead of a disk
+  ansible.builtin.command:
+    argv: ["{{ ansible_playbook_python }}", "{{ repo }}/tests/hcloud_image/check_rescue_script.py",
+           "{{ image_dir }}/scripts/1.sh"]
+  changed_when: false
+  register: script_check
+
+- name: What the script test checked
+  ansible.builtin.debug:
+    msg: "{{ script_check.stdout_lines }}"
+
+# A second run keeps it: only GETs, no ssh.
+- name: A second run
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a second run
+
+- name: The second run keeps the snapshot and writes nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes == [] and run.ssh == []
+      - >-
+        run.text is search('keep: ' ~ selector)
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# A snapshot of another build under the same name (its description records
+# another sha256): replaced, deleted only after the new one is available.
+- name: Give the snapshot another build's description
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/images/{{ first_snapshot.id }}"
+    method: PUT
+    headers: "{{ api_headers }}"
+    body_format: json
+    body: {description: "mainbus-{{ env }} node OS, raw.xz sha256:{{ '0' * 64 }}"}
+
+- name: A run after another build
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run after another build
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The snapshot is replaced, the old one deleted after the new one's snapshot
+  vars:
+    ours: "{{ snapshots | selectattr('labels.mainbus/env', 'eq', env) | list }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes | select('match', 'POST /servers/[0-9]+/actions/create_image') | list | length == 1
+      - run.writes[-1] == 'DELETE /images/' ~ first_snapshot.id
+      - ours | length == 1 and ours[0].id != first_snapshot.id and ours[0].description == description
+      - objects.servers == []
+    fail_msg: "{{ run.writes }} {{ ours }} {{ run.failed }}"
+    quiet: true
+
+- name: The snapshot now
+  ansible.builtin.set_fact:
+    second_snapshot: "{{ snapshots | selectattr('labels.mainbus/env', 'eq', env) | first }}"
+
+# A rebuild whose rescue script fails (a wrong sha256): no snapshot, the
+# temporary server deleted all the same, the usable snapshot kept.
+- name: A rebuild whose rescue script fails
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a rebuild whose rescue script fails
+    run_extra: {hcloud_image_rebuild: true}
+    run_ssh_fail: "1"
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The failed rebuild snapshots nothing, deletes its server, keeps the snapshot
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes | select('search', 'create_image|poweroff|DELETE /images') | list == []
+      - run.writes[-1] is match('DELETE /servers/[0-9]+$')
+      - objects.servers == []
+      - snapshots | selectattr('labels.mainbus/env', 'eq', env) | map(attribute='id') | list == [second_snapshot.id]
+      - run.text is search('the release pins it otherwise')
+    fail_msg: "{{ run.writes }} {{ objects.servers }} {{ run.failed }}"
+    quiet: true
+
+# A rebuild that works: a new snapshot, the old one deleted after it.
+- name: A rebuild
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a rebuild
+    run_extra: {hcloud_image_rebuild: true}
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The rebuild replaces the snapshot
+  vars:
+    ours: "{{ snapshots | selectattr('labels.mainbus/env', 'eq', env) | list }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes[-1] == 'DELETE /images/' ~ second_snapshot.id
+      - ours | length == 1 and ours[0].id != second_snapshot.id
+      - snapshots | selectattr('id', 'eq', other_snapshot | int) | list | length == 1
+    fail_msg: "{{ run.writes }} {{ ours }} {{ run.failed }}"
+    quiet: true
+
+# The rescue system's sshd restarts just after it answered: the script's first
+# ssh never gets through (255, nothing printed).
+# The script is sent again and the build goes on.
+- name: The snapshot before a rebuild whose first script ssh does not connect
+  ansible.builtin.include_tasks: objects.yml
+
+- name: Its id
+  ansible.builtin.set_fact:
+    before_drop: "{{ snapshots | selectattr('labels.mainbus/env', 'eq', env) | first }}"
+
+- name: A rebuild whose first script ssh does not connect
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a rebuild whose first script ssh does not connect
+    run_extra: {hcloud_image_rebuild: true}
+    run_ssh_drop_script: "1"
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The script is sent again and the snapshot replaced
+  vars:
+    ours: "{{ snapshots | selectattr('labels.mainbus/env', 'eq', env) | list }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.ssh | select('search', ' bash -s$') | list | length == 2
+      - ours | length == 1 and ours[0].id != before_drop.id
+      - objects.servers == []
+    fail_msg: "{{ run.ssh }} {{ run.writes }} {{ run.failed }}"
+    quiet: true
+
+# The rescue system's SSH never answers (the operator's address not in
+# firewall.operator_sources, which the nodes' Firewall opens 22 to): the
+# run says so, the server is deleted, the snapshot kept.
+- name: The snapshot before a run whose SSH never answers
+  ansible.builtin.include_tasks: objects.yml
+
+- name: Its id
+  ansible.builtin.set_fact:
+    third_snapshot: "{{ snapshots | selectattr('labels.mainbus/env', 'eq', env) | first }}"
+
+- name: A rebuild whose rescue system's SSH never answers
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a rebuild whose rescue system's SSH never answers
+    run_extra: {hcloud_image_rebuild: true, hcloud_image_ssh_retries: 1}
+    run_ssh_fail_wait: "1"
+
+- name: Read the stub
+  ansible.builtin.include_tasks: objects.yml
+
+- name: The run names the Firewall's SSH sources, deletes its server, keeps the snapshot
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes | select('search', 'create_image|poweroff|DELETE /images') | list == []
+      - run.writes[-1] is match('DELETE /servers/[0-9]+$')
+      - objects.servers == []
+      - snapshots | selectattr('labels.mainbus/env', 'eq', env) | map(attribute='id') | list == [third_snapshot.id]
+      - run.ssh | length == 2 and run.ssh | select('search', ' bash -s$') | list == []
+      - run.failed | select('search', 'firewall.operator_sources') | list | length == 1
+      - run.failed | select('search', 'Connection timed out') | list | length == 1
+    fail_msg: "{{ run.writes }} {{ objects.servers }} {{ run.failed }} {{ run.ssh }}"
+    quiet: true
+
+# A server of the temporary server's name that is not ours: refused, never
+# deleted.
+- name: Seed a server of that name without the labels
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/seed"
+    method: POST
+    body_format: json
+    body: {kind: servers, name: "mainbus-{{ env }}-image", labels: {}, fields: {}}
+  register: seeded_foreign
+
+- name: A run with a foreign server of that name
+  ansible.builtin.include_tasks: run.yml
+  vars:
+    run_name: a run with a foreign server of that name
+
+- name: The foreign server is refused and left alone
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == [] and run.ssh == []
+      - run.failed | select('search', 'exists without the labels') | list | length == 1
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true

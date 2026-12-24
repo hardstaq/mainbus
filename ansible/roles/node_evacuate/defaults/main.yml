@@ -1,0 +1,22 @@
+---
+# Moves what runs as a single replica off one cordoned node before its drain
+# (ADR-0032; https://docs.hardstaq.com/mainbus/maintenance.html#single-replicas-move-before-the-drain).
+# Used by node_maintenance (maintain) and node_rebuild (rebuild).
+
+# The node, as Kubernetes names it. Set by the caller.
+node_evacuate_node: ""
+
+# The kubectl command line every call uses, and the host it runs on. Set by
+# the caller: maintain uses the VIP from another server, rebuild the
+# workstation's kubectl on the hypervisor.
+node_evacuate_kubectl: kubectl
+node_evacuate_delegate: "{{ inventory_hostname }}"
+
+# kubectl rollout status --timeout, and kubectl delete --timeout, per
+# workload. A workload not Ready elsewhere by then stops the run, with the
+# node cordoned, as a failed drain does.
+node_evacuate_timeout: 900s
+
+# Polls for a pod deleted on the node to be Ready elsewhere (action delete).
+node_evacuate_poll_delay: 5
+node_evacuate_poll_retries: 180

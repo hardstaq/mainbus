@@ -1,0 +1,102 @@
+---
+# The platform CA's intermediate (ADR-0030, platform/mainbus-ca/README.md):
+# the Secret cert-manager/mainbus-ca that the ClusterIssuer mainbus-ca signs
+# with. Runs on the first server, with the kubectl RKE2 ships; the signing
+# runs on the workstation, where the root key is (scripts/mainbus-ca.sh).
+#
+# A new intermediate when the cluster has none, or when the one it has does
+# not chain to this environment's root, carries another ca.crt, or has less
+# than 90 days left. Its key is created in the script's memory and crosses
+# to the node only on kubectl's stdin, as Flux's keys do (flux role): never
+# a file, never logged. Then every certificate of mainbus-ca that does not
+# carry the current intermediate is re-issued (tasks/reissue.yml).
+
+- name: Wait for the namespace cert-manager (Flux Kustomization cert-manager)
+  ansible.builtin.command:
+    cmd: "{{ mainbus_rke2_kubectl }} get namespace cert-manager -o name"
+  register: mainbus_ca_namespace
+  until: mainbus_ca_namespace.rc == 0
+  retries: "{{ mainbus_ca_namespace_retries }}"
+  delay: 10
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Stop without the namespace cert-manager
+  ansible.builtin.assert:
+    that: mainbus_ca_namespace.rc == 0
+    fail_msg: >-
+      The namespace cert-manager does not exist yet, so mainbus-ca cannot be
+      written. Check `kubectl -n flux-system get kustomization cert-manager`
+      and run mainbus up again.
+    quiet: true
+
+# The old in-cluster root's Certificate (tasks/old_certificate.yml): the
+# preflight read it already when the cluster answered then; read again here,
+# where a fresh environment's Flux has just applied what is pushed.
+- name: Look for the old in-cluster root Certificate
+  ansible.builtin.include_tasks: old_certificate.yml
+
+- name: Stop while the old in-cluster root still exists
+  ansible.builtin.assert:
+    that: mainbus_ca_old_certificate_problem | length == 0
+    fail_msg: "{{ mainbus_ca_old_certificate_problem }}"
+    quiet: true
+
+# Public keys only: tls.crt and ca.crt, never tls.key.
+- name: Read the intermediate in the cluster
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} -n cert-manager get secret mainbus-ca --ignore-not-found
+      -o 'jsonpath={.metadata.name}|{.data.tls\.crt}|{.data.ca\.crt}'
+  register: mainbus_ca_secret
+  changed_when: false
+  check_mode: false
+
+- name: Check it against the root
+  ansible.builtin.command:
+    argv: ["{{ mainbus_ca_script }}", check, "{{ mainbus_environment }}"]
+    stdin: "{{ mainbus_ca_check_input }}"
+  environment: "{{ mainbus_ca_script_env }}"
+  delegate_to: "{{ mainbus_ca_workstation }}"
+  register: mainbus_ca_verdict
+  changed_when: false
+  check_mode: false
+
+- name: Sign a new intermediate and put it in the cluster
+  when: mainbus_ca_verdict.stdout is search('^renew')
+  block:
+    - name: Say why the intermediate is renewed
+      ansible.builtin.debug:
+        msg: "mainbus-ca: new intermediate, because {{ mainbus_ca_verdict.stdout | regex_replace('^renew: ', '') }}."
+
+    # The Secret manifest, with the new key: only in memory, hidden.
+    - name: Sign the intermediate with the root
+      ansible.builtin.command:
+        argv: ["{{ mainbus_ca_script }}", intermediate, "{{ mainbus_environment }}"]
+      environment: "{{ mainbus_ca_script_env }}"
+      delegate_to: "{{ mainbus_ca_workstation }}"
+      register: mainbus_ca_manifest
+      changed_when: false
+      no_log: true
+
+    # replace, not apply: the whole object, so nothing is left of the old
+    # Secret's cert-manager metadata, and no last-applied annotation copies
+    # the key. stdin, so the node has no file.
+    - name: Write the Secret from stdin
+      ansible.builtin.command:
+        cmd: "{{ mainbus_rke2_kubectl }} {{ 'replace' if mainbus_ca_exists | bool else 'create' }} -f -"
+        stdin: "{{ mainbus_ca_manifest.stdout }}"
+      register: mainbus_ca_written
+      changed_when: true
+      failed_when: false
+      no_log: true
+
+    - name: Stop if the Secret was not written
+      ansible.builtin.assert:
+        that: mainbus_ca_written.rc == 0
+        fail_msg: "kubectl could not write cert-manager/mainbus-ca (rc {{ mainbus_ca_written.rc }}, output hidden)."
+        quiet: true
+
+- name: Re-issue the certificates of the previous intermediate
+  ansible.builtin.include_tasks: reissue.yml

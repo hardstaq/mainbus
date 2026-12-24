@@ -1,0 +1,34 @@
+---
+# mainbus hcloud-smoke (hcloud_smoke_mode smoke) and mainbus hcloud-sweep (sweep),
+# https://docs.hardstaq.com/mainbus/hcloud.html. Every API call goes through mainbus_hcloud_api, which
+# reads the token from HCLOUD_TOKEN: no task carries it.
+- name: Stop without a token
+  ansible.builtin.assert:
+    that: lookup('ansible.builtin.env', 'HCLOUD_TOKEN') | length > 0
+    fail_msg: >-
+      No Hetzner API token: HCLOUD_TOKEN is empty. Run mainbus hcloud-{{ hcloud_smoke_mode }} -e {{ hcloud_smoke_env }},
+      which decrypts the cluster project's token; store it first with
+      mainbus hcloud-token-set -e {{ hcloud_smoke_env }} --project cluster
+      (https://docs.hardstaq.com/mainbus/hcloud.html).
+    quiet: true
+
+- name: Stop unless the environment has an hcloud section in an allowed location
+  ansible.builtin.assert:
+    that:
+      - hcloud_smoke_cfg.location | default('') in hcloud_smoke_locations
+      - hcloud_smoke_cfg.network.cidr is defined
+      - hcloud_smoke_cfg.network.nodes is defined
+      - hcloud_smoke_cfg.smoke.image is defined
+    fail_msg: >-
+      environments/{{ hcloud_smoke_env }}/inventory/environment.yml needs mainbus_env.hcloud with location
+      ({{ hcloud_smoke_locations | join(', ') }} only, ADR-0038), network.cidr, network.nodes and
+      smoke.image (https://docs.hardstaq.com/mainbus/hcloud.html).
+    quiet: true
+
+- name: Smoke test
+  ansible.builtin.include_tasks: smoke.yml
+  when: hcloud_smoke_mode == 'smoke'
+
+- name: Sweep the leftovers of earlier smoke tests
+  ansible.builtin.include_tasks: sweep.yml
+  when: hcloud_smoke_mode == 'sweep'

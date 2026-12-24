@@ -1,0 +1,20 @@
+---
+# Nodes are reached with the environment's own key (generated on first run;
+# the user is the environment's, in environment.yml). A per-environment
+# known_hosts file; a recreated node's entry is removed (libvirt_vm), so a
+# rebuilt VM never trips over a stale host key (a lesson from
+# ansible-okd-kvm) and the other nodes keep their pinned keys. -F /dev/null:
+# no ssh_config of the workstation (~/.ssh/config, /etc/ssh/ssh_config), so
+# a Host * stanza there (User, ProxyJump, ControlMaster) cannot change how
+# a node is reached from one workstation to the next, as hcloud_nodes,
+# flux_access and scripts/smoke.sh already do (tests/fresh_clone).
+ansible_ssh_private_key_file: "{{ mainbus_ssh_key }}"
+ansible_ssh_common_args: >-
+  -F /dev/null
+  -o UserKnownHostsFile={{ mainbus_known_hosts }}
+  -o StrictHostKeyChecking=accept-new
+  -o IdentitiesOnly=yes
+
+# >>> libvirt: environments with a libvirt section only (mainbus_env.libvirt) >>>
+mainbus_node_mac: "{{ mainbus_env.libvirt.macs[inventory_hostname] }}"
+# <<< libvirt <<<

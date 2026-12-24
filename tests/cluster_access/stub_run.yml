@@ -1,0 +1,249 @@
+---
+# Runs cluster_access's task files against a temporary directory and stub
+# commands (stat, chcon and the node's kubectl), so mainbus test checks without
+# a node:
+# - first_start.yml (called by rke2_server before RKE2's first start) writes
+#   the directory, an authentication configuration without authenticators
+#   and the drop-in, and labels the directory for the API server;
+# - a second first_start.yml never overwrites a configuration that is there
+#   (on a running server it is the real one), and changes nothing;
+# - the drop-in it wrote is the one cluster_access writes, unchanged, so
+#   45-cluster-access.yml does not restart RKE2 for it;
+# - applied.yml waits for the API server's last_config_info metric to carry
+#   the file's sha256, and when it never does, fails on a server that never
+#   trusted authentik and only warns on one that already did;
+# - behind a load balancer (hcloud and aws) the first configuration lets
+#   anonymous requests read /readyz alone, for its health check.
+- name: Cluster access task files with stub commands
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    calls: "{{ stub_dir }}/calls"
+    role_vars: &role_vars
+      cluster_access_host_dir: "{{ stub_dir }}/cluster-access"
+      cluster_access_dropin_dir: "{{ stub_dir }}/config.yaml.d"
+      cluster_access_apply_poll_delay: 1
+      cluster_access_apply_timeout_first: 2
+      cluster_access_apply_timeout: 1
+    config: "{{ stub_dir }}/cluster-access/authentication-config.yaml"
+    dropin: "{{ stub_dir }}/config.yaml.d/50-cluster-access.yaml"
+    metric: apiserver_authentication_config_controller_last_config_info
+    # The node's kubectl (inventory group_vars), here the stub.
+    mainbus_rke2_kubectl: "{{ stub_dir }}/kubectl"
+    # What the server ran before the run, for wait_case.yml.
+    previous:
+      "": {failed: false, msg: "file not found"}
+      empty: {content: "{{ empty_config | b64encode }}"}
+      real: {content: "{{ lookup('ansible.builtin.file', config) | b64encode }}"}
+    empty_config: |
+      apiVersion: apiserver.config.k8s.io/v1
+      kind: AuthenticationConfiguration
+      jwt: []
+    # The stubs first on PATH, for the role's tasks only.
+    stub_env:
+      PATH: "{{ stub_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-cluster-access-test-
+      register: stub_tmp
+
+    # stat -c '%C' <paths>: one context per path, from the file selinux.
+    # chcon: records the call and relabels (writes the new type there).
+    # kubectl: prints the file metrics, whatever it is asked.
+    - name: Install the stub commands
+      ansible.builtin.copy:
+        content: "{{ item.value }}"
+        dest: "{{ stub_dir }}/{{ item.key }}"
+        mode: "0755"
+      loop: "{{ stubs | dict2items }}"
+      vars:
+        stubs:
+          stat: |
+            #!/bin/sh
+            shift 2
+            for f; do cat "{{ stub_dir }}/selinux"; done
+          chcon: |
+            #!/bin/sh
+            echo "chcon $*" >> "{{ calls }}"
+            echo "system_u:object_r:$3:s0" > "{{ stub_dir }}/selinux"
+          kubectl: |
+            #!/bin/sh
+            cat "{{ stub_dir }}/metrics"
+
+    - name: A new node labels /etc etc_t
+      ansible.builtin.copy:
+        content: "system_u:object_r:etc_t:s0\n"
+        dest: "{{ stub_dir }}/selinux"
+        mode: "0644"
+
+    - name: First start
+      ansible.builtin.include_role:
+        name: cluster_access
+        tasks_from: first_start
+        apply: {environment: "{{ stub_env }}"}
+      vars: *role_vars
+
+    - name: Read what the first start wrote
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        checksum_algorithm: sha256
+      register: first
+      loop: ["{{ stub_dir }}/cluster-access", "{{ config }}", "{{ dropin }}"]
+
+    - name: Read the calls of the first start
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_first
+
+    - name: The first start writes the directory, a configuration without authenticators and the drop-in
+      ansible.builtin.assert:
+        that:
+          - first.results[0].stat.isdir and first.results[0].stat.mode == '0700'
+          - first.results[1].stat.mode == '0600'
+          - >-
+            (lookup('ansible.builtin.file', config) | from_yaml)
+            == {'apiVersion': 'apiserver.config.k8s.io/v1', 'kind': 'AuthenticationConfiguration', 'jwt': []}
+          - first.results[2].stat.mode == '0600'
+          - (lookup('ansible.builtin.file', dropin) | from_yaml)['kube-apiserver-arg+']
+            == ['authentication-config=/etc/mainbus/cluster-access/authentication-config.yaml']
+          - (lookup('ansible.builtin.file', dropin) | from_yaml)['kube-apiserver-extra-mount+']
+            == [stub_dir ~ '/cluster-access:/etc/mainbus/cluster-access:ro']
+          - (calls_first.content | b64decode).splitlines()
+            == ['chcon -R -t container_var_lib_t ' ~ stub_dir ~ '/cluster-access']
+        fail_msg: "{{ first.results | map(attribute='stat') | list }} {{ calls_first.content | b64decode }}"
+        quiet: true
+
+    # What 45-cluster-access.yml does on a running server: the real
+    # configuration replaces the empty one.
+    - name: The real configuration replaces it
+      ansible.builtin.copy:
+        content: |
+          apiVersion: apiserver.config.k8s.io/v1
+          kind: AuthenticationConfiguration
+          jwt:
+            - issuer: {url: "https://auth.example/application/o/kubernetes/", audiences: [kubernetes]}
+              claimMappings: {username: {claim: sub, prefix: "oidc:"}}
+        dest: "{{ config }}"
+        mode: "0600"
+
+    - name: Read the real configuration
+      ansible.builtin.stat:
+        path: "{{ config }}"
+        checksum_algorithm: sha256
+      register: real
+
+    - name: A later run of rke2_server
+      ansible.builtin.include_role:
+        name: cluster_access
+        tasks_from: first_start
+        apply: {environment: "{{ stub_env }}"}
+      vars: *role_vars
+
+    - name: Read the files after the later run
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        checksum_algorithm: sha256
+      register: later
+      loop: ["{{ config }}", "{{ dropin }}"]
+
+    - name: Read the calls after the later run
+      ansible.builtin.slurp:
+        src: "{{ calls }}"
+      register: calls_later
+
+    - name: A later run keeps the real configuration and the drop-in, and relabels nothing
+      ansible.builtin.assert:
+        that:
+          - later.results[0].stat.checksum == real.stat.checksum
+          - later.results[0].stat.mtime == real.stat.mtime
+          - later.results[1].stat.checksum == first.results[2].stat.checksum
+          - later.results[1].stat.mtime == first.results[2].stat.mtime
+          - (calls_later.content | b64decode) == (calls_first.content | b64decode)
+        fail_msg: "{{ later.results | map(attribute='stat') | list }} {{ calls_later.content | b64decode }}"
+        quiet: true
+
+    # cluster_access's own write of the drop-in (tasks/main.yml): unchanged,
+    # so it never restarts RKE2 on a server rke2_server prepared.
+    - name: Cluster access writes its drop-in
+      ansible.builtin.include_role:
+        name: cluster_access
+        tasks_from: dropin
+        apply: {environment: "{{ stub_env }}"}
+      vars: *role_vars
+
+    - name: Cluster access finds the drop-in unchanged
+      ansible.builtin.assert:
+        that: cluster_access_dropin_result is not changed
+        quiet: true
+
+    # The wait, on three kinds of metrics: the file's hash, the hash of
+    # another file (with the file's hash as apiserver_id_hash, which must not
+    # count), and nothing.
+    - name: Wait on each metrics fixture, as a server that never trusted authentik and as one that did
+      ansible.builtin.include_tasks: wait_case.yml
+      vars:
+        <<: *role_vars
+        this: '{apiserver_id_hash="sha256:aa",hash="sha256:{{ real.stat.checksum }}"} 1'
+        swapped: '{apiserver_id_hash="sha256:{{ real.stat.checksum }}",hash="sha256:bb"} 1'
+        other: '{apiserver_id_hash="sha256:aa",hash="sha256:bb"} 1'
+      loop:
+        - {name: applied, metrics: "{{ metric ~ this }}", had: ""}
+        - {name: applied-had-authentik, metrics: "{{ metric ~ this }}", had: real}
+        - {name: other, metrics: "{{ metric ~ swapped }}", had: ""}
+        - {name: other-had-authentik, metrics: "{{ metric ~ other }}", had: real}
+        - {name: none, metrics: "", had: empty}
+        - {name: none-had-authentik, metrics: "", had: real}
+      loop_control:
+        loop_var: case
+
+    - name: The wait passes on the file's hash only, fails without authentik before, and warns with it
+      ansible.builtin.assert:
+        that:
+          - >-
+            wait_verdicts == {'applied': 'ok', 'applied-had-authentik': 'ok',
+                              'other': 'failed', 'other-had-authentik': 'warned',
+                              'none': 'failed', 'none-had-authentik': 'warned'}
+        fail_msg: "{{ wait_verdicts | to_json }}"
+        quiet: true
+
+    # Where the API is on a load balancer (group_vars
+    # mainbus_api_on_loadbalancer: hcloud and aws, ADR-0038 and ADR-0046),
+    # its health check reads /readyz anonymously: the first start's
+    # configuration carries the stanza; libvirt's (the first case above,
+    # compared whole) has none.
+    - name: First start as a server behind a load balancer, on hcloud and on aws
+      ansible.builtin.include_role:
+        name: cluster_access
+        tasks_from: first_start
+        apply: {environment: "{{ stub_env }}"}
+      vars:
+        mainbus_provider: "{{ provider }}"  # noqa: var-naming[no-role-prefix]
+        cluster_access_host_dir: "{{ stub_dir }}/{{ provider }}/cluster-access"
+        cluster_access_dropin_dir: "{{ stub_dir }}/{{ provider }}/config.yaml.d"
+      loop: [hcloud, aws]
+      loop_control:
+        loop_var: provider
+
+    - name: Behind a load balancer the first configuration lets anonymous requests read /readyz only
+      ansible.builtin.assert:
+        that:
+          - written.jwt == []
+          - >-
+            written.anonymous == {'enabled': true, 'conditions': [{'path': '/readyz'}]}
+        fail_msg: "{{ provider }}: {{ written | to_json }}"
+        quiet: true
+      vars:
+        written: >-
+          {{ lookup('ansible.builtin.file', stub_dir ~ '/' ~ provider ~ '/cluster-access/authentication-config.yaml')
+             | from_yaml }}
+      loop: [hcloud, aws]
+      loop_control:
+        loop_var: provider
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

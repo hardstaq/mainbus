@@ -1,0 +1,28 @@
+---
+# Monitoring scrapes cert-manager (platform/cert-manager/monitoring): the
+# ServiceMonitor, after monitoring-metrics has installed its CRD and cert-manager
+# its namespace. Its own Kustomization so that cert-manager, which the CA and
+# every certificate wait for, never waits for monitoring. Nothing depends on it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: cert-manager-monitoring
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cert-manager
+    - name: monitoring-metrics
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/cert-manager/monitoring
+  prune: true
+  wait: true
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

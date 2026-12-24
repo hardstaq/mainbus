@@ -1,0 +1,36 @@
+---
+# MainBus's own image (ADR-0029, platform/mainbus-ui/README.md "Image"): the
+# value of mainbus_image this role writes. Flux rolls mainbus-ui and
+# vpn-leavers as soon as the ConfigMap changes, but the image only reaches
+# the registry at the end of `mainbus up` (the mainbus_image role, which then
+# sets it). So an existing value stays as it is; only a ConfigMap without
+# one (a fresh install, or one from before ADR-0029) gets the release
+# file's image here, as Flux 2.9 substitutes strictly. An error other than
+# "not found" stops the run rather than guess. The CI job image
+# (ci_job_image, platform/ci-runners: the cache server, the spawner's job
+# pods, the Jobs' admission policy) the same way, where the code has it.
+- name: Read the image Flux runs now (mainbus_image in mainbus-environment)
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} -n flux-system get configmap mainbus-environment
+      --ignore-not-found -o jsonpath={.data.mainbus_image}
+  register: flux_image_live
+  changed_when: false
+
+- name: Keep it; the mainbus_image role moves it once the registry has the new one
+  ansible.builtin.set_fact:
+    flux_mainbus_image: "{{ flux_image_live.stdout | trim or mainbus_own_image }}"
+
+- name: Read the CI job image Flux runs now (ci_job_image in mainbus-environment)
+  ansible.builtin.command:
+    cmd: >-
+      {{ mainbus_rke2_kubectl }} -n flux-system get configmap mainbus-environment
+      --ignore-not-found -o jsonpath={.data.ci_job_image}
+  register: flux_ci_job_image_live
+  changed_when: false
+  when: "'ci_job_image' in mainbus_flux_variables"
+
+- name: Keep it too; the mainbus_image role moves it once the registry has the new one
+  ansible.builtin.set_fact:
+    flux_ci_job_image: "{{ flux_ci_job_image_live.stdout | trim or mainbus_flux_variables.ci_job_image }}"
+  when: "'ci_job_image' in mainbus_flux_variables"

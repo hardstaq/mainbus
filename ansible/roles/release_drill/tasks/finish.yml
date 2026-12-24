@@ -1,0 +1,121 @@
+---
+# After the drills, on the workstation: `mainbus smoke` (scripts/smoke.sh,
+# read-only) must pass, then the run's record is written (not for health,
+# which ran no drill). The smoke script
+# refuses while another run holds the environment's lock; this run's own
+# lock it recognises by MAINBUS_LOCK_PID, which bin/mainbus exports.
+#
+# Before it, after a drill (not health, which changes nothing), each
+# platform CronJob whose latest run failed since the drill started is run
+# once more (scripts/rerun-cronjobs.sh): a run the restore broke is not the
+# CronJob's fault (vpn-leavers while authentik answered
+# 500). Retried as the smoke is, since the just restored cluster may still
+# be settling: each attempt finds the failed re-run of the one before it
+# (made after the drill started) and runs the CronJob once more. A re-run
+# that still fails then fails the drill; the smoke judges the re-runs as
+# any latest run, and fails on a run that failed before the drill (one an
+# earlier, failed drill broke included: https://docs.hardstaq.com/mainbus/drills.html).
+
+- name: Run again the CronJobs whose latest run failed during the drill
+  when: not (release_drill_health_run | bool)
+  ansible.builtin.command:
+    cmd: "{{ release_drill_rerun_cmd }} {{ mainbus_environment }} {{ release_drill_started }}"
+  register: release_drill_rerun
+  until: release_drill_rerun.rc == 0
+  retries: "{{ release_drill_smoke_retries }}"
+  delay: "{{ release_drill_smoke_delay }}"
+  changed_when: release_drill_rerun.stdout_lines | default([]) | select('match', '^rerun ') | list | length > 0
+  failed_when: false
+
+- name: Check the CronJobs' re-runs passed
+  when: not (release_drill_health_run | bool)
+  ansible.builtin.assert:
+    that: release_drill_rerun.rc == 0
+    fail_msg: >-
+      scripts/rerun-cronjobs.sh exited {{ release_drill_rerun.rc }}
+      after {{ release_drill_rerun.attempts | default(1) }} attempt(s):
+      {{ release_drill_rerun.stdout_lines | default([]) | select('match', '^FAIL') | list | join('; ')
+      | truncate(1500) }}
+      {{ release_drill_rerun.stderr | default('') | trim | truncate(300) }}
+    success_msg: "{{ release_drill_rerun.stdout_lines | default([]) | join('; ') | truncate(1500) }}"
+
+- name: Run the smoke test
+  ansible.builtin.command:
+    cmd: "{{ release_drill_smoke_cmd }} {{ mainbus_environment }}"
+  register: release_drill_smoke
+  until: release_drill_smoke.rc == 0
+  retries: "{{ release_drill_smoke_retries }}"
+  delay: "{{ release_drill_smoke_delay }}"
+  changed_when: false
+  failed_when: false
+
+- name: Check the smoke test passed
+  ansible.builtin.assert:
+    that: release_drill_smoke.rc == 0
+    fail_msg: >-
+      mainbus smoke failed {{ 'in the health check' if release_drill_health_run | bool else 'after the drills' }}:
+      {{ release_drill_smoke.stdout_lines | default([]) | select('match', '^FAIL') | list | join('; ')
+      | truncate(1500) }}
+      {{ release_drill_smoke.stderr | default('') | trim | truncate(300) }}
+    success_msg: "{{ release_drill_smoke.stdout_lines | default([]) | last | default('smoke passed') }}"
+
+- name: Say the health check passed
+  when: release_drill_health_run | bool
+  ansible.builtin.debug:
+    msg: >-
+      Health check of {{ mainbus_environment }} passed: the cluster healthy as mainbus start judges it,
+      etcd healthy with every member, the smoke passed. No drill ran, no record written.
+
+- name: The drill's record
+  when: not (release_drill_health_run | bool)
+  block:
+    - name: Read the commit the drills ran from
+      ansible.builtin.command:
+        cmd: git -C {{ playbook_dir }}/../.. rev-parse HEAD  # noqa: command-instead-of-module
+      register: release_drill_commit
+      changed_when: false
+      failed_when: false
+
+    - name: Create the record directory
+      ansible.builtin.file:
+        path: "{{ release_drill_record_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Write the drill's record
+      ansible.builtin.copy:
+        dest: "{{ release_drill_record_dir }}/{{ mainbus_environment }}-{{ mainbus_drill }}-{{ release_drill_id }}.yml"
+        mode: "0600"
+        content: "{{ release_drill_record | to_nice_yaml(sort_keys=false) }}"
+      vars:
+        release_drill_record:
+          environment: "{{ mainbus_environment }}"
+          # The release checklist keeps one set of records per provider
+          # (https://docs.hardstaq.com/mainbus/drills.html#release-checklist).
+          provider: "{{ mainbus_provider }}"
+          stage: "{{ mainbus_stage }}"
+          drill: "{{ mainbus_drill }}"
+          result: passed
+          commit: "{{ release_drill_commit.stdout | default('') | trim }}"
+          release: "{{ mainbus_env.release }}"
+          started: "{{ '%Y-%m-%dT%H:%M:%SZ' | strftime(release_drill_started | int, utc=true) }}"
+          seconds: "{{ now().timestamp() | int - release_drill_started | int }}"
+          pitr_target_time: >-
+            {{ release_drill_pitr_target_time | default('') if release_drill_pitr_run else 'not run' }}
+          pitr_recovery_seconds: >-
+            {{ release_drill_pitr_recovery_seconds | default('') if release_drill_pitr_run else 'not run' }}
+          etcd_snapshot: >-
+            {{ hostvars[groups['rke2_servers'] | first].release_drill_etcd_snapshot | default('')
+               if release_drill_etcd_run else 'not run' }}
+          # scripts/rerun-cronjobs.sh's lines of its last attempt: what ran
+          # again before the smoke (a line names the failed re-run of the
+          # attempt before it, if any).
+          cronjob_reruns: "{{ release_drill_rerun.stdout_lines | default([]) }}"
+          cronjob_rerun_attempts: "{{ release_drill_rerun.attempts | default(1) }}"
+
+    - name: Say where the record is
+      ansible.builtin.debug:
+        msg: >-
+          Drill {{ mainbus_drill }} on {{ mainbus_environment }} passed in
+          {{ now().timestamp() | int - release_drill_started | int }} s. Record:
+          {{ release_drill_record_dir }}/{{ mainbus_environment }}-{{ mainbus_drill }}-{{ release_drill_id }}.yml

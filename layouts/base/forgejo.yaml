@@ -1,0 +1,41 @@
+---
+# Git hosting, CI and the registry (ADR-0006): Forgejo. Needs its Secrets, its
+# database (db is Ready once the Database exists, which needs the role
+# from db-secrets), its volume, its Ingress certificate
+# (forgejo-certificate: the pod mounts its ca.crt, which is also how it trusts
+# authentik), and authentik itself (below).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: forgejo
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: namespaces
+    - name: forgejo-secrets
+    - name: db
+    - name: longhorn
+    - name: forgejo-certificate
+    # >>> Forgejo sign-in through authentik (platform/forgejo/README.md) >>>
+    # Orders the installation only, so the first pod finds authentik. The
+    # login source is registered by the sidecar login-source, which retries
+    # while authentik does not answer, so a pod that restarts while
+    # authentik is down starts all the same (platform/forgejo/README.md, "While authentik is down"; not
+    # run live yet).
+    - name: authentik
+    # <<< Forgejo sign-in <<<
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/forgejo
+  prune: true
+  wait: true
+  # The HelmRelease's own timeout (10m) plus pulling the chart.
+  timeout: 15m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

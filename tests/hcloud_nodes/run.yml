@@ -1,0 +1,90 @@
+---
+# One run of a playbook as bin/mainbus runs it, with the test environment's
+# inventory, against the stub API and the stub ssh, the tokens in the
+# environment only: HCLOUD_TOKEN and, as for mainbus up and mainbus rebuild,
+# MAINBUS_HCLOUD_FAILOVER_TOKEN (the Write token: the stub knows only the
+# project's Write and Read tokens; rebuild.yml's preflight asks Hetzner with
+# it). HCLOUD_ENDPOINT is a decoy that answers nothing: the
+# roles must give every module their own endpoint. run_playbook is
+# 10-hcloud-nodes.yml unless said, a playbook of ansible/playbooks; run_path
+# a playbook elsewhere, from the repository (tests/node_rebuild uses it);
+# run_down lists addresses whose own system
+# does not answer SSH. Sets `run`: rc, the json callback's document, its
+# text, the stub's log of this run, its writes (every request but a GET, as
+# "METHOD /path") and the messages of its failed tasks; and `boots`, every
+# boot the stub saw so far.
+- name: Mark the stub's log before {{ run_name }}
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/log?since=0"
+    return_content: true
+  register: run_mark
+
+- name: Run the playbook, {{ run_name }}
+  ansible.builtin.command:
+    argv: >-
+      {{ [ansible_playbook_python | dirname ~ '/ansible-playbook',
+          '-i', 'ansible/inventory', '-i', env_dir ~ '/inventory',
+          run_path | default('ansible/playbooks/' ~ run_playbook | default('10-hcloud-nodes.yml')),
+          '-e', ({'hcloud_reserve_endpoint': stub.url, 'hcloud_nodes_endpoint': stub.url,
+                  'hcloud_nodes_ssh': repo ~ '/tests/hcloud_nodes/stub_ssh.py',
+                  'hcloud_nodes_ssh_retries': 2, 'hcloud_nodes_ssh_delay': 0,
+                  'hcloud_nodes_state': run_state | default('present')}
+                 | combine(run_extra | default({}))) | to_json] }}
+    chdir: "{{ repo }}"
+  environment:
+    # The code root, as bin/mainbus exports it: a play written to a
+    # temporary directory (tests/node_rebuild/hcloud_run.yml) has no code
+    # root above its playbook_dir.
+    MAINBUS_CODE_DIR: "{{ repo }}"
+    HCLOUD_TOKEN: "{{ write_token }}"
+    MAINBUS_HCLOUD_FAILOVER_TOKEN: "{{ write_token }}"
+    HCLOUD_ENDPOINT: http://127.0.0.1:9/v1
+    ANSIBLE_STDOUT_CALLBACK: ansible.posix.json
+    ANSIBLE_LOCALHOST_WARNING: "False"
+    STUB_CONTROL: "{{ stub.control }}"
+    STUB_SSH_LOG: "{{ nodes_dir }}/ssh/log.jsonl"
+    STUB_SSH_DIR: "{{ nodes_dir }}/ssh"
+    STUB_SSH_NODE_DOWN: "{{ run_down | default([]) | join(' ') }}"
+  register: run_out
+  changed_when: false
+  failed_when: false
+
+- name: Read the stub's log and its boots after {{ run_name }}
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/{{ item }}"
+    return_content: true
+  loop:
+    - log?since={{ run_mark.json.length }}
+    - boots
+  register: run_reads
+
+- name: The result of {{ run_name }}
+  vars:
+    log: "{{ run_reads.results[0].json.log }}"
+  ansible.builtin.set_fact:
+    run:
+      rc: "{{ run_out.rc }}"
+      doc: "{{ run_out.stdout | from_json }}"
+      text: "{{ run_out.stdout ~ run_out.stderr }}"
+      log: "{{ log }}"
+      writes: >-
+        {{ log | rejectattr('method', 'eq', 'GET') | map(attribute='method')
+           | zip(log | rejectattr('method', 'eq', 'GET') | map(attribute='path'))
+           | map('join', ' ') | map('regex_replace', ' /v1', ' ') | list }}
+      changed: "{{ ((run_out.stdout | from_json).stats.localhost | default({})).changed | default(-1) }}"
+      failed: >-
+        {{ (run_out.stdout | from_json).plays | map(attribute='tasks') | flatten
+           | map(attribute='hosts.localhost') | selectattr('failed', 'defined') | selectattr('failed')
+           | map(attribute='msg', default='(no msg: no_log)') | list }}
+    boots: "{{ run_reads.results[1].json.boots }}"
+
+# Nor the rescue system's root password: Hetzner answers every
+# enable_rescue with one (the stub too), and the server module returns it.
+- name: No token and no root password in the output of {{ run_name }}
+  ansible.builtin.assert:
+    that:
+      - write_token not in run.text
+      - read_token not in run.text
+      - run.text is not search('"root_password":\s*"')
+    fail_msg: a token or the rescue system's root password is in the output of {{ run_name }}
+    quiet: true

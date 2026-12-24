@@ -1,0 +1,75 @@
+---
+# Offline checks of libvirt_pool's ownership check (vars/main.yml,
+# libvirt_pool_foreign): a pool is this environment's when its directory is
+# the one environment.yml names, or when it does not exist; any other
+# directory is refused, for the nodes' pool and the backup store's. Fixtures
+# shaped like the registered virsh pool-dumpxml output in, the judgement
+# out. Run by `mainbus test` with the libvirt sample's inventory; needs no libvirt.
+- name: Pool ownership
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/libvirt_pool/defaults/main.yml
+    - ../../ansible/roles/libvirt_pool/vars/main.yml
+  vars:
+    xml: >-
+      <pool type='dir'>
+        <name>{{ libvirt_pool_check.name }}</name>
+        <target>
+          <path>PATH</path>
+          <permissions><mode>0711</mode></permissions>
+        </target>
+      </pool>
+  tasks:
+    - name: Its own directory passes, with or without a trailing slash
+      ansible.builtin.assert:
+        that:
+          - libvirt_pool_foreign == ''
+        fail_msg: "{{ libvirt_pool_foreign }}"
+        quiet: true
+      loop: ["{{ mainbus_pool.path }}", "{{ mainbus_pool.path }}/"]
+      vars:
+        libvirt_pool_existing: {rc: 0, stdout: "{{ xml | replace('PATH', item) }}"}
+
+    - name: A pool that does not exist passes
+      ansible.builtin.assert:
+        that:
+          - libvirt_pool_foreign == ''
+        quiet: true
+      vars:
+        libvirt_pool_existing: {rc: 1, stdout: "", stderr: "error: Storage pool not found"}
+
+    - name: Another directory is refused, naming both and the key
+      ansible.builtin.assert:
+        that:
+          - libvirt_pool_foreign is search('is the directory /var/lib/libvirt/images/elsewhere, not '
+                                           ~ (mainbus_pool.path | regex_escape))
+          - libvirt_pool_foreign is search('libvirt\.pool\.path in ')
+          - libvirt_pool_foreign is search('Nothing was changed')
+        fail_msg: "{{ libvirt_pool_foreign }}"
+        quiet: true
+      vars:
+        libvirt_pool_existing: {rc: 0, stdout: "{{ xml | replace('PATH', '/var/lib/libvirt/images/elsewhere') }}"}
+
+    # As backup_store_vm passes it: its pool, its key.
+    - name: The backup store's pool passes at its own path
+      ansible.builtin.assert:
+        that:
+          - libvirt_pool_foreign == ''
+        fail_msg: "{{ libvirt_pool_foreign }}"
+        quiet: true
+      vars:
+        libvirt_pool_check: "{{ mainbus_backup_store_vm.pool }}"
+        libvirt_pool_check_key: libvirt.backup_store.pool
+        libvirt_pool_existing: {rc: 0, stdout: "{{ xml | replace('PATH', mainbus_backup_store_vm.pool.path) }}"}
+
+    - name: The backup store's pool at the nodes' path is refused, naming its key
+      ansible.builtin.assert:
+        that:
+          - libvirt_pool_foreign is search('libvirt\.backup_store\.pool\.path in ')
+        fail_msg: "{{ libvirt_pool_foreign }}"
+        quiet: true
+      vars:
+        libvirt_pool_check: "{{ mainbus_backup_store_vm.pool }}"
+        libvirt_pool_check_key: libvirt.backup_store.pool
+        libvirt_pool_existing: {rc: 0, stdout: "{{ xml | replace('PATH', mainbus_pool.path) }}"}

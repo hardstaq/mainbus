@@ -1,0 +1,102 @@
+---
+# The node OS image, downloaded once into a user cache, checksum-verified
+# against the release file, then uploaded into the pool through libvirt (the
+# pool directory belongs to root; the libvirt API does the writing). A volume
+# already in the pool is kept only if its sha256 is the release's, and every
+# upload is hashed again.
+
+- name: Create the image cache
+  ansible.builtin.file:
+    path: "{{ mainbus_image_cache }}"
+    state: directory
+    mode: "0755"
+
+- name: Download {{ release.nodes.os.image }}
+  ansible.builtin.get_url:
+    url: "{{ release.nodes.os.url }}"
+    dest: "{{ mainbus_image_cache }}/{{ release.nodes.os.image }}"
+    checksum: "sha256:{{ release.nodes.os.sha256 }}"
+    mode: "0644"
+    timeout: "{{ base_image_download_timeout }}"
+
+- name: Read the image size
+  ansible.builtin.stat:
+    path: "{{ mainbus_image_cache }}/{{ release.nodes.os.image }}"
+  register: base_image_size
+
+- name: Check whether the base volume is already in the pool
+  ansible.builtin.command:
+    cmd: >-
+      virsh --connect {{ mainbus_libvirt_uri }}
+      vol-info --pool {{ mainbus_pool.name }} {{ mainbus_base_volume }}
+  register: base_image_present
+  changed_when: false
+  failed_when: false
+
+# An interrupted vol-upload leaves the volume with partial content, so its
+# content is hashed (streamed, files/volume-sha256.sh) and judged:
+# base_image_action in vars/main.yml.
+- name: Hash the base volume
+  ansible.builtin.script:
+    cmd: >-
+      volume-sha256.sh {{ mainbus_libvirt_uri }} {{ mainbus_pool.name }} {{ mainbus_base_volume }}
+  when: base_image_present.rc == 0
+  register: base_image_volume_hash
+  changed_when: false
+
+- name: List the volumes in the pool
+  ansible.builtin.command:
+    cmd: virsh --connect {{ mainbus_libvirt_uri }} vol-list --pool {{ mainbus_pool.name }}
+  register: base_image_pool_volumes
+  changed_when: false
+
+# The set_fact freezes the lazy judgement base_image_action of vars/main.yml before the next tasks delete or upload
+# the volume, which would change what it reads.
+- name: Decide what to do with the base volume
+  ansible.builtin.set_fact:
+    base_image_action: "{{ base_image_action }}"
+
+- name: Stop if node disks are built on another image
+  ansible.builtin.fail:
+    msg: "{{ base_image_stop_msg }}"
+  when: base_image_action == 'stop'
+
+- name: Delete the base volume that is not the release image
+  ansible.builtin.command:
+    cmd: >-
+      virsh --connect {{ mainbus_libvirt_uri }}
+      vol-delete --pool {{ mainbus_pool.name }} {{ mainbus_base_volume }}
+  when: base_image_action == 'replace'
+  changed_when: true
+
+- name: Upload the base image into the pool
+  when: base_image_action in ['upload', 'replace']
+  block:
+    - name: Create the base volume
+      ansible.builtin.command:
+        cmd: >-
+          virsh --connect {{ mainbus_libvirt_uri }}
+          vol-create-as {{ mainbus_pool.name }} {{ mainbus_base_volume }}
+          {{ base_image_size.stat.size }} --format qcow2
+      changed_when: true
+
+    - name: Upload the image content
+      ansible.builtin.command:
+        cmd: >-
+          virsh --connect {{ mainbus_libvirt_uri }}
+          vol-upload --pool {{ mainbus_pool.name }} {{ mainbus_base_volume }}
+          {{ mainbus_image_cache }}/{{ release.nodes.os.image }}
+      changed_when: true
+
+    - name: Hash the uploaded base volume
+      ansible.builtin.script:
+        cmd: >-
+          volume-sha256.sh {{ mainbus_libvirt_uri }} {{ mainbus_pool.name }} {{ mainbus_base_volume }}
+      register: base_image_uploaded_hash
+      changed_when: false
+
+    - name: Check that the pool holds the release image
+      ansible.builtin.assert:
+        that: base_image_upload_problems | length == 0
+        fail_msg: "{{ base_image_upload_problems | join('; ') }}"
+        quiet: true

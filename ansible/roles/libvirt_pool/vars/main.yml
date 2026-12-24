@@ -1,0 +1,18 @@
+---
+# Judgements on what tasks/owner.yml reads with virsh; tests/libvirt_pool
+# checks them on fixtures. A libvirt pool carries no metadata of its own:
+# its directory says whose it is, and no two environments on one libvirt
+# share one (mainbus test and the preflight, mainbus_env_cross_problems).
+libvirt_pool_path: >-
+  {{ (libvirt_pool_existing.stdout | default('') | regex_search('<target>\s*<path>([^<]*)</path>', '\1')
+      or ['']) | first }}
+# Why the pool is not this environment's, '' when it is or does not exist.
+libvirt_pool_foreign: >-
+  {{ '' if libvirt_pool_existing.rc | default(1) != 0
+           or libvirt_pool_path | regex_replace('/+$', '') == libvirt_pool_check.path | regex_replace('/+$', '')
+     else 'The libvirt storage pool ' ~ libvirt_pool_check.name ~ ' at ' ~ mainbus_libvirt_uri ~ ' is the directory '
+          ~ (libvirt_pool_path or 'of no path') ~ ', not ' ~ libvirt_pool_check.path ~ ' (' ~ libvirt_pool_check_key
+          ~ '.path in ' ~ mainbus_env_file ~ '): a pool is known by its directory, so it is not '
+          ~ mainbus_environment ~ "'s. " ~ mainbus_environment ~ ' does not define, start or remove it, nor'
+          ~ ' delete volumes in it: give it a pool of its own (' ~ libvirt_pool_check_key ~ '.name and .path).'
+          ~ ' Nothing was changed.' }}

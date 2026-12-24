@@ -1,0 +1,106 @@
+---
+# One case of stub_run.yml.
+- name: Reset the secrets directory ({{ case.name }})
+  ansible.builtin.file:
+    path: "{{ mainbus_secrets_dir }}"
+    state: absent
+
+- name: Create the secrets directory ({{ case.name }})
+  ansible.builtin.file:
+    path: "{{ mainbus_secrets_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Write the files this case has ({{ case.name }})
+  ansible.builtin.copy:
+    dest: "{{ mainbus_secrets_dir }}/{{ item }}"
+    content: "stub\n"
+    mode: "0600"
+  loop: >-
+    {{ (['id_ed25519'] if case.key else []) + (['rke2-token'] if case.token else [])
+       + (['mainbus-ca.key.age'] if case.ca | default('key') == 'key' else []) }}
+
+# The root CA's certificate (ca: lost, the root's, its key gone; ca: legacy,
+# the copy of the old in-cluster CA, which has no marker OU). A throwaway
+# pair; only the certificate's subject matters.
+- name: Write the CA certificate this case has ({{ case.name }})
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - req
+      - -x509
+      - -newkey
+      - ec
+      - -pkeyopt
+      - ec_paramgen_curve:P-256
+      - -nodes
+      - -days
+      - "1"
+      - -subj
+      - "{{ '/O=MainBus/CN=MainBus test root CA' if case.ca == 'legacy'
+            else '/O=MainBus/OU=Root CA outside the cluster/CN=MainBus test root CA' }}"
+      - -keyout
+      - "{{ stub_dir }}/throwaway.key"
+      - -out
+      - "{{ mainbus_secrets_dir }}/mainbus-ca.crt"
+  changed_when: true
+  when: case.ca | default('key') in ['lost', 'legacy']
+
+- name: Forget the throwaway key ({{ case.name }})
+  ansible.builtin.file:
+    path: "{{ stub_dir }}/throwaway.key"
+    state: absent
+
+- name: Write the domains the stub virsh lists ({{ case.name }})
+  ansible.builtin.copy:
+    dest: "{{ stub_dir }}/{{ item.key }}"
+    content: "{{ item.value }}"
+    mode: "0644"
+  loop: "{{ {'domains': case.domains, 'domain.xml': case.xml | default('')} | dict2items }}"
+
+# A node that answers on its SSH port: a socket on a free local port, open
+# for as long as this case needs.
+- name: Listen like a node's sshd ({{ case.name }})
+  ansible.builtin.command:
+    cmd: >-
+      python3 -I -c "import socket, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen();
+      open('{{ stub_dir }}/port', 'w').write(str(s.getsockname()[1])); time.sleep(30)"
+  async: 40
+  poll: 0
+  changed_when: false
+  when: case.listen | default(false)
+
+- name: Wait for the port ({{ case.name }})
+  ansible.builtin.wait_for:
+    path: "{{ stub_dir }}/port"
+    timeout: 10
+  when: case.listen | default(false)
+
+- name: Run tasks/records.yml ({{ case.name }})
+  ansible.builtin.include_role:
+    name: env_secrets
+    tasks_from: records
+  vars:
+    env_secrets_allow_new_ssh_key: "{{ case.allow_new_key | default(false) }}"
+    env_secrets_allow_new_ca: "{{ case.allow_new_ca | default(false) }}"
+    env_secrets_node_addresses: "{{ ['127.0.0.1'] if case.listen | default(false) else [] }}"
+    env_secrets_ssh_port: "{{ lookup('ansible.builtin.file',
+                           stub_dir ~ '/port') if case.listen | default(false) else 22 }}"
+
+- name: Keep the judgement ({{ case.name }})
+  ansible.builtin.set_fact:
+    records_result: "{{ env_secrets_records_problem }}"
+
+- name: Refused only when it must be, saying what and where to look ({{ case.name }})
+  ansible.builtin.assert:
+    that: >-
+      (case.refused == '' and records_result == '')
+      or (case.refused != '' and records_result is search(case.refused)
+          and records_result is search('operator-records.html'))
+    fail_msg: "{{ case.name }}: '{{ records_result }}'"
+    quiet: true
+
+- name: Forget the port ({{ case.name }})
+  ansible.builtin.file:
+    path: "{{ stub_dir }}/port"
+    state: absent

@@ -1,0 +1,129 @@
+---
+# Sets the system settings the repository owns (the tenant settings up to
+# authentik 2026.8, hence the names), through authentik's API
+# (tenant_settings.py, idempotent; ../README.md, "Tenant settings"):
+# - the footer links of authentik's flow pages, the login page included: the
+#   support links of ADR-0025, the support repository in Forgejo and the
+#   fallback mail, for people without an account;
+# - impersonation off (ADR-0024: no customer admin, and no operator, acts as
+#   another user);
+# - the base URL, authentik's own address (https://${authentik_host}): while it is
+#   empty the admin interface warns "The base URL has not been configured".
+#
+# A Job and not a blueprint: all three are system settings, and authentik
+# refuses them in blueprints (internally managed: Tenant up to 2026.8,
+# SystemSettings since 2026.11). Since 2026.11 the base URL is required:
+# authentik does not start without one, so the HelmRelease's
+# AUTHENTIK_WEB__BASE_URL seeds it and this Job only sets it back.
+#
+# When it runs: once, and again whenever its template changes: the script
+# reaches it through a ConfigMap whose name carries a hash of its content
+# (kustomization.yaml), and the links are in the template itself. A Job's
+# template is immutable; with force, Flux deletes the Job and creates it
+# again, and the new Job runs. Unchanged content leaves the finished Job in
+# place. No ttlSecondsAfterFinished: Flux would re-create a collected Job at
+# every reconcile. To run it by hand (after an edit in the admin interface
+# that Git should revert): delete the Job; Flux re-creates it at the next
+# reconcile.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: authentik-tenant-settings
+  annotations:
+    kustomize.toolkit.fluxcd.io/force: enabled
+spec:
+  # The script waits up to 10 minutes for authentik itself; retries cover a
+  # restart in the middle of a run. Ends before the Flux Kustomization's
+  # timeout (clusters/<env>/authentik-support.yaml).
+  backoffLimit: 2
+  activeDeadlineSeconds: 840
+  template:
+    spec:
+      restartPolicy: Never
+      # It talks to authentik only, never to the Kubernetes API.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The image's user (USER 1000). fsGroup lets it read the token file
+      # (mode 0440 below).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: links
+          # authentik's own image, the HelmRelease's (releases/<version>.yaml,
+          # identity.authentik.image): Python, no extra image to pin. It has no
+          # curl. mainbus test checks it.
+          # yamllint disable-line rule:line-length
+          image: ghcr.io/goauthentik/server:2026.11.0@sha256:2621c13c611ef730d1c8bbc807bd4d7e2e786738347352f1c9cc05dcbd005398
+          # -I: isolated mode, standard library only, nothing from the
+          # environment or the working directory.
+          command: [python3, -I, /etc/support/script/tenant_settings.py]
+          env:
+            # The chart's Service in this namespace, without TLS: nothing
+            # leaves the namespace.
+            - name: AUTHENTIK_URL
+              value: http://authentik-server
+            - name: TOKEN_FILE
+              value: /run/secrets/authentik/token
+            # The whole list, in order: what authentik shows under every flow.
+            # The first is Forgejo's support repository (its ROOT_URL, the
+            # organisation and repository of ../../forgejo/support) by
+            # Forgejo's start of the single sign-on, because the repository
+            # is not public and Forgejo answers 404 to a person who is not
+            # signed in to it; the path after redirect_to is the repository,
+            # percent-encoded, and MainBus is the login source's name
+            # (SOURCE_NAME of ../../forgejo/helmrelease.yaml, never renamed).
+            # The second is the fallback mail (environment.yml
+            # support.email), for someone without an account or when Forgejo
+            # is down. mainbus test checks both.
+            - name: FOOTER_LINKS
+              value: >-
+                [{"name": "Support: open a ticket in Forgejo",
+                "href": "https://${forgejo_host}/user/oauth2/MainBus?redirect_to=%2Fmainbus-support%2Fsupport"},
+                {"name": "No account, or Forgejo down: ${support_email}",
+                "href": "mailto:${support_email}"}]
+            # authentik's own address, its Ingress host (../helmrelease.yaml),
+            # without a trailing slash (authentik stores it without one).
+            # The same value as the HelmRelease's authentik.web.base_url,
+            # which only seeds an empty setting; this sets it back after a
+            # change by hand. mainbus test checks both.
+            - name: BASE_URL
+              value: https://${authentik_host}
+          volumeMounts:
+            - name: script
+              mountPath: /etc/support/script
+              readOnly: true
+            - name: token
+              mountPath: /run/secrets/authentik
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: ${sizing_authentik_links_requests_cpu:=10m}
+              memory: ${sizing_authentik_links_requests_memory:=32Mi}
+            limits:
+              memory: ${sizing_authentik_links_limits_memory:=64Mi}
+      volumes:
+        - name: script
+          configMap:
+            name: authentik-support-script
+        # The token of its own service account mainbus-tenant-settings
+        # (../blueprints/tenant-settings.yaml: system settings only), from
+        # the generated Secret authentik-tenant-settings, whose key the
+        # worker gives that token. Never akadmin's bootstrap token
+        # (ADR-0024).
+        - name: token
+          secret:
+            secretName: authentik-tenant-settings
+            defaultMode: 288  # 0440
+            items:
+              - key: token
+                path: token

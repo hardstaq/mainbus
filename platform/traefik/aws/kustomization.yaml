@@ -1,0 +1,17 @@
+---
+# Traefik on AWS (ADR-0046, "Ingress and the API"): the hcloud Component,
+# shared, not copied. The Network Load Balancer sends 80 and 443 with PROXY
+# protocol v2 to Traefik's host ports from its own subnet
+# (aws.network.loadbalancer), with client IP preservation off, so Traefik
+# sees an NLB private address as the peer, as it sees the Hetzner Load
+# Balancer's: the chart's Service a ClusterIP, PROXY protocol and forwarded
+# headers trusted from ${ingress_trusted_ips} alone, which on aws is the
+# load balancer subnet's CIDR (the NLB's address in it is AWS's choice) and
+# never the nodes' subnet. Nothing in ../hcloud names Hetzner but its
+# comments, so one Component serves both providers; a difference later
+# (a value for AWS alone) is a patch here, after ../hcloud's.
+# Selected by `components: [aws]` in layouts/aws/traefik.yaml.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+components:
+  - ../hcloud

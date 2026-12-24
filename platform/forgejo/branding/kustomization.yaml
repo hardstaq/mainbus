@@ -1,0 +1,29 @@
+---
+# Forgejo's logo and icons (README.md here), as the ConfigMap forgejo-branding,
+# mounted as a directory at /data/gitea/public/assets/img by the HelmRelease
+# (extraVolumes, extraContainerVolumeMounts; the platform/forgejo README.md,
+# "Branding"). The name is fixed: the HelmRelease's values cannot follow a
+# generated hash, and the pod's restart on a change is the annotation
+# mainbus.hardstaq.com/branding (the digest of these files, checked by
+# mainbus test).
+#
+# The PNGs reach the ConfigMap as binaryData, the SVGs as data. Flux must not
+# substitute it: no variable of the environment belongs in an image.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+configMapGenerator:
+  - name: forgejo-branding
+    namespace: mainbus-forgejo
+    files:
+      - apple-touch-icon.png
+      - favicon.png
+      - favicon.svg
+      - logo.png
+      - logo.svg
+    options:
+      disableNameSuffixHash: true
+      labels:
+        app.kubernetes.io/name: forgejo
+        app.kubernetes.io/part-of: forgejo
+      annotations:
+        kustomize.toolkit.fluxcd.io/substitute: disabled

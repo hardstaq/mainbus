@@ -1,0 +1,10 @@
+---
+# The backup store VM (ADR-0031), reached like the nodes: the
+# environment's own key and known_hosts file (group_vars/mainbus_nodes.yml),
+# and no ssh_config of the workstation (-F /dev/null, as there).
+ansible_ssh_private_key_file: "{{ mainbus_ssh_key }}"
+ansible_ssh_common_args: >-
+  -F /dev/null
+  -o UserKnownHostsFile={{ mainbus_known_hosts }}
+  -o StrictHostKeyChecking=accept-new
+  -o IdentitiesOnly=yes

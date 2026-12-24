@@ -1,0 +1,21 @@
+---
+# SELinux: under /etc the directory gets etc_t, which the API server's
+# domain (rke2_service_t) may read but not watch, so it logs "watching
+# authentication config file: permission denied" every minute and never
+# reloads a changed file. RKE2's own files the API server watches carry
+# container_var_lib_t; give this directory the same type. Checked and set on
+# every run, so a relabel of the node cannot leave it wrong for long. Used by
+# tasks/main.yml and tasks/first_start.yml.
+- name: Read the SELinux type of the authentication configuration
+  ansible.builtin.command:
+    cmd: stat -c '%C' {{ cluster_access_host_dir }} {{ cluster_access_host_dir }}/{{ cluster_access_config_name }}
+  register: cluster_access_selinux
+  changed_when: false
+
+- name: Let the API server watch the authentication configuration
+  ansible.builtin.command:
+    cmd: chcon -R -t {{ cluster_access_selinux_type }} {{ cluster_access_host_dir }}
+  when: >-
+    cluster_access_selinux.stdout_lines
+    | reject('search', ':' ~ cluster_access_selinux_type ~ ':') | list | length > 0
+  changed_when: true

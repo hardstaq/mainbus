@@ -1,0 +1,11 @@
+---
+# Monitoring scrapes the Flux Operator (https://docs.hardstaq.com/mainbus/alerts.html, MainBusFluxNotReady and
+# MainBusFluxSuspended). Flux itself is installed by Ansible
+# (ansible/roles/flux), not from platform/; this directory holds only what
+# monitoring needs, applied by the Flux Kustomization flux-monitoring after
+# monitoring-metrics has installed the ServiceMonitor CRD.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - servicemonitor.yaml
+  - networkpolicy.yaml

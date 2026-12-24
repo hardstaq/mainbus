@@ -1,0 +1,183 @@
+---
+# Create or converge, in dependency order: the Network before its subnets
+# and the Load Balancer's attachment, the Load Balancer's network before its
+# targets (use_private_ip needs it). Delete protection on everything that
+# has it (Network, Primary IPs, the Floating IP, the Load Balancer); Hetzner
+# offers none for Firewalls, placement groups and SSH keys. In check mode a
+# task whose parent does not exist yet is skipped: its parent's task already
+# reports the change.
+- name: The Network
+  hetzner.hcloud.network:
+    name: "{{ hcloud_reserve_names.network }}"
+    ip_range: "{{ hcloud_reserve_net.cidr }}"
+    labels: "{{ hcloud_reserve_labels }}"
+    delete_protection: true
+
+- name: Its two cloud subnets, the nodes' and the Load Balancer's
+  hetzner.hcloud.subnetwork:
+    network: "{{ hcloud_reserve_names.network }}"
+    network_zone: "{{ hcloud_reserve_zone }}"
+    type: cloud
+    ip_range: "{{ item }}"
+  loop:
+    - "{{ hcloud_reserve_net.nodes }}"
+    - "{{ hcloud_reserve_net.loadbalancer }}"
+  when: not ansible_check_mode or hcloud_reserve_found.network is not none
+
+- name: The nodes' Firewall
+  hetzner.hcloud.firewall:
+    name: "{{ hcloud_reserve_names.firewall }}"
+    labels: "{{ hcloud_reserve_labels }}"
+    rules: "{{ hcloud_reserve_firewall_rules }}"
+
+- name: The placement group, spread
+  hetzner.hcloud.placement_group:
+    name: "{{ hcloud_reserve_names.placement_group }}"
+    type: spread
+    labels: "{{ hcloud_reserve_labels }}"
+
+- name: The environment's SSH key in the project
+  hetzner.hcloud.ssh_key:
+    name: "{{ hcloud_reserve_names.ssh_key }}"
+    public_key: "{{ hcloud_reserve_public_key }}"
+    labels: "{{ hcloud_reserve_labels }}"
+  when: hcloud_reserve_public_key | length > 0
+
+# auto_delete false: the address outlives its server, so mainbus down keeps it
+# (ADR-0038, "What the make targets mean on hcloud"). No server here:
+# mainbus up (roles/hcloud_nodes) assigns each to its node's server while it
+# is off.
+- name: Each node's Primary IPv4
+  hetzner.hcloud.primary_ip:
+    name: "{{ item }}"
+    type: ipv4
+    location: "{{ hcloud_reserve_location }}"
+    auto_delete: false
+    labels: "{{ hcloud_reserve_labels | combine({'mainbus/node': item}) }}"
+    delete_protection: true
+  loop: "{{ hcloud_reserve_nodes }}"
+  register: hcloud_reserve_primary_ips
+
+# keepalived on the servers moves it (ADR-0038). When it is assigned, the
+# module is given its holder, since without a server it would unassign it;
+# home_location only for a new or unassigned one (the two exclude each
+# other).
+- name: The VPN Floating IP
+  hetzner.hcloud.floating_ip:
+    name: "{{ hcloud_reserve_names.floating_ip }}"
+    type: ipv4
+    home_location: "{{ omit if held else hcloud_reserve_location }}"
+    server: "{{ hcloud_reserve_found.floating_ip.server if held else omit }}"
+    force: false
+    labels: "{{ hcloud_reserve_labels }}"
+    delete_protection: true
+  vars:
+    held: "{{ (hcloud_reserve_found.floating_ip.server | default(none)) is not none }}"
+  register: hcloud_reserve_floating_ip
+
+# A changed hcloud.loadbalancer_type changes an existing Load Balancer's
+# type (the module calls Hetzner's change_type action).
+- name: The Load Balancer, with its own IPv4
+  hetzner.hcloud.load_balancer:
+    name: "{{ hcloud_reserve_names.load_balancer }}"
+    load_balancer_type: "{{ hcloud_reserve_lb_type }}"
+    location: "{{ hcloud_reserve_location }}"
+    algorithm: round_robin
+    labels: "{{ hcloud_reserve_labels }}"
+    delete_protection: true
+  register: hcloud_reserve_load_balancer
+
+- name: The Load Balancer on the Network, at its fixed address
+  hetzner.hcloud.load_balancer_network:
+    load_balancer: "{{ hcloud_reserve_names.load_balancer }}"
+    network: "{{ hcloud_reserve_names.network }}"
+    ip: "{{ hcloud_reserve_net.loadbalancer_ip }}"
+  register: hcloud_reserve_lb_network
+  when: >-
+    not ansible_check_mode
+    or (hcloud_reserve_found.load_balancer is not none and hcloud_reserve_found.network is not none)
+
+# Traefik trusts PROXY protocol and forwarded headers from this one address
+# (ingress_trusted_ips), so an attachment at another one is refused, not
+# kept: the module never moves an attached Load Balancer.
+- name: Stop when the Load Balancer holds another private address
+  ansible.builtin.assert:
+    that: hcloud_reserve_lb_network.hcloud_load_balancer_network.ip == hcloud_reserve_net.loadbalancer_ip
+    fail_msg: >-
+      {{ hcloud_reserve_names.load_balancer }} is attached to {{ hcloud_reserve_names.network }} at
+      {{ hcloud_reserve_lb_network.hcloud_load_balancer_network.ip }}, not hcloud.network.loadbalancer_ip
+      {{ hcloud_reserve_net.loadbalancer_ip }}, the only address Traefik trusts. Detach it in the console,
+      then run mainbus reserve again.
+    quiet: true
+  when: hcloud_reserve_lb_network.hcloud_load_balancer_network.ip is defined
+
+- name: The Load Balancer's services
+  hetzner.hcloud.load_balancer_service:
+    load_balancer: "{{ hcloud_reserve_names.load_balancer }}"
+    protocol: tcp
+    listen_port: "{{ item.listen_port }}"
+    destination_port: "{{ item.destination_port }}"
+    proxyprotocol: "{{ item.proxyprotocol }}"
+    health_check: "{{ item.health_check }}"
+  loop: "{{ hcloud_reserve_services }}"
+  loop_control:
+    label: "{{ item.listen_port }} to {{ item.destination_port }}"
+  when: not ansible_check_mode or hcloud_reserve_found.load_balancer is not none
+
+# Converge, not only add: a service the list no longer has is deleted, so
+# a Load Balancer reserved by an older version loses its Git over SSH
+# service on 22 (and its health check) on the next mainbus reserve, and mainbus
+# drift reports it until then. From what the lookup found before this run
+# (guard.yml): a new Load Balancer has nothing to delete.
+- name: Delete the Load Balancer's services that are no longer declared
+  hetzner.hcloud.load_balancer_service:
+    load_balancer: "{{ hcloud_reserve_names.load_balancer }}"
+    listen_port: "{{ item }}"
+    state: absent
+  loop: >-
+    {{ (hcloud_reserve_found.load_balancer.services | default([], true)) | map(attribute='listen_port')
+       | difference(hcloud_reserve_services | map(attribute='listen_port')) | list }}
+  when: hcloud_reserve_found.load_balancer is not none
+
+- name: The Load Balancer's targets, the servers by label over the private Network
+  hetzner.hcloud.load_balancer_target:
+    load_balancer: "{{ hcloud_reserve_names.load_balancer }}"
+    type: label_selector
+    label_selector: "{{ hcloud_reserve_target_selector }}"
+    use_private_ip: true
+  register: hcloud_reserve_lb_target
+  when: not ansible_check_mode or hcloud_reserve_found.load_balancer is not none
+
+# The module finds the target by its selector and never changes it: one
+# remade without use_private_ip would send every service to the servers'
+# public addresses, where the Cloud Firewall drops 80, 443 and 6443.
+- name: Stop when the target goes over the public addresses
+  ansible.builtin.assert:
+    that: hcloud_reserve_lb_target.hcloud_load_balancer_target.use_private_ip
+    fail_msg: >-
+      {{ hcloud_reserve_names.load_balancer }}'s target {{ hcloud_reserve_target_selector }} is without
+      use_private_ip, so its services go to the servers' public addresses, which the Cloud Firewall closes.
+      Delete that target in the console, then run mainbus reserve again.
+    quiet: true
+  when: hcloud_reserve_lb_target.hcloud_load_balancer_target.use_private_ip is defined
+
+- name: The addresses provider.yml records
+  ansible.builtin.set_fact:
+    hcloud_reserve_addresses:
+      loadbalancer: "{{ hcloud_reserve_load_balancer.hcloud_load_balancer.ipv4_address | default('') }}"
+      vpn: "{{ hcloud_reserve_floating_ip.hcloud_floating_ip.ip | default('') }}"
+      nodes: >-
+        {{ dict(hcloud_reserve_primary_ips.results | map(attribute='item')
+                | zip(hcloud_reserve_primary_ips.results
+                      | map(attribute='hcloud_primary_ip.ip', default=''))) }}
+
+# Committed, never edited; mainbus up refuses when Hetzner and it disagree.
+# In check mode it is compared, never written.
+- name: Write provider.yml
+  ansible.builtin.template:
+    src: provider.yml.j2
+    dest: "{{ hcloud_reserve_provider_file }}"
+    mode: "0644"
+  when: >-
+    hcloud_reserve_addresses.loadbalancer | length > 0 and hcloud_reserve_addresses.vpn | length > 0
+    and hcloud_reserve_addresses.nodes.values() | select('eq', '') | list | length == 0

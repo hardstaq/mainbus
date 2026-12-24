@@ -1,0 +1,453 @@
+---
+# Offline checks of the judgement of the nodes on Hetzner Cloud
+# (roles/hcloud_nodes, vars/main.yml, hcloud_nodes_plan; the filter
+# ansible/filter_plugins/mainbus_hcloud_nodes.py): fixtures shaped like the
+# hetzner.hcloud *_info results in, each node's action and the refusals out.
+# Run by mainbus test with examples/environments/hcloud-sample's inventory; no API.
+- name: The nodes' judgement
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/hcloud_nodes/defaults/main.yml
+    - ../../ansible/roles/hcloud_nodes/vars/main.yml
+  vars:
+    env: hcloud-sample
+    nodes: [mainbus-node-1, mainbus-node-2, mainbus-node-3]
+    labels: {mainbus/env: hcloud-sample}
+    reserve:
+      network: {name: mainbus-hcloud-sample, labels: "{{ labels }}"}
+      firewall: {name: mainbus-hcloud-sample-nodes, labels: "{{ labels }}"}
+      placement_group: {name: mainbus-hcloud-sample, labels: "{{ labels }}"}
+      ssh_key: {name: mainbus-hcloud-sample, labels: "{{ labels }}"}
+    # mainbus reserve's Primary IPs, at provider.yml's addresses, unassigned.
+    free_ips:
+      mainbus-node-1: {id: 11, name: mainbus-node-1, ip: 203.0.113.11, assignee_id: null, labels: "{{ labels }}"}
+      mainbus-node-2: {id: 12, name: mainbus-node-2, ip: 203.0.113.12, assignee_id: null, labels: "{{ labels }}"}
+      mainbus-node-3: {id: 13, name: mainbus-node-3, ip: 203.0.113.13, assignee_id: null, labels: "{{ labels }}"}
+    # The same, each on the server of its node (ids 101 to 103).
+    held_ips:
+      mainbus-node-1: "{{ free_ips['mainbus-node-1'] | combine({'assignee_id': 101}) }}"
+      mainbus-node-2: "{{ free_ips['mainbus-node-2'] | combine({'assignee_id': 102}) }}"
+      mainbus-node-3: "{{ free_ips['mainbus-node-3'] | combine({'assignee_id': 103}) }}"
+    running: {server_type: cpx42, status: running, labels: "{{ labels }}"}
+    all_running:
+      mainbus-node-1: "{{ running | combine({'id': 101, 'name': 'mainbus-node-1'}) }}"
+      mainbus-node-2: "{{ running | combine({'id': 102, 'name': 'mainbus-node-2'}) }}"
+      mainbus-node-3: "{{ running | combine({'id': 103, 'name': 'mainbus-node-3'}) }}"
+    os: "{{ hcloud_nodes_os_id }}"
+    snapshot: {id: 500, type: snapshot, status: available, architecture: x86,
+               labels: {mainbus/env: hcloud-sample, mainbus/os: "{{ hcloud_nodes_os_id }}", mainbus/arch: x86,
+                        mainbus/disk-size: "20"}}
+    cpx42: {name: cpx42, architecture: x86, disk: 320, locations: [{name: nbg1, available: true}]}
+    none_found: {mainbus-node-1: null, mainbus-node-2: null, mainbus-node-3: null}
+    no_volumes: >-
+      {{ dict(nodes | product(['data', 'images', 'seed']) | map('join', '-') | zip([none] * 9)) }}
+    empty:
+      servers: "{{ none_found }}"
+      volumes: "{{ no_volumes }}"
+      reserve: "{{ reserve }}"
+      primary_ips: "{{ free_ips }}"
+      snapshots: ["{{ snapshot }}"]
+      server_type: "{{ cpx42 }}"
+    # The same, with what only mainbus up's preflight reads, at provider.yml's
+    # addresses.
+    up_found: >-
+      {{ empty | combine({'floating_ip': {'id': 31, 'name': 'mainbus-hcloud-sample-vpn', 'ip': '203.0.113.20',
+                                          'labels': labels},
+                          'load_balancer': {'id': 41, 'name': 'mainbus-hcloud-sample-ingress',
+                                            'ipv4_address': '203.0.113.10', 'labels': labels}}) }}
+  tasks:
+    - name: The fixtures are the sample's
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_env == env and hcloud_nodes_nodes == nodes and hcloud_nodes_server_type == 'cpx42'
+          - hostvars['mainbus-node-1'].ansible_host == '203.0.113.11'
+          - os is match('openSUSE-Leap-Micro')
+        quiet: true
+
+    - name: An empty project, mainbus reserve and mainbus node-image done, creates every node
+      vars:
+        hcloud_nodes_found: "{{ empty }}"
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals == []
+          - hcloud_nodes_plan.actions == dict(nodes | zip(['create'] * 3))
+          - hcloud_nodes_plan.snapshot.id == 500
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: The newest snapshot of the OS for the type's architecture is taken
+      vars:
+        hcloud_nodes_found: >-
+          {{ empty | combine({'snapshots': [snapshot, snapshot | combine({'id': 700}),
+             snapshot | combine({'id': 900, 'architecture': 'arm'}),
+             snapshot | combine({'id': 950, 'labels': {'mainbus/os': 'another-os', 'mainbus/disk-size': '20'}})]}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals == []
+          - hcloud_nodes_plan.snapshot.id == 700
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: Running servers are kept, a pending one resumed, a missing one created
+      vars:
+        hcloud_nodes_found: >-
+          {{ empty | combine({'primary_ips': held_ips | combine({'mainbus-node-3': free_ips['mainbus-node-3']}),
+             'servers': {'mainbus-node-1': all_running['mainbus-node-1'] | combine({'private_networks_info':
+                                             [{'name': 'mainbus-hcloud-sample', 'ip': '10.0.1.11'}]}),
+                         'mainbus-node-2': all_running['mainbus-node-2'] | combine({'status': 'off',
+                                             'labels': labels | combine(hcloud_nodes_pending)}),
+                         'mainbus-node-3': none}}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals == []
+          - >-
+            hcloud_nodes_plan.actions
+            == {'mainbus-node-1': 'keep', 'mainbus-node-2': 'resume', 'mainbus-node-3': 'create'}
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: Every node running needs neither the snapshot nor the server type
+      vars:
+        hcloud_nodes_found: >-
+          {{ empty | combine({'primary_ips': held_ips, 'snapshots': [], 'server_type': none,
+             'servers': all_running}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals == []
+          - hcloud_nodes_plan.actions == dict(nodes | zip(['keep'] * 3))
+          - hcloud_nodes_plan.snapshot is none
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    # mainbus rebuild: the node it names is rebuilt in place,
+    # with the snapshot, whatever the type's stock (the server keeps its
+    # slot); a pending one is resumed as after a create.
+    - name: The node mainbus rebuild names is rebuilt in place, needing the snapshot but not the type's stock
+      vars:
+        hcloud_nodes_rebuild: [mainbus-node-2]
+        unorderable: "{{ cpx42 | combine({'locations': [{'name': 'nbg1', 'available': false}]}) }}"
+        hcloud_nodes_found: >-
+          {{ empty | combine({'primary_ips': held_ips, 'servers': all_running, 'server_type': unorderable}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals == []
+          - >-
+            hcloud_nodes_plan.actions
+            == {'mainbus-node-1': 'keep', 'mainbus-node-2': 'rebuild', 'mainbus-node-3': 'keep'}
+          - hcloud_nodes_plan.snapshot.id == 500
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: A rebuild without the snapshot is refused, naming mainbus node-image
+      vars:
+        hcloud_nodes_rebuild: [mainbus-node-2]
+        hcloud_nodes_found: "{{ empty | combine({'primary_ips': held_ips, 'servers': all_running, 'snapshots': []}) }}"
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals | select('search', 'No snapshot labelled .*mainbus node-image')
+            | list | length == 1
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: Make rebuild's mark is refused outside mainbus rebuild, and taken by it
+      vars:
+        marked: >-
+          {{ all_running | combine({'mainbus-node-2': all_running['mainbus-node-2'] | combine({'status': 'off',
+                                    'labels': labels | combine(hcloud_nodes_rebuilding)})}) }}
+        found: "{{ empty | combine({'primary_ips': held_ips, 'servers': marked}) }}"
+        outside: "{{ found | mainbus_hcloud_nodes_plan(hcloud_nodes_spec) }}"
+        inside: "{{ found | mainbus_hcloud_nodes_plan(hcloud_nodes_spec | combine({'rebuild': ['mainbus-node-2']})) }}"
+        pending_server: "{{ marked['mainbus-node-2'] | combine({'labels': labels | combine(hcloud_nodes_pending)}) }}"
+        pending: >-
+          {{ found | combine({'servers': marked | combine({'mainbus-node-2': pending_server})})
+             | mainbus_hcloud_nodes_plan(hcloud_nodes_spec | combine({'rebuild': ['mainbus-node-2']})) }}
+        hcloud_nodes_found: "{{ found }}"
+      ansible.builtin.assert:
+        that:
+          - outside.refusals | length == 1
+          - >-
+            outside.refusals[0] is search('mainbus-node-2 is labelled mainbus/first-boot=rebuild: .* mainbus rebuild'
+                                          ~ ' -e hcloud-sample --node mainbus-node-2')
+          - inside.refusals == [] and inside.actions['mainbus-node-2'] == 'rebuild'
+          - pending.refusals == [] and pending.actions['mainbus-node-2'] == 'resume'
+        fail_msg: "{{ outside | to_json }} {{ inside | to_json }} {{ pending | to_json }}"
+        quiet: true
+
+    - name: A server of the node's name without the environment's label is refused
+      vars:
+        hcloud_nodes_found: >-
+          {{ empty | combine({'servers': none_found | combine({'mainbus-node-2': {'id': 7, 'labels': {}}})}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals | length == 1
+          - "'A server named mainbus-node-2 exists without' in hcloud_nodes_plan.refusals[0]"
+          - "'mainbus-node-2' not in hcloud_nodes_plan.actions"
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: A Volume of the node's name without its labels, or on another server, is refused
+      vars:
+        hcloud_nodes_found: >-
+          {{ empty | combine({'volumes': no_volumes | combine({
+             'mainbus-node-1-data': {'name': 'mainbus-node-1-data', 'server': none, 'labels': labels},
+             'mainbus-node-1-images': {'name': 'mainbus-node-1-images', 'server': 'other',
+                                       'labels': labels | combine({'mainbus/node': 'mainbus-node-1'})},
+             'mainbus-node-3-seed': {'name': 'mainbus-node-3-seed', 'server': none,
+                                     'labels': labels | combine({'mainbus/node': 'mainbus-node-3'})}})}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals | length == 2
+          - "'A Volume named mainbus-node-1-data exists without' in hcloud_nodes_plan.refusals[0]"
+          - "'The Volume mainbus-node-1-images is attached to the server other' in hcloud_nodes_plan.refusals[1]"
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    # The sample sets no hcloud.volumes: the defaults, as whole numbers
+    # (the stub API, like Hetzner, refuses a size that is not one).
+    - name: Without hcloud.volumes the Volumes are 100 and 40 GB, and the seed 10
+      ansible.builtin.assert:
+        that:
+          - mainbus_env.hcloud.volumes is not defined
+          - "hcloud_nodes_volume_gb == {'data': 100, 'images': 40, 'seed': 10}"
+          - hcloud_nodes_spec.volume_gb.data is integer
+        fail_msg: "{{ hcloud_nodes_volume_gb | to_json }} {{ hcloud_nodes_spec.volume_gb | to_json }}"
+        quiet: true
+
+    - name: A Volume larger than hcloud.volumes is refused, a smaller one of a kept node is a warning
+      vars:
+        sized_volumes:
+          mainbus-node-1-data: {size: 120, labels: {mainbus/env: hcloud-sample, mainbus/node: mainbus-node-1}}
+          mainbus-node-1-images: {size: 40, labels: {mainbus/env: hcloud-sample, mainbus/node: mainbus-node-1}}
+          mainbus-node-2-images: {size: 30, labels: {mainbus/env: hcloud-sample, mainbus/node: mainbus-node-2}}
+          mainbus-node-3-data: {size: 50, labels: {mainbus/env: hcloud-sample, mainbus/node: mainbus-node-3}}
+          mainbus-node-3-seed: {size: 10, labels: {mainbus/env: hcloud-sample, mainbus/node: mainbus-node-3}}
+        hcloud_nodes_found: >-
+          {{ empty | combine({'primary_ips': held_ips,
+             'servers': all_running | combine({'mainbus-node-3': all_running['mainbus-node-3']
+                                               | combine({'labels': labels | combine(hcloud_nodes_pending)})}),
+             'volumes': no_volumes | combine(sized_volumes)}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals | length == 1
+          - hcloud_nodes_plan.refusals[0]
+            is search('^The Volume mainbus-node-1-data is 120 GB, more than hcloud.volumes.data_gb 100:')
+          - hcloud_nodes_plan.refusals[0] is search('Set hcloud.volumes.data_gb to 120 or more')
+          # node-3 resumes its first boot, which grows its Volume: no warning.
+          - hcloud_nodes_plan.warnings | length == 1
+          - hcloud_nodes_plan.warnings[0] is search('^The Volume mainbus-node-2-images stays at 30 GB, less than')
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: Absent deletes a Volume whatever its size
+      vars:
+        hcloud_nodes_state: absent
+        hcloud_nodes_found: >-
+          {{ empty | combine({'primary_ips': held_ips, 'servers': all_running,
+             'volumes': no_volumes | combine({'mainbus-node-1-data': {'server': 'mainbus-node-1', 'size': 500,
+               'labels': labels | combine({'mainbus/node': 'mainbus-node-1'})}})}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals == []
+          - hcloud_nodes_plan.actions == dict(nodes | zip(['delete'] * 3))
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: A type whose disk is smaller than the snapshot's is refused
+      vars:
+        hcloud_nodes_found: "{{ empty | combine({'server_type': cpx42 | combine({'disk': 10})}) }}"
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals | length == 1
+          - "'has a 10 GB disk, smaller than the snapshot' in hcloud_nodes_plan.refusals[0]"
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: A snapshot without its disk size is refused
+      vars:
+        hcloud_nodes_found: >-
+          {{ empty | combine({'snapshots': [snapshot | combine({'labels': {'mainbus/env': env, 'mainbus/os': os}})]}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals | length == 1
+          - "'has no label mainbus/disk-size' in hcloud_nodes_plan.refusals[0]"
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: A snapshot of another architecture only is refused, and so is none
+      vars:
+        found_arm: "{{ empty | combine({'snapshots': [snapshot | combine({'architecture': 'arm'})]}) }}"
+        found_none: "{{ empty | combine({'snapshots': []}) }}"
+      ansible.builtin.assert:
+        that:
+          - >-
+            (found_arm | mainbus_hcloud_nodes_plan(hcloud_nodes_spec)).refusals
+            | select('search', 'for x86.*only for arm.*mainbus node-image -e hcloud-sample') | list | length == 1
+          - >-
+            (found_none | mainbus_hcloud_nodes_plan(hcloud_nodes_spec)).refusals
+            | select('search', 'No snapshot labelled mainbus/os=.*mainbus node-image') | list | length == 1
+        quiet: true
+
+    # mainbus node-image labels its snapshot mainbus/env (roles/hcloud_image),
+    # and mainbus purge deletes the environment's by that label: another
+    # environment's snapshot of the same OS is neither used nor relied on.
+    - name: Another environment's snapshot of the same OS is not taken
+      vars:
+        hcloud_nodes_found: >-
+          {{ empty | combine({'snapshots': [snapshot | combine({'id': 800,
+             'labels': snapshot.labels | combine({'mainbus/env': 'other-env'})})]}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.snapshot is none
+          - >-
+            hcloud_nodes_plan.refusals
+            | select('search', 'No snapshot labelled mainbus/os=.* and mainbus/env=hcloud-sample .*mainbus node-image')
+            | list | length == 1
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: The lookup asks for this environment's snapshots of the OS only
+      ansible.builtin.assert:
+        that: hcloud_nodes_snapshot_selector == 'mainbus/env=hcloud-sample,mainbus/os=' ~ os
+        fail_msg: "{{ hcloud_nodes_snapshot_selector }}"
+        quiet: true
+
+    - name: A type not orderable in the location is refused
+      vars:
+        hcloud_nodes_found: >-
+          {{ empty | combine({'server_type': cpx42 | combine({'locations': [{'name': 'nbg1', 'available': false}]})}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals | select('search', 'cpx42 is not orderable in nbg1') | list | length == 1
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: Without mainbus reserve's objects, a create is refused
+      vars:
+        hcloud_nodes_found: >-
+          {{ empty | combine({'reserve': reserve | combine({'firewall': none, 'network': {
+                                'name': 'x', 'labels': {'mainbus/env': 'other'}}}),
+                              'primary_ips': free_ips | combine({'mainbus-node-3': none})}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals | length == 1
+          - >-
+            'no network, firewall, the Primary IP mainbus-node-3. Run mainbus reserve -e hcloud-sample first'
+            in hcloud_nodes_plan.refusals[0]
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: A stale provider.yml, a Primary IP taken by another server and a wrong private address are refused
+      vars:
+        hcloud_nodes_found: >-
+          {{ empty | combine({
+             'primary_ips': free_ips | combine({
+               'mainbus-node-1': free_ips['mainbus-node-1'] | combine({'ip': '203.0.113.99'}),
+               'mainbus-node-2': free_ips['mainbus-node-2'] | combine({'assignee_id': 55})}),
+             'servers': none_found | combine({'mainbus-node-3': {
+               'id': 103, 'labels': labels, 'server_type': 'cpx42',
+               'private_networks_info': [{'name': 'mainbus-hcloud-sample', 'ip': '10.0.1.99'}]}})}) }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals | length == 4
+          - hcloud_nodes_plan.refusals[0] is search('provider.yml gives mainbus-node-1 the address 203.0.113.11, but')
+          - hcloud_nodes_plan.refusals[1] is search('The Primary IP mainbus-node-2 \(203.0.113.12\) is assigned')
+          - hcloud_nodes_plan.refusals[2] is search('mainbus-node-3 is on the Network mainbus-hcloud-sample at 10')
+          - hcloud_nodes_plan.refusals[3] is search('mainbus-node-3 does not hold its Primary IP')
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: Absent deletes the servers there are and needs nothing of mainbus reserve
+      vars:
+        hcloud_nodes_state: absent
+        hcloud_nodes_found: >-
+          {{ {'servers': none_found | combine({'mainbus-node-1': {'id': 101, 'labels': labels}}),
+              'volumes': no_volumes, 'reserve': {}, 'primary_ips': {}, 'snapshots': [], 'server_type': none} }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals == []
+          - >-
+            hcloud_nodes_plan.actions
+            == {'mainbus-node-1': 'delete', 'mainbus-node-2': 'none', 'mainbus-node-3': 'none'}
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: Absent refuses a server of another environment
+      vars:
+        hcloud_nodes_state: absent
+        hcloud_nodes_found: >-
+          {{ {'servers': none_found | combine({'mainbus-node-1': {'id': 101, 'labels': {'mainbus/env': 'local'}}}),
+              'volumes': no_volumes, 'reserve': {}, 'primary_ips': {}, 'snapshots': [], 'server_type': none} }}
+      ansible.builtin.assert:
+        that:
+          - hcloud_nodes_plan.refusals | length == 1
+          - "'neither taken over nor deleted' in hcloud_nodes_plan.refusals[0]"
+        fail_msg: "{{ hcloud_nodes_plan | to_json }}"
+        quiet: true
+
+    - name: The server's labels name the node and its role, and the pending label is separate
+      vars:
+        hcloud_nodes_node: mainbus-node-2
+      ansible.builtin.assert:
+        that:
+          - >-
+            hcloud_nodes_server_labels == {'mainbus/env': 'hcloud-sample', 'mainbus/node': 'mainbus-node-2',
+                                           'mainbus/role': 'server'}
+          - "hcloud_nodes_pending == {'mainbus/first-boot': 'pending'}"
+          - hcloud_nodes_ip == '10.0.1.12' and hcloud_nodes_public_ip == '203.0.113.12'
+          # mainbus reserve's Load Balancer targets the servers by this label.
+          - >-
+            'mainbus/role=server' in lookup('ansible.builtin.file', '../../ansible/roles/hcloud_reserve/vars/main.yml')
+        quiet: true
+
+    # mainbus up's preflight (tasks/check.yml): the plan's
+    # refusals, plus every object of mainbus reserve and the addresses
+    # provider.yml records (the sample's: the LB 203.0.113.10, the VPN
+    # 203.0.113.20).
+    - name: Make up's preflight passes when mainbus reserve's objects are Hetzner's and provider.yml's
+      vars:
+        hcloud_nodes_found: "{{ up_found }}"
+      ansible.builtin.assert:
+        that:
+          - "hcloud_nodes_check_spec.addresses == {'loadbalancer': '203.0.113.10', 'vpn': '203.0.113.20'}"
+          - hcloud_nodes_check_spec.names.floating_ip == 'mainbus-hcloud-sample-vpn'
+          - hcloud_nodes_check_spec.names.load_balancer == 'mainbus-hcloud-sample-ingress'
+          - (up_found | mainbus_hcloud_up_problems(hcloud_nodes_check_spec)) == []
+        fail_msg: "{{ up_found | mainbus_hcloud_up_problems(hcloud_nodes_check_spec) }}"
+        quiet: true
+
+    - name: Make up's preflight names every missing object of mainbus reserve once, even with the servers running
+      vars:
+        running_found: >-
+          {{ up_found | combine({'primary_ips': held_ips, 'servers': all_running, 'load_balancer': none,
+             'floating_ip': up_found.floating_ip | combine({'labels': {}})}) }}
+        creating_found: >-
+          {{ up_found | combine({'reserve': reserve | combine({'network': none}), 'load_balancer': none}) }}
+        on_running: "{{ running_found | mainbus_hcloud_up_problems(hcloud_nodes_check_spec) }}"
+        on_creating: "{{ creating_found | mainbus_hcloud_up_problems(hcloud_nodes_check_spec) }}"
+      ansible.builtin.assert:
+        that:
+          - on_running | length == 1
+          - >-
+            on_running[0] is search('^mainbus reserve has not run for hcloud-sample.*no the Floating IP'
+                                 ~ ' mainbus-hcloud-sample-vpn, the Load Balancer mainbus-hcloud-sample-ingress[.]')
+          - on_creating | length == 1
+          - on_creating[0]
+            is search('no network, the Load Balancer mainbus-hcloud-sample-ingress[.] Run mainbus reserve')
+        fail_msg: "{{ on_running }} {{ on_creating }}"
+        quiet: true
+
+    - name: Make up's preflight refuses Hetzner's addresses when provider.yml records others
+      vars:
+        moved: >-
+          {{ up_found | combine({'floating_ip': up_found.floating_ip | combine({'ip': '203.0.113.21'}),
+                                 'load_balancer': up_found.load_balancer | combine({'ipv4_address': '203.0.113.9'})})
+             | mainbus_hcloud_up_problems(hcloud_nodes_check_spec) }}
+      ansible.builtin.assert:
+        that:
+          - moved | length == 2
+          - moved[0] is search('VPN address 203.0.113.20, but the Floating IP .* is 203.0.113.21.*'
+                               ~ 'set vpn.endpoint to 203.0.113.21:51821')
+          - moved[1] is search("Load Balancer's address 203.0.113.10, but .* has 203.0.113.9")
+        fail_msg: "{{ moved }}"
+        quiet: true

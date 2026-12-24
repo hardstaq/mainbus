@@ -1,0 +1,80 @@
+---
+# What mainbus up makes on top of mainbus reserve's objects,
+# by hand on the stub: each node's server with its
+# Primary IP, the Firewall, the placement group and the Network, labelled
+# for the environment; its data and images Volumes attached; servers and
+# Volumes delete protected (rebuild too, for the servers); the VPN Floating
+# IP on fip_holder, as keepalived leaves it. Reads `objects` (objects.yml).
+- name: The ids mainbus reserve's objects have
+  ansible.builtin.set_fact:
+    primary_ip_ids: "{{ objects.primary_ips | items2dict(key_name='name', value_name='id') }}"
+
+- name: Each node's server, as mainbus up would make it
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/servers"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body:
+      name: "{{ item }}"
+      server_type: cpx42
+      image: ubuntu-24.04
+      location: nbg1
+      start_after_create: true
+      labels: "{{ ours | combine({'mainbus/role': 'server', 'mainbus/node': item}) }}"
+      public_net: {ipv4: "{{ primary_ip_ids[item] }}", enable_ipv6: false}
+      firewalls: [{firewall: "{{ (objects.firewalls | first).id }}"}]
+      placement_group: "{{ (objects.placement_groups | first).id }}"
+      networks: ["{{ (objects.networks | first).id }}"]
+    status_code: [201]
+  loop: "{{ nodes }}"
+  register: made_servers
+
+- name: Their servers' ids
+  ansible.builtin.set_fact:
+    server_ids: >-
+      {{ dict(nodes | zip(made_servers.results | map(attribute='json.server.id'))) }}
+
+- name: Each server's data and images Volumes, attached
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/volumes"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body:
+      name: "{{ item.0 }}-{{ item.1 }}"
+      size: 10
+      server: "{{ server_ids[item.0] }}"
+      labels: "{{ ours | combine({'mainbus/node': item.0, 'mainbus/volume': item.1}) }}"
+    status_code: [201]
+  loop: "{{ nodes | product(['data', 'images']) | list }}"
+  register: made_volumes
+
+- name: The servers delete and rebuild protected
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/servers/{{ item }}/actions/change_protection"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body: {delete: true, rebuild: true}
+    status_code: [201]
+  loop: "{{ server_ids.values() | list }}"
+
+- name: The Volumes delete protected
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/volumes/{{ item }}/actions/change_protection"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body: {delete: true}
+    status_code: [201]
+  loop: "{{ made_volumes.results | map(attribute='json.volume.id') | list }}"
+
+- name: The VPN Floating IP on {{ fip_holder }}
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/floating_ips/{{ (objects.floating_ips | first).id }}/actions/assign"
+    method: POST
+    headers: "{{ api_headers }}"
+    body_format: json
+    body: {server: "{{ server_ids[fip_holder] }}"}
+    status_code: [201]

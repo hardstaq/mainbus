@@ -1,0 +1,66 @@
+---
+# Reads what vars/main.yml judges, all through the API: the nodes, etcd on
+# the peer (a Ready server other than the node), Longhorn's volumes and
+# replicas. Reads are retried: the VIP moves when the node that held it
+# goes down.
+
+- name: Read the nodes
+  ansible.builtin.command:
+    cmd: "{{ node_rebuild_kubectl }} get nodes -o json"
+  register: node_rebuild_nodes_cmd
+  until: node_rebuild_nodes_cmd.rc == 0
+  retries: "{{ node_rebuild_read_retries }}"
+  delay: "{{ node_rebuild_poll_delay }}"
+  changed_when: false
+
+- name: Check that another server can carry the run
+  ansible.builtin.assert:
+    that: node_rebuild_peer | length > 0
+    fail_msg: >-
+      Not touching {{ node_rebuild_node }}: no other server is Ready and
+      uncordoned ({{ node_rebuild_others | join(', ') }}).
+    quiet: true
+
+- name: Read the etcd members on {{ node_rebuild_peer }}
+  ansible.builtin.command:
+    cmd: "{{ node_rebuild_etcdctl }} member list -w json"
+  register: node_rebuild_members_cmd
+  until: node_rebuild_members_cmd.rc == 0
+  retries: "{{ node_rebuild_read_retries }}"
+  delay: "{{ node_rebuild_poll_delay }}"
+  changed_when: false
+
+# Unhealthy endpoints make it exit 1, with the JSON still printed: judged by
+# vars/main.yml, not by the exit code.
+- name: Read the etcd members' health on {{ node_rebuild_peer }}
+  ansible.builtin.command:
+    cmd: "{{ node_rebuild_etcdctl }} endpoint health --cluster -w json"
+  register: node_rebuild_health_cmd
+  changed_when: false
+  failed_when: node_rebuild_health_cmd.stdout | length == 0
+
+# Empty, not an error, before Flux has deployed Longhorn.
+- name: Check whether Longhorn is installed
+  ansible.builtin.command:
+    cmd: "{{ node_rebuild_kubectl }} get crd volumes.longhorn.io --ignore-not-found -o name"
+  register: node_rebuild_longhorn_crd
+  until: node_rebuild_longhorn_crd.rc == 0
+  retries: "{{ node_rebuild_read_retries }}"
+  delay: "{{ node_rebuild_poll_delay }}"
+  changed_when: false
+
+- name: Remember whether Longhorn is installed
+  ansible.builtin.set_fact:
+    node_rebuild_longhorn: "{{ node_rebuild_longhorn_crd.stdout | length > 0 }}"
+
+- name: Read Longhorn's volumes and replicas
+  when: node_rebuild_longhorn | bool
+  block:
+    - name: Read the Longhorn volumes and replicas
+      ansible.builtin.command:
+        cmd: "{{ node_rebuild_lh }} get volumes.longhorn.io,replicas.longhorn.io -o json"
+      register: node_rebuild_longhorn_cmd
+      until: node_rebuild_longhorn_cmd.rc == 0
+      retries: "{{ node_rebuild_read_retries }}"
+      delay: "{{ node_rebuild_poll_delay }}"
+      changed_when: false

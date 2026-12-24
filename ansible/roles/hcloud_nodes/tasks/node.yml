@@ -1,0 +1,13 @@
+---
+# One node, hcloud_nodes_node, by its action (vars/main.yml,
+# hcloud_nodes_plan): create, resume and rebuild go through its first boot
+# (a rebuild with its disk written again from the snapshot first), keep
+# only converges a node, powers it on if it is off, and never enables
+# rescue.
+- name: The first boot of {{ hcloud_nodes_node }}
+  ansible.builtin.include_tasks: first_boot.yml
+  when: hcloud_nodes_actions[hcloud_nodes_node] in ['create', 'resume', 'rebuild']
+
+- name: Converge a running node ({{ hcloud_nodes_node }})
+  ansible.builtin.include_tasks: keep.yml
+  when: hcloud_nodes_actions[hcloud_nodes_node] == 'keep'

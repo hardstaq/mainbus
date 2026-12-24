@@ -1,0 +1,291 @@
+---
+# A new instance's first boot (ADR-0046, "Servers, image and first boot"):
+# the seed (the role first_boot's script on an ext4 labelled combustion,
+# built here and uploaded as a snapshot through the EBS direct APIs); the
+# instance launched from mainbus node-image's AMI with its network
+# interface, its volumes and the seed attached at /dev/sdh, tagged
+# mainbus/first-boot=pending; Combustion runs the script in its first
+# boot; SSH answers with the node's own host key and its first-boot marker;
+# the data and images volumes formatted over SSH by their volume ids, only
+# when blank; the seed detached and deleted with its snapshot; the pending
+# tag removed. EC2 has no rescue system and Leap Micro no cloud-init:
+# Combustion reads the config drive by its label, as on hcloud.
+#
+# Safe to run again from any point: the instance keeps the pending tag
+# until the end, and a pending instance is resumed (action resume) where it
+# stopped. A seed snapshot already uploaded for the same script is used
+# again, so a launch stopped before AWS answered is repeated with the same
+# ClientToken (<env>-<node>-<seed snapshot>), and AWS answers the instance
+# it launched then instead of a second one. Once an instance was launched
+# from it the seed is tagged mainbus/launched and never used again: if that
+# instance is gone before its first boot ends, a new seed is built.
+- name: Launch the instance of {{ aws_nodes_node }}
+  when: aws_nodes_actions[aws_nodes_node] == 'create'
+  block:
+    - name: The first-boot script of {{ aws_nodes_node }}
+      ansible.builtin.include_role:
+        name: first_boot
+      vars:
+        first_boot_node: "{{ aws_nodes_node }}"
+
+    # The script's digest in the snapshot's description: a seed of an
+    # earlier run is used again only when it holds this very script.
+    - name: The seed's description ({{ aws_nodes_node }})
+      ansible.builtin.set_fact:
+        aws_nodes_seed_description: >-
+          mainbus seed of {{ aws_nodes_names.instances[aws_nodes_node] }}, first-boot script sha256
+          {{ first_boot_script | hash('sha256') }}
+
+    - name: The seed of an earlier run with this script ({{ aws_nodes_node }})
+      ansible.builtin.set_fact:
+        aws_nodes_seed_id: >-
+          {{ (aws_nodes_seeds[aws_nodes_node] | mainbus_aws_seed_snapshot(aws_nodes_seed_description)
+              or {}).id | default('') }}
+
+    - name: Build and upload the seed of {{ aws_nodes_node }}
+      when: aws_nodes_seed_id | length == 0
+      block:
+        # Private to this user (mkdtemp's 0700); removed whatever happens.
+        # The seed holds no secret: the first-boot script carries root's
+        # public key only.
+        - name: A private directory for the seed of {{ aws_nodes_node }}
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: mainbus-aws-seed-
+          register: aws_nodes_seed_dir
+
+        - name: The seed's combustion directory ({{ aws_nodes_node }})
+          ansible.builtin.file:
+            path: "{{ aws_nodes_seed_dir.path }}/root/combustion"
+            state: directory
+            mode: "0755"
+
+        - name: The first-boot script as combustion/script ({{ aws_nodes_node }})
+          ansible.builtin.copy:
+            content: "{{ first_boot_script }}"
+            dest: "{{ aws_nodes_seed_dir.path }}/root/combustion/script"
+            mode: "0755"
+
+        - name: Build the seed, an ext4 labelled combustion ({{ aws_nodes_node }})
+          ansible.builtin.command:
+            argv:
+              - "{{ aws_nodes_mkfs }}"
+              - -q
+              - -L
+              - combustion
+              - -d
+              - "{{ aws_nodes_seed_dir.path }}/root"
+              - "{{ aws_nodes_seed_dir.path }}/seed.img"
+              - "{{ aws_nodes_seed_mib }}M"
+          changed_when: true
+
+        # A ClientToken of this upload only: a retried StartSnapshot answers
+        # the same snapshot.
+        - name: Upload the seed as a snapshot of a 1 GiB volume ({{ aws_nodes_node }})
+          mainbus_aws:
+            service: ebs
+            action: UploadFile
+            path: "{{ aws_nodes_seed_dir.path }}/seed.img"
+            volume_size_gib: 1
+            tags: "{{ aws_nodes_node_tags | combine({'mainbus/role': 'seed'}) }}"
+            description: "{{ aws_nodes_seed_description }}"
+            client_token: >-
+              {{ aws_nodes_names.instances[aws_nodes_node] }}-seed-{{
+                 lookup('ansible.builtin.password', '/dev/null', chars=['ascii_lowercase', 'digits'], length=12) }}
+          register: aws_nodes_upload
+
+        - name: The seed's snapshot ({{ aws_nodes_node }})
+          ansible.builtin.set_fact:
+            aws_nodes_seed_id: "{{ aws_nodes_upload.snapshot_id }}"
+      always:
+        - name: Remove the seed's directory ({{ aws_nodes_node }})
+          ansible.builtin.file:
+            path: "{{ aws_nodes_seed_dir.path }}"
+            state: absent
+          when: aws_nodes_seed_dir.path is defined
+
+    - name: Wait until the seed's snapshot is completed ({{ aws_nodes_node }})
+      mainbus_aws:
+        service: ec2
+        action: DescribeSnapshots
+        params: {SnapshotId: ["{{ aws_nodes_seed_id }}"]}
+      register: aws_nodes_seed_state
+      until: >-
+        (aws_nodes_seed_state.result.snapshotSet | default([]) | mainbus_aws_list
+         | map(attribute='status') | first | default('')) == 'completed'
+      retries: "{{ aws_nodes_wait_retries }}"
+      delay: "{{ aws_nodes_wait_delay }}"
+
+    - name: Launch the instance, first boot pending, of {{ aws_nodes_node }}
+      mainbus_aws:
+        service: ec2
+        action: RunInstances
+        params: >-
+          {{ aws_nodes_run_params
+             | combine({'ClientToken': aws_nodes_names.instances[aws_nodes_node] ~ '-' ~ aws_nodes_seed_id}) }}
+      register: aws_nodes_launched
+
+    - name: The instance of {{ aws_nodes_node }}
+      ansible.builtin.set_fact:
+        aws_nodes_instance_id: "{{ (aws_nodes_launched.result.instancesSet | mainbus_aws_list | first).instanceId }}"
+
+    # The launch's token is spent with its instance: should that instance
+    # go before its first boot ends (mainbus down, or terminated in the
+    # console), the next run builds a new seed, so a new token, instead of
+    # being answered the terminated instance.
+    - name: Mark the seed as launched, of {{ aws_nodes_node }}
+      mainbus_aws:
+        service: ec2
+        action: CreateTags
+        params:
+          ResourceId: ["{{ aws_nodes_seed_id }}"]
+          Tag: "{{ {'mainbus/launched': aws_nodes_instance_id} | mainbus_aws_tag_list }}"
+  rescue:
+    - name: Stop, saying why the instance was not launched ({{ aws_nodes_node }})
+      ansible.builtin.fail:
+        msg: >-
+          {{ aws_nodes_node }}: {{ ansible_failed_task.name }} failed:
+          {{ ansible_failed_result.msg | default('no answer') | trim | regex_replace('[.]$', '') }}.
+          Nothing is lost: a seed snapshot no instance was launched from is used again and a launched instance
+          keeps the tag mainbus/first-boot=pending, so the next run goes on from here.
+
+- name: The pending instance of {{ aws_nodes_node }}
+  ansible.builtin.set_fact:
+    aws_nodes_instance_id: "{{ aws_nodes_instances[aws_nodes_node].id }}"
+  when: aws_nodes_actions[aws_nodes_node] == 'resume'
+
+- name: The instance running ({{ aws_nodes_node }})
+  ansible.builtin.include_tasks: running.yml
+
+# The launch tags every volume with the environment and the node; each
+# also gets its role here (root, data, images, seed), which mainbus down
+# and the next runs find the seed by.
+- name: Tag the volumes with their roles ({{ aws_nodes_node }})
+  mainbus_aws:
+    service: ec2
+    action: CreateTags
+    params:
+      ResourceId: ["{{ aws_nodes_now.volumes[item.value] }}"]
+      Tag: "{{ aws_nodes_node_tags | combine({'mainbus/role': item.key}) | mainbus_aws_tag_list }}"
+  loop: >-
+    {{ ({'root': aws_nodes_now.root_device} | combine(aws_nodes_devices)) | dict2items
+       | selectattr('value', 'in', aws_nodes_now.volumes) | list }}
+  loop_control:
+    label: "{{ item.key }} {{ item.value }}"
+
+# A new system has a new host key: forget only this node's, so the next
+# connection records the fresh one (accept-new) and the other nodes keep
+# theirs, as hcloud_nodes does.
+- name: Forget the old host key of {{ aws_nodes_node }}
+  ansible.builtin.known_hosts:
+    path: "{{ mainbus_known_hosts }}"
+    name: "{{ aws_nodes_public_ip }}"
+    state: absent
+
+- name: Wait for the node's own SSH and its first-boot marker ({{ aws_nodes_node }})
+  block:
+    - name: Wait for SSH on the node's Elastic IP, recording its host key ({{ aws_nodes_node }})
+      ansible.builtin.command:
+        argv: "{{ aws_nodes_ssh_argv + ['cat /etc/mainbus-firstboot'] }}"
+      register: aws_nodes_booted
+      until: aws_nodes_booted.rc == 0
+      retries: "{{ aws_nodes_ssh_retries }}"
+      delay: "{{ aws_nodes_ssh_delay }}"
+      changed_when: false
+  rescue:
+    - name: Stop, saying the node did not come up ({{ aws_nodes_node }})
+      ansible.builtin.fail:
+        msg: >-
+          {{ aws_nodes_node }} ({{ aws_nodes_public_ip }}) did not answer SSH with the environment's key after its
+          first boot: {{ (ansible_failed_result.stderr | default('')) | trim | regex_replace('[.]$', '') }}.
+          It keeps the tag mainbus/first-boot=pending: run again once it answers. If Combustion did not take the
+          seed (the EC2 console's serial output shows the boot), its first boot is spent: run mainbus down -e
+          {{ aws_nodes_env }} (or terminate the instance {{ aws_nodes_instance_id }} in the console, its termination
+          protection lifted first) and run again.
+
+- name: Stop unless Combustion ran on {{ aws_nodes_node }}
+  ansible.builtin.assert:
+    that: "'combustion done' in aws_nodes_booted.stdout"
+    fail_msg: >-
+      {{ aws_nodes_node }} answers SSH but has no first-boot marker of Combustion (/etc/mainbus-firstboot:
+      {{ aws_nodes_booted.stdout | trim }}).
+    quiet: true
+
+# The script on standard input, never an argument. By volume id, never by
+# a device name (NVMe names follow the order the kernel finds them), and
+# only a volume without any signature is formatted: a run again finds the
+# filesystems it made and keeps them; another filesystem is refused.
+- name: Format the data and images volumes if they are blank ({{ aws_nodes_node }})
+  ansible.builtin.command:
+    argv: "{{ aws_nodes_ssh_argv + ['bash -s'] }}"
+    stdin: "{{ lookup('ansible.builtin.template', 'format.sh.j2') }}"
+  vars:
+    aws_nodes_data_path: "{{ aws_nodes_now.volumes[aws_nodes_devices.data] | mainbus_aws_volume_path }}"
+    aws_nodes_images_path: "{{ aws_nodes_now.volumes[aws_nodes_devices.images] | mainbus_aws_volume_path }}"
+  register: aws_nodes_formatted
+  changed_when: aws_nodes_formatted.stdout is search('(?m)^formatted ')
+  failed_when: false
+
+- name: Stop unless the data and images volumes hold their filesystems ({{ aws_nodes_node }})
+  ansible.builtin.assert:
+    that: aws_nodes_formatted.rc == 0
+    fail_msg: >-
+      {{ aws_nodes_node }}: the data and images volumes were not formatted:
+      {{ (aws_nodes_formatted.stderr | default('') | trim) or ('exit ' ~ aws_nodes_formatted.rc) }}
+      It keeps the tag mainbus/first-boot=pending: the next run goes on from here once that is fixed.
+    quiet: true
+
+# Combustion has run: the seed is no use any more. Found by its tags too,
+# so a seed a stopped run had detached already is deleted as well.
+- name: Detach the seed of {{ aws_nodes_node }}
+  mainbus_aws:
+    service: ec2
+    action: DetachVolume
+    params:
+      VolumeId: "{{ aws_nodes_now.volumes[aws_nodes_devices.seed] }}"
+      InstanceId: "{{ aws_nodes_instance_id }}"
+  when: aws_nodes_devices.seed in aws_nodes_now.volumes
+
+- name: Wait until every seed volume is detached ({{ aws_nodes_node }})
+  mainbus_aws:
+    service: ec2
+    action: DescribeVolumes
+    params:
+      Filter: "{{ aws_nodes_node_tags | combine({'mainbus/role': 'seed'}) | mainbus_aws_tag_filters }}"
+  register: aws_nodes_seed_volumes
+  until: >-
+    aws_nodes_seed_volumes.result.volumeSet | default([]) | mainbus_aws_list
+    | rejectattr('status', 'eq', 'available') | list | length == 0
+  retries: "{{ aws_nodes_wait_retries }}"
+  delay: "{{ aws_nodes_wait_delay }}"
+
+- name: Delete the seed volume of {{ aws_nodes_node }}
+  mainbus_aws:
+    service: ec2
+    action: DeleteVolume
+    params: {VolumeId: "{{ item }}"}
+  loop: "{{ aws_nodes_seed_volumes.result.volumeSet | mainbus_aws_list | map(attribute='volumeId') | list }}"
+
+- name: Look up the seed snapshots of {{ aws_nodes_node }}
+  mainbus_aws:
+    service: ec2
+    action: DescribeSnapshots
+    params:
+      Owner: [self]
+      Filter: "{{ aws_nodes_node_tags | combine({'mainbus/role': 'seed'}) | mainbus_aws_tag_filters }}"
+  register: aws_nodes_seed_snapshots_left
+
+- name: Delete the seed snapshots of {{ aws_nodes_node }}
+  mainbus_aws:
+    service: ec2
+    action: DeleteSnapshot
+    params: {SnapshotId: "{{ item }}"}
+  loop: "{{ aws_nodes_seed_snapshots_left.result.snapshotSet | mainbus_aws_list | map(attribute='snapshotId') | list }}"
+
+- name: The first boot is done ({{ aws_nodes_node }})
+  mainbus_aws:
+    service: ec2
+    action: DeleteTags
+    params:
+      ResourceId: ["{{ aws_nodes_instance_id }}"]
+      Tag: [{Key: mainbus/first-boot}]

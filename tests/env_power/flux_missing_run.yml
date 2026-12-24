@@ -1,0 +1,234 @@
+---
+# `mainbus start` adds the Flux variables the ConfigMap mainbus-environment
+# lacks (env_power tasks/wake.yml with env_power_flux_missing, the flux
+# role's tasks/missing.yml), against a stub kubectl. The case from the lab: a
+# push added alerting_receiver, `mainbus start` waited
+# 1200 s and failed on "variable not set (strict mode)" until `mainbus up`.
+# Judged: only the missing keys are added, every value the ConfigMap has
+# stays (an old image, a code ref and a domain other than environment.yml's,
+# a key the code no longer names), the label stays, the apply is server-side
+# with the field manager mainbus, and the apply and the cluster's id read
+# are retried (the API may still be settling, so the stub fails each once);
+# a complete ConfigMap is not applied; an environment.yml without a section
+# mainbus_flux_variables reads (forgejo) adds nothing and does not fail, it
+# warns with mainbus_env_problems; no ConfigMap stops the run naming
+# `mainbus up`.
+- name: Add the Flux variables the ConfigMap lacks, with a stub kubectl
+  hosts: localhost
+  gather_facts: false
+  vars:
+    stub_dir: "{{ stub_tmp.path }}"
+    stub: "{{ stub_dir }}/kubectl"
+    uid: 3f2a9c1e-0b7d-4e5f-9a8b-123456789abc
+    old_image: git.example.test/mainbus-operator/mainbus:v0.0.9@sha256:{{ '9' * 64 }}
+    # What Flux had before the push: every key of the environment but
+    # alerting_receiver, three of them with values environment.yml no
+    # longer has, and one the code dropped.
+    live_data: >-
+      {{ mainbus_flux_variables | dict2items | rejectattr('key', 'equalto', 'alerting_receiver') | items2dict
+         | combine({'mainbus_image': old_image, 'mainbus_code_ref': 'refs/tags/v0.0.9',
+                    'mainbus_domain': 'old.example.test', 'dropped_key': 'kept',
+                    'backup_cluster_id': uid[:8]}) }}
+    configmap: >-
+      {{ {'apiVersion': 'v1', 'kind': 'ConfigMap',
+          'metadata': {'name': 'mainbus-environment', 'namespace': 'flux-system',
+                       'labels': {'reconcile.fluxcd.io/watch': 'Enabled'}},
+          'data': live_data} }}
+  tasks:
+    - name: Create the stub directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: mainbus-flux-missing-test-
+      register: stub_tmp
+
+    - name: Write the stub kubectl
+      ansible.builtin.copy:
+        dest: "{{ stub }}"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          echo "$*" >> "{{ stub_dir }}/calls"
+          case "$*" in
+            *"get --raw /readyz"*) echo ok ;;
+            *"get configmap mainbus-environment --ignore-not-found -o json"*)
+              cat "{{ stub_dir }}/configmap.json" 2>/dev/null || true ;;
+            *"get namespace kube-system -o jsonpath={.metadata.uid}"*)
+              if [ ! -e "{{ stub_dir }}/uid-failed" ]; then
+                touch "{{ stub_dir }}/uid-failed"; echo "Error from server (ServiceUnavailable)" >&2; exit 1
+              fi
+              echo "{{ uid }}" ;;
+            *"apply --server-side --field-manager=mainbus -f -"*)
+              if [ ! -e "{{ stub_dir }}/apply-failed" ]; then
+                touch "{{ stub_dir }}/apply-failed"; cat > /dev/null
+                echo "Error from server (InternalError): etcdserver: request timed out" >&2; exit 1
+              fi
+              cat > "{{ stub_dir }}/applied.yaml" ;;
+            *) echo "stub kubectl: unexpected $*" >&2; exit 1 ;;
+          esac
+
+    - name: The ConfigMap from before the push
+      ansible.builtin.copy:
+        content: "{{ configmap | to_json }}"
+        dest: "{{ stub_dir }}/configmap.json"
+        mode: "0644"
+
+    - name: Run wake.yml up to the health wait, as start.yml does
+      block:
+        - name: Run wake.yml
+          ansible.builtin.include_role:
+            name: env_power
+            tasks_from: wake
+          vars:
+            env_power_kubectl: "{{ stub }}"
+            env_power_flux_missing: true
+      rescue:
+        - name: Remember which task failed
+          ansible.builtin.set_fact:
+            missing_failed_task: "{{ ansible_failed_task.name }}"
+
+    - name: Read what was applied
+      ansible.builtin.slurp:
+        src: "{{ stub_dir }}/applied.yaml"
+      register: applied_file
+
+    - name: Read the stub's calls
+      ansible.builtin.slurp:
+        src: "{{ stub_dir }}/calls"
+      register: calls_file
+
+    - name: Keep the applied ConfigMap and the calls
+      ansible.builtin.set_fact:
+        applied: "{{ applied_file.content | b64decode | from_yaml }}"
+        calls: "{{ calls_file.content | b64decode | split('\n') }}"
+
+    # The stub knows nothing after the refresh, so wake.yml fails on its
+    # next read, the platform database's Cluster.
+    - name: Only alerting_receiver was added, every other value is the ConfigMap's
+      ansible.builtin.assert:
+        that:
+          - missing_failed_task | default('') == "Read the platform database's Cluster"
+          - >-
+            applied.metadata.labels == {'reconcile.fluxcd.io/watch': 'Enabled'}
+          - >-
+            applied.data == live_data | combine({'alerting_receiver': mainbus_flux_variables.alerting_receiver})
+          - applied.data.mainbus_image == old_image
+          - applied.data.mainbus_code_ref == 'refs/tags/v0.0.9'
+          - applied.data.mainbus_domain != mainbus_flux_variables.mainbus_domain
+          # Each failed once and was tried again.
+          - calls | select('search', 'apply --server-side --field-manager=mainbus') | list | length == 2
+          - calls | select('search', '--request-timeout=30s get namespace kube-system') | list | length == 2
+        fail_msg: "failed task: {{ missing_failed_task | default('none') }}; applied: {{ applied | to_json }}"
+        quiet: true
+
+    - name: A ConfigMap with every key
+      ansible.builtin.copy:
+        content: "{{ configmap | combine({'data': live_data | combine({'alerting_receiver': 'webhook'})}) | to_json }}"
+        dest: "{{ stub_dir }}/configmap.json"
+        mode: "0644"
+
+    - name: Forget the first apply
+      ansible.builtin.file:
+        path: "{{ stub_dir }}/applied.yaml"
+        state: absent
+
+    - name: Run with a complete ConfigMap
+      ansible.builtin.include_role:
+        name: flux
+        tasks_from: missing
+      vars:
+        mainbus_rke2_kubectl: "{{ stub }}"  # noqa: var-naming[no-role-prefix]
+
+    - name: Check whether anything was applied
+      ansible.builtin.stat:
+        path: "{{ stub_dir }}/applied.yaml"
+      register: applied_again
+
+    - name: A complete ConfigMap is left alone
+      ansible.builtin.assert:
+        that:
+          - not applied_again.stat.exists
+          - flux_missing_keys == []
+        fail_msg: "{{ flux_missing_keys }}"
+        quiet: true
+
+    # A code pull can bring a key mainbus_flux_variables reads before the
+    # environment repository has it (ADR-0040): here forgejo, with the
+    # ConfigMap from before the push, which lacks alerting_receiver.
+    - name: An environment.yml without the forgejo section
+      ansible.builtin.set_fact:
+        env_without_forgejo: "{{ mainbus_env | dict2items | rejectattr('key', 'equalto', 'forgejo') | items2dict }}"
+
+    - name: The ConfigMap from before the push, again
+      ansible.builtin.copy:
+        content: "{{ configmap | to_json }}"
+        dest: "{{ stub_dir }}/configmap.json"
+        mode: "0644"
+
+    # Not [] already from the run before, so the assert below fails if
+    # missing.yml leaves an earlier run's keys in place.
+    - name: Keys from an earlier run
+      ansible.builtin.set_fact:
+        flux_missing_keys: [alerting_receiver]
+
+    - name: Run with an environment.yml that lacks forgejo
+      block:
+        - name: Run missing.yml
+          ansible.builtin.include_role:
+            name: flux
+            tasks_from: missing
+          vars:
+            mainbus_rke2_kubectl: "{{ stub }}"  # noqa: var-naming[no-role-prefix]
+            mainbus_env: "{{ env_without_forgejo }}"  # noqa: var-naming[no-role-prefix]
+      rescue:
+        - name: Keep the failure
+          ansible.builtin.set_fact:
+            problems_failed: "{{ ansible_failed_task.name }}: {{ ansible_failed_result.msg | default('') }}"
+
+    - name: Check whether anything was applied
+      ansible.builtin.stat:
+        path: "{{ stub_dir }}/applied.yaml"
+      register: applied_with_problems
+
+    - name: An environment.yml with problems adds nothing and does not fail
+      ansible.builtin.assert:
+        that:
+          - problems_failed is not defined
+          - not applied_with_problems.stat.exists
+          - flux_missing_keys == []
+          - flux_missing_env_problems | select('search', 'lacks forgejo.volume_gib') | list | length == 1
+        fail_msg: >-
+          {{ problems_failed | default('did not fail') }};
+          problems: {{ flux_missing_env_problems | default('unset') }}
+        quiet: true
+
+    - name: No ConfigMap at all
+      ansible.builtin.file:
+        path: "{{ stub_dir }}/configmap.json"
+        state: absent
+
+    - name: Run without a ConfigMap
+      block:
+        - name: Run missing.yml
+          ansible.builtin.include_role:
+            name: flux
+            tasks_from: missing
+          vars:
+            mainbus_rke2_kubectl: "{{ stub }}"  # noqa: var-naming[no-role-prefix]
+      rescue:
+        - name: Keep the failure
+          ansible.builtin.set_fact:
+            none_failed: "{{ ansible_failed_task.name }}"
+            none_msg: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: No ConfigMap stops the run, naming mainbus up
+      ansible.builtin.assert:
+        that:
+          - none_failed | default('') == 'Stop if there is no ConfigMap'
+          - "'mainbus up -e ' in none_msg"
+        fail_msg: "{{ none_failed | default('did not fail') }}: {{ none_msg | default('') }}"
+        quiet: true
+
+    - name: Remove the stub directory
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent

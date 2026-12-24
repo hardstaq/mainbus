@@ -1,0 +1,13 @@
+---
+# The Flux Kustomizations of an environment on Hetzner Cloud (ADR-0038):
+# the base, plus Traefik and wg-portal with their hcloud Components (no
+# LoadBalancer Service: the Hetzner Load Balancer and the VPN Floating IP).
+# No virtual machines: Hetzner Cloud servers have no nested virtualisation.
+# An environment's clusters/<env>/platform.yaml applies it as
+# ./layouts/hcloud (layouts/README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../base
+  - traefik.yaml
+  - wg-portal.yaml

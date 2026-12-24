@@ -1,0 +1,635 @@
+---
+# The cases of hcloud_run.yml, in order, on one stub. Each run goes through
+# tests/hcloud_nodes/run.yml, which sets `run` and `boots`; objects.yml
+# there reads what the stub holds.
+
+# mainbus reserve and the nodes' first run, as tests/hcloud_nodes does.
+- name: Make reserve's run
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/run.yml"
+  vars:
+    run_name: mainbus reserve
+    run_playbook: 05-reserve.yml
+
+- name: The snapshot of mainbus node-image
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/seed"
+    method: POST
+    body_format: json
+    body:
+      kind: images
+      name: null
+      labels: {mainbus/env: "{{ env }}", mainbus/os: "{{ os_id }}", mainbus/arch: x86, mainbus/disk-size: "20"}
+      fields: {architecture: x86, disk_size: 20, description: "{{ os_id }}"}
+  register: snapshot
+
+- name: The nodes' first run
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/run.yml"
+  vars:
+    run_name: the nodes' first run
+
+- name: Make reserve and the nodes' first run passed
+  ansible.builtin.assert:
+    that: run.rc | int == 0
+    fail_msg: "{{ run.failed }}"
+    quiet: true
+
+- name: Read the stub
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/objects.yml"
+
+# rebuild.yml's preflight judges environment.yml as mainbus up's does: its
+# vpn.endpoint is the Floating IP mainbus reserve got (tests/hcloud_up).
+- name: The operator writes the Floating IP into vpn.endpoint
+  ansible.builtin.replace:
+    path: "{{ env_dir }}/inventory/environment.yml"
+    regexp: '^(\s+endpoint:) 203\.0\.113\.20:51821$'
+    replace: '\1 {{ objects.floating_ips[0].ip }}:51821'
+
+- name: The VPN Floating IP on the node, as its keepalived would have put it
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/floating_ips/{{ objects.floating_ips[0].id }}/actions/assign"
+    method: POST
+    headers:
+      Authorization: Bearer {{ write_token }}
+    body_format: json
+    body: {server: "{{ servers[node] }}"}
+    status_code: 201
+  no_log: true
+
+# ------------------------------- no snapshot of mainbus node-image for the node
+# rebuild.yml's preflight, its hcloud group judging the node's rebuild as
+# hcloud_nodes will (hcloud_nodes_rebuild): refused before the node leaves
+# the cluster, naming mainbus node-image.
+- name: The snapshot under another OS's label, as if mainbus node-image had not run for this release
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/images/{{ snapshot.json.id }}"
+    method: PUT
+    headers:
+      Authorization: Bearer {{ write_token }}
+    body_format: json
+    body: {labels: "{{ snapshot.json.labels | combine({'mainbus/os': 'another-os'}) }}"}
+  no_log: true
+
+- name: A rebuild with no snapshot
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/run.yml"
+  vars:
+    run_name: a rebuild with no snapshot
+    run_path: "{{ rebuild_play }}"
+    run_extra: "{{ rebuild_extra }}"
+
+- name: Look for the stub kubectl's calls of the rebuild with no snapshot
+  ansible.builtin.stat:
+    path: "{{ kube_calls }}"
+  register: kube_stat
+
+- name: Refused by the preflight, naming mainbus node-image, before any call to the cluster
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - not kube_stat.stat.exists
+      - run.failed | length == 1
+      - >-
+        run.failed[0] is search('^mainbus rebuild hcloud-sample: the preflight found 1 problem')
+      - run.failed[0] is search('Run mainbus node-image -e hcloud-sample first')
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: The snapshot's labels as mainbus node-image wrote them
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/images/{{ snapshot.json.id }}"
+    method: PUT
+    headers:
+      Authorization: Bearer {{ write_token }}
+    body_format: json
+    body: {labels: "{{ snapshot.json.labels }}"}
+  no_log: true
+
+# ------------------- the node holds the VPN address and no other server runs
+- name: The other servers powered off
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/servers/{{ servers[item] }}/actions/poweroff"
+    method: POST
+    headers:
+      Authorization: Bearer {{ write_token }}
+    status_code: 201
+  loop: [mainbus-node-1, mainbus-node-3]
+  no_log: true
+
+- name: A rebuild with nowhere for the VPN address to go
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/run.yml"
+  vars:
+    run_name: a rebuild with no other server running
+    run_path: "{{ rebuild_play }}"
+    run_extra: "{{ rebuild_extra }}"
+
+- name: Read the stub kubectl's calls of the refused rebuild
+  ansible.builtin.slurp:
+    src: "{{ kube_calls }}"
+  register: kube_read
+
+- name: Refused before any change, in Hetzner or the cluster
+  vars:
+    kube_lines: "{{ (kube_read.content | b64decode).splitlines() | map('regex_replace', '^[0-9]+ ', '') | list }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - kube_lines | select('search', kube_writes) | list == []
+      - >-
+        run.failed | select('search', 'holds the VPN Floating IP mainbus-hcloud-sample-vpn and no other server')
+        | list | length == 1
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}, kubectl {{ kube_lines }}: {{ run.failed }}"
+    quiet: true
+
+- name: The other servers on again
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/servers/{{ servers[item] }}/actions/poweron"
+    method: POST
+    headers:
+      Authorization: Bearer {{ write_token }}
+    status_code: 201
+  loop: [mainbus-node-1, mainbus-node-3]
+  no_log: true
+
+- name: Clear the stub kubectl's calls
+  ansible.builtin.file:
+    path: "{{ kube_calls }}"
+    state: absent
+
+# ----------- a new environment key, which the project's SSH key is not yet
+- name: The environment's public key as mainbus reserve uploaded it
+  ansible.builtin.slurp:
+    src: "{{ env_dir }}/.secrets/id_ed25519.pub"
+  register: public_key_read
+
+- name: A new environment key, as the rebuild after a lost one makes
+  ansible.builtin.copy:
+    dest: "{{ env_dir }}/.secrets/id_ed25519.pub"
+    content: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKk2iNhd0xLFtIZb9bJhAtPcH1j3rQNgBOyS7zfFh8sT new\n"
+    mode: "0644"
+
+- name: A rebuild whose rescue system would refuse the new key
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/run.yml"
+  vars:
+    run_name: a rebuild with the project's SSH key still the old one
+    run_path: "{{ rebuild_play }}"
+    run_extra: "{{ rebuild_extra }}"
+
+- name: Read the stub kubectl's calls of the rebuild with the old project key
+  ansible.builtin.slurp:
+    src: "{{ kube_calls }}"
+  register: kube_read
+
+- name: Refused before any change, naming mainbus reserve
+  vars:
+    kube_lines: "{{ (kube_read.content | b64decode).splitlines() | map('regex_replace', '^[0-9]+ ', '') | list }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - kube_lines | select('search', kube_writes) | list == []
+      - >-
+        run.failed | select('search', "SSH key mainbus-hcloud-sample is not .*run mainbus reserve -e hcloud-sample")
+        | list | length == 1
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: The environment's key as it was
+  ansible.builtin.copy:
+    dest: "{{ env_dir }}/.secrets/id_ed25519.pub"
+    content: "{{ public_key_read.content | b64decode }}"
+    mode: "0644"
+
+- name: Clear the stub kubectl's calls again
+  ansible.builtin.file:
+    path: "{{ kube_calls }}"
+    state: absent
+
+# ------------------------ mainbus up while a server carries mainbus rebuild's mark
+- name: The mark of a mainbus rebuild that stopped
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/servers/{{ servers[node] }}"
+    method: PUT
+    headers:
+      Authorization: Bearer {{ write_token }}
+    body_format: json
+    body: {labels: "{{ server_objects[node].labels | combine({'mainbus/first-boot': 'rebuild'}) }}"}
+  no_log: true
+
+- name: The nodes' run of mainbus up
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/run.yml"
+  vars:
+    run_name: mainbus up with a server marked for its rebuild
+
+- name: Make up refuses the marked server, naming mainbus rebuild, and writes nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      - run.writes == []
+      - >-
+        run.failed | select('search', 'mainbus-node-2 is labelled mainbus/first-boot=rebuild: .*mainbus rebuild'
+                                      ~ ' -e hcloud-sample --node mainbus-node-2') | list | length == 1
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: The labels of the node as they were
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/servers/{{ servers[node] }}"
+    method: PUT
+    headers:
+      Authorization: Bearer {{ write_token }}
+    body_format: json
+    body: {labels: "{{ server_objects[node].labels }}"}
+  no_log: true
+
+# ------------------------------------------------------- the rebuild in place
+- name: What the node has before its rebuild
+  ansible.builtin.set_fact:
+    before:
+      server: "{{ server_objects[node] }}"
+      primary_ip: "{{ objects.primary_ips | selectattr('name', 'eq', node) | first }}"
+      known: "{{ known_lines | select('match', server_objects[node].public_net.ipv4.ip ~ ' ') | list }}"
+
+- name: The rebuild
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/run.yml"
+  vars:
+    run_name: the rebuild of mainbus-node-2
+    run_path: "{{ rebuild_play }}"
+    run_extra: "{{ rebuild_extra }}"
+
+- name: Read the stub after the rebuild
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/objects.yml"
+
+- name: Read the stub kubectl's calls of the rebuild
+  ansible.builtin.slurp:
+    src: "{{ kube_calls }}"
+  register: kube_read
+
+- name: Hetzner's writes, in this order, all on the node's own objects
+  vars:
+    in_order:
+      # node_rebuild: the server off, the VPN address to the peer, the mark.
+      - POST /servers/N/actions/poweroff
+      - POST /floating_ips/N/actions/assign
+      # The module's reload after an assign, an update with nothing in it.
+      - PUT /floating_ips/N
+      - PUT /servers/N
+      # hcloud_nodes: the seed Volume, rescue, the rebuild action, pending,
+      # the seed deleted, the labels back.
+      - POST /volumes
+      - POST /volumes/N/actions/attach
+      - POST /servers/N/actions/enable_rescue
+      - POST /servers/N/actions/poweron
+      - POST /servers/N/actions/rebuild
+      - PUT /servers/N
+      - POST /volumes/N/actions/detach
+      - DELETE /volumes/N
+      - PUT /servers/N
+    on_server: "{{ run.writes | select('match', '^(POST|PUT) /servers/') | list }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes | map('regex_replace', '[0-9]+', 'N') | list == in_order
+      - on_server | map('regex_search', '/servers/[0-9]+') | unique == ['/servers/' ~ servers[node]]
+      - run.log | selectattr('status', 'ge', 400) | list == []
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+- name: The VPN address went once, to the peer, before the disk was written; the rebuild used the snapshot
+  vars:
+    assigns: "{{ run.log | selectattr('path', 'search', '/floating_ips/[0-9]+/actions/assign$') | list }}"
+    rebuilds: "{{ run.log | selectattr('path', 'search', '/actions/rebuild$') | list }}"
+    puts: >-
+      {{ run.log | selectattr('method', 'eq', 'PUT') | selectattr('path', 'search', '/servers/')
+         | map(attribute='body.labels') | list }}
+    fip_puts: >-
+      {{ run.log | selectattr('method', 'eq', 'PUT') | selectattr('path', 'search', '/floating_ips/') | list }}
+  ansible.builtin.assert:
+    that:
+      - assigns | length == 1
+      - fip_puts | map(attribute='body') | reject('eq', {}) | list == []
+      - assigns[0].body.server == servers['mainbus-node-1']
+      - run.log.index(assigns[0]) < run.log.index(rebuilds[0])
+      - rebuilds | length == 1
+      - rebuilds[0].body.image | string == snapshot.json.id | string
+      - puts | map(attribute='mainbus/first-boot', default='done') | list == ['rebuild', 'pending', 'done']
+      - puts[-1] == before.server.labels
+    fail_msg: "{{ assigns | to_json }} {{ rebuilds | to_json }} {{ puts | to_json }}"
+    quiet: true
+
+- name: The same server, Primary IP and private IP; nothing created or deleted; the VPN address on the peer
+  vars:
+    server: "{{ server_objects[node] }}"
+    primary_ip: "{{ objects.primary_ips | selectattr('name', 'eq', node) | first }}"
+  ansible.builtin.assert:
+    that:
+      - server.id == before.server.id
+      - server.status == 'running'
+      - server.public_net.ipv4.id == before.server.public_net.ipv4.id
+      - primary_ip.id == before.primary_ip.id and primary_ip.assignee_id == server.id
+      - server.private_net | map(attribute='ip') | list == ['10.0.1.12']
+      - objects.servers | length == 3
+      - >-
+        objects.volumes | map(attribute='name') | select('match', node ~ '-') | sort
+        == [node ~ '-data', node ~ '-images']
+      - objects.floating_ips[0].server == servers['mainbus-node-1']
+      - run.writes | select('match', '^(POST /servers$|DELETE /servers/)') | list == []
+    fail_msg: "{{ server | to_json }} {{ primary_ip | to_json }}"
+    quiet: true
+
+- name: The node booted the rescue system, then its new disk once
+  vars:
+    of_node: "{{ boots | selectattr('server', 'eq', servers[node]) | list }}"
+  ansible.builtin.assert:
+    that:
+      - of_node | map(attribute='into') | list == ['rescue', 'disk', 'rescue', 'disk']
+      - of_node[-1].rebuilt | default(false)
+      - of_node[:-1] | selectattr('rebuilt', 'defined') | list == []
+    fail_msg: "{{ of_node | to_json }}"
+    quiet: true
+
+- name: The rescue system got the seed and formatted both Volumes; the new system's host key is recorded
+  vars:
+    address: "{{ before.server.public_net.ipv4.ip }}"
+    seeds: >-
+      {{ ssh | selectattr('host', 'eq', address) | selectattr('command', 'eq', 'bash -s')
+         | map(attribute='stdin') | list }}
+    known: "{{ known_lines | select('match', address ~ ' ') | list }}"
+  ansible.builtin.assert:
+    that:
+      - seeds | length == 2
+      - seeds[-1] is search('mkfs.ext4 -q -F -L longhorn "\$data"')
+      - seeds[-1] is search('mkfs.xfs -q -f -n ftype=1 -L rke2-images "\$images"')
+      - seeds[-1] is search('mkfs.ext4 -q -F -L combustion "\$seed"')
+      - known | length == 1
+      - known != before.known
+    fail_msg: "{{ known }} {{ before.known }}"
+    quiet: true
+
+# The stub kubectl logs, with each call, how many requests the stub API had
+# seen: Hetzner is first touched after the cluster's last read of step 3
+# (the drain and Longhorn's wait), the server is off before the etcd member
+# goes, and every change to the cluster comes before the mark.
+- name: The cluster's steps, as on libvirt, and their order against Hetzner's
+  vars:
+    lines: "{{ (kube_read.content | b64decode).splitlines() }}"
+    seen: "{{ lines | map('regex_replace', ' .*$', '') | map('int') | list }}"
+    calls: "{{ lines | map('regex_replace', '^[0-9]+ ', '') | list }}"
+    changed: "{{ calls | select('search', kube_writes) | list }}"
+    start: "{{ run_mark.json.length | int }}"
+    poweroff_at: >-
+      {{ start | int + run.log.index(run.log | selectattr('path', 'search', '/actions/poweroff$') | first) }}
+    mark_at: >-
+      {{ start | int + run.log.index(run.log | selectattr('method', 'eq', 'PUT')
+                                     | selectattr('path', 'search', '/servers/') | first) }}
+    remove_at: "{{ seen[calls.index(changed | select('search', 'member remove') | first)] }}"
+  ansible.builtin.assert:
+    that:
+      - changed[0] is search('^cordon ' ~ node ~ '$')
+      - changed | select('match', '^drain ' ~ node ~ ' ') | list | length == 1
+      - changed | select('search', 'patch nodes.longhorn.io ' ~ node ~ ' ') | list | length == 1
+      - >-
+        changed | select('search', 'exec etcd-mainbus-node-1 -- etcdctl .* member remove deadbeef$')
+        | list | length == 1
+      - changed | select('match', '^delete node ' ~ node ~ ' ') | list | length == 1
+      - changed | select('search', 'delete secret ' ~ node ~ '.node-password.rke2 ') | list | length == 1
+      - changed | select('search', 'delete --ignore-not-found replicas.longhorn.io pvc-a-r-2$') | list | length == 1
+      - changed | select('search', 'delete nodes.longhorn.io ' ~ node ~ ' ') | list | length == 1
+      - remove_at | int > poweroff_at | int
+      - seen | max <= mark_at | int
+      - seen[calls.index(changed[0])] <= poweroff_at | int
+    fail_msg: "poweroff at {{ poweroff_at }}, mark at {{ mark_at }}: {{ lines }}"
+    quiet: true
+
+# ------------------------------------------ the next mainbus up keeps the node
+- name: The nodes' run of mainbus up after the rebuild
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/run.yml"
+  vars:
+    run_name: mainbus up after the rebuild
+
+- name: Make up after the rebuild writes nothing and boots nothing
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - run.writes == []
+      - boots | length == 10
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}, boots {{ boots }}: {{ run.failed }}"
+    quiet: true
+
+# ------------------------- a mainbus rebuild that stopped after the mark
+# The cluster's steps done, the server off and marked, then enabling rescue
+# fails: the old disk is still there, and mainbus up would refuse the server.
+- name: The stub kubectl's calls and marks cleared
+  ansible.builtin.file:
+    path: "{{ kube_dir }}/{{ item }}"
+    state: absent
+  loop: [calls, node-deleted, lhnode-deleted]
+
+- name: What the node has before the rebuild that stops
+  ansible.builtin.set_fact:
+    before: "{{ before | combine({'boots': boots | selectattr('server', 'eq', servers[node]) | list}) }}"
+
+# Step 1 sees the VPN address on the peer; a keepalived moves it onto the
+# node while it drains.
+- name: The VPN Floating IP moves onto the node during its drain
+  ansible.builtin.copy:
+    dest: "{{ kube_dir }}/on-drain"
+    content: >-
+      {{ {'url': stub.url ~ '/floating_ips/' ~ objects.floating_ips[0].id ~ '/actions/assign',
+          'token': write_token, 'body': {'server': servers[node]}} | to_json }}
+    mode: "0600"
+  no_log: true
+
+- name: Enabling rescue on the node fails once
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/fail"
+    method: POST
+    body_format: json
+    body: {key: "POST /servers/{{ servers[node] }}/actions/enable_rescue", status: 422, code: invalid_input}
+
+- name: The rebuild that stops after the mark
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/run.yml"
+  vars:
+    run_name: a rebuild that stops after the mark
+    run_path: "{{ rebuild_play }}"
+    run_extra: "{{ rebuild_extra }}"
+
+- name: Read the stub after the rebuild that stopped
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/objects.yml"
+
+- name: Read the stub kubectl's calls of the rebuild that stopped
+  ansible.builtin.slurp:
+    src: "{{ kube_calls }}"
+  register: kube_read
+
+- name: Stopped with the node out of the cluster, the server off and marked, its disk the old one
+  vars:
+    assigns: "{{ run.log | selectattr('path', 'search', '/floating_ips/[0-9]+/actions/assign$') | list }}"
+    kube_lines: "{{ (kube_read.content | b64decode).splitlines() | map('regex_replace', '^[0-9]+ ', '') | list }}"
+    server: "{{ server_objects[node] }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int != 0
+      # The keepalived of the drain, then the run's: the address read again
+      # at the power off, given to the peer.
+      - >-
+        run.writes | map('regex_replace', '[0-9]+', 'N') | list
+        == ['POST /floating_ips/N/actions/assign', 'POST /servers/N/actions/poweroff',
+            'POST /floating_ips/N/actions/assign', 'PUT /floating_ips/N', 'PUT /servers/N', 'POST /volumes',
+            'POST /volumes/N/actions/attach', 'POST /servers/N/actions/enable_rescue']
+      - assigns | map(attribute='body.server') | list == [servers[node], servers['mainbus-node-1']]
+      - objects.floating_ips[0].server == servers['mainbus-node-1']
+      - run.failed | select('search', '^' ~ node ~ ':\s') | list | length == 1
+      - kube_lines | select('search', 'member remove') | list | length == 1
+      - kube_lines | select('match', '^delete node ' ~ node ~ ' ') | list | length == 1
+      - server.status == 'off'
+      - server.labels['mainbus/first-boot'] == 'rebuild'
+      - boots | selectattr('server', 'eq', servers[node]) | list == before.boots
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}: {{ run.failed }}"
+    quiet: true
+
+# The node is out of the cluster now: no Node, no etcd member, no replica,
+# no Longhorn node (the flag the stub kubectl's delete left).
+- name: The stub kubectl's answers without the node
+  ansible.builtin.copy:
+    dest: "{{ kube_dir }}/{{ item.key }}.json"
+    content: "{{ item.value | to_json }}"
+    mode: "0644"
+  loop: "{{ out_of_cluster | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  vars:
+    out_of_cluster:
+      nodes: {items: "{{ cluster.nodes['items'] | rejectattr('metadata.name', 'eq', node) | list }}"}
+      members: {members: "{{ cluster.members.members | rejectattr('name', 'match', node ~ '-') | list }}"}
+      health: "{{ cluster.health | rejectattr('endpoint', 'search', '10\\.0\\.1\\.12:') | list }}"
+      longhorn: {items: "{{ cluster.longhorn['items'] | rejectattr('spec.nodeID', 'eq', node) | list
+                            + cluster.longhorn['items'] | selectattr('kind', 'eq', 'Volume') | list | unique }}"}
+
+- name: Clear the stub kubectl's calls of the rebuild that stopped
+  ansible.builtin.file:
+    path: "{{ kube_calls }}"
+    state: absent
+
+- name: The next mainbus rebuild
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/run.yml"
+  vars:
+    run_name: the mainbus rebuild after the one that stopped
+    run_path: "{{ rebuild_play }}"
+    run_extra: "{{ rebuild_extra }}"
+
+- name: Read the stub after the next mainbus rebuild
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/objects.yml"
+
+- name: Read the stub kubectl's calls of the next mainbus rebuild
+  ansible.builtin.slurp:
+    src: "{{ kube_calls }}"
+  register: kube_read
+
+- name: The next mainbus rebuild finishes it from the rescue system, the seed it left reused
+  vars:
+    kube_lines: "{{ (kube_read.content | b64decode).splitlines() | map('regex_replace', '^[0-9]+ ', '') | list }}"
+    of_node: "{{ boots | selectattr('server', 'eq', servers[node]) | list }}"
+    rebuilds: "{{ run.log | selectattr('path', 'search', '/actions/rebuild$') | list }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - >-
+        run.writes | map('regex_replace', '[0-9]+', 'N') | list
+        == ['POST /servers/N/actions/enable_rescue', 'POST /servers/N/actions/poweron',
+            'POST /servers/N/actions/rebuild', 'PUT /servers/N', 'POST /volumes/N/actions/detach',
+            'DELETE /volumes/N', 'PUT /servers/N']
+      - run.writes | select('search', '^POST /servers/' ~ servers[node] ~ '/') | list | length == 3
+      - rebuilds[0].body.image | string == snapshot.json.id | string
+      - kube_lines | select('search', '^drain |member remove') | list == []
+      - of_node[before.boots | length:] | map(attribute='into') | list == ['rescue', 'disk']
+      - of_node[-1].rebuilt | default(false)
+      - server_objects[node].labels == before.server.labels
+      - server_objects[node].status == 'running'
+      - >-
+        objects.volumes | map(attribute='name') | select('match', node ~ '-') | sort
+        == [node ~ '-data', node ~ '-images']
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}, kubectl {{ kube_lines }}: {{ run.failed }}"
+    quiet: true
+
+# --------------------------------------------- the server gone, by hand
+# Created again on its Primary IP with its data and images Volumes, as mainbus
+# up would: no rebuild action. The node not Ready, its etcd member there.
+- name: The stub kubectl's answers with the node down
+  ansible.builtin.copy:
+    dest: "{{ kube_dir }}/{{ item.key }}.json"
+    content: "{{ item.value | to_json }}"
+    mode: "0644"
+  loop: "{{ down | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  vars:
+    down:
+      nodes:
+        items: >-
+          {{ cluster.nodes['items'] | rejectattr('metadata.name', 'eq', node) | list
+             + [{'metadata': {'name': node}, 'spec': {},
+                 'status': {'conditions': [{'type': 'Ready', 'status': 'Unknown'}]}}] }}
+      members: "{{ cluster.members }}"
+      health: >-
+        {{ cluster.health | rejectattr('endpoint', 'search', '10\.0\.1\.12:') | list
+           + [{'endpoint': 'https://10.0.1.12:2379', 'health': false}] }}
+      longhorn: "{{ cluster.longhorn }}"
+
+- name: The stub kubectl's calls and marks cleared again
+  ansible.builtin.file:
+    path: "{{ kube_dir }}/{{ item }}"
+    state: absent
+  loop: [calls, node-deleted, lhnode-deleted]
+
+- name: The node's server deleted by hand
+  ansible.builtin.uri:
+    url: "{{ stub.url }}/servers/{{ servers[node] }}"
+    method: DELETE
+    headers:
+      Authorization: Bearer {{ write_token }}
+  no_log: true
+
+- name: Read the stub without the server
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/objects.yml"
+
+- name: What the node has without its server
+  ansible.builtin.set_fact:
+    gone:
+      primary_ip: "{{ objects.primary_ips | selectattr('name', 'eq', node) | first }}"
+      volumes: "{{ objects.volumes | selectattr('name', 'in', [node ~ '-data', node ~ '-images']) | list }}"
+
+- name: The rebuild of a server that is gone
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/run.yml"
+  vars:
+    run_name: the rebuild of a server that is gone
+    run_path: "{{ rebuild_play }}"
+    run_extra: "{{ rebuild_extra }}"
+
+- name: Read the stub after the rebuild of a server that is gone
+  ansible.builtin.include_tasks: "{{ repo }}/tests/hcloud_nodes/objects.yml"
+
+- name: Created again on its Primary IP, with its data and images Volumes, and no rebuild action
+  vars:
+    creates: "{{ run.log | selectattr('method', 'eq', 'POST') | selectattr('path', 'search', '/servers$') | list }}"
+    server: "{{ server_objects[node] }}"
+    primary_ip: "{{ objects.primary_ips | selectattr('name', 'eq', node) | first }}"
+    volumes: "{{ objects.volumes | selectattr('name', 'in', [node ~ '-data', node ~ '-images']) | list }}"
+  ansible.builtin.assert:
+    that:
+      - run.rc | int == 0
+      - creates | length == 1
+      - creates[0].body.public_net.ipv4 | string == gone.primary_ip.id | string
+      - >-
+        gone.volumes | map(attribute='id') | map('string') | difference(creates[0].body.volumes | map('string'))
+        | list == []
+      - run.log | selectattr('path', 'search', '/actions/rebuild$') | list == []
+      - run.writes | select('match', '^DELETE /servers/') | list == []
+      - primary_ip.id == gone.primary_ip.id and primary_ip.assignee_id == server.id
+      - server.private_net | map(attribute='ip') | list == ['10.0.1.12']
+      - server.labels == before.server.labels
+      - volumes | map(attribute='id') | sort == gone.volumes | map(attribute='id') | sort
+      - volumes | map(attribute='server') | unique == [server.id]
+      - objects.servers | length == 3
+    fail_msg: "rc {{ run.rc }}, writes {{ run.writes }}, create {{ creates | to_json }}: {{ run.failed }}"
+    quiet: true

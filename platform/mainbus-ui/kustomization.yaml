@@ -1,0 +1,15 @@
+---
+# The MainBus UI (README.md). The namespace is in platform/namespaces, shared
+# with mainbus-ui-secrets; the secrets are per environment, in
+# clusters/<env>/secrets/mainbus-ui; the Ingress certificate is in
+# certificate/, its own Flux step; the PodMonitor is in monitoring/, applied
+# by mainbus-ui-monitoring, so the UI never waits for the monitoring stack.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - rbac.yaml
+  - deployment.yaml
+  - pdb.yaml
+  - service.yaml
+  - ingress.yaml
+  - networkpolicy.yaml

@@ -1,0 +1,17 @@
+---
+# Stops on a node with a snapshot nobody has booted yet
+# (node_maintenance_snapshot_pending, vars/main.yml). Used before
+# maintenance (main.yml) and by cluster_access (tasks_from:
+# check_no_pending_snapshot) before it changes /etc. Each caller passes
+# its own node_maintenance_snapshot_fail_msg.
+- name: Read the snapshot state
+  ansible.builtin.script:
+    cmd: snapshot-state.sh
+  register: node_maintenance_snapshot_cmd
+  changed_when: false
+
+- name: Check that no snapshot is pending
+  ansible.builtin.assert:
+    that: not node_maintenance_snapshot_pending
+    fail_msg: "{{ node_maintenance_snapshot_fail_msg }}"
+    quiet: true

@@ -1,0 +1,101 @@
+---
+# One case of stub_run.yml: set the VMs' state, the autostart flag and, for
+# a stale network, a DNS host the template does not have in both the
+# persistent and the running definition; run the role; check what virsh was
+# asked and what the network looks like afterwards.
+- name: Forget earlier calls ({{ case.name }})
+  ansible.builtin.file:
+    path: "{{ calls }}"
+    state: absent
+
+- name: Set the domains' state ({{ case.name }})
+  ansible.builtin.copy:
+    dest: "{{ stub_dir }}/doms/{{ item }}"
+    content: "{{ 'running' if case.running else 'shut off' }}\n"
+    mode: "0600"
+  loop: "{{ domains }}"
+
+# The backup store, which only `start` counts (env_power passes it as
+# libvirt_network_pending_also).
+- name: Set the backup store's state ({{ case.name }})
+  when: case.store is defined
+  ansible.builtin.copy:
+    dest: "{{ stub_dir }}/doms/{{ store }}"
+    content: "{{ case.store }}\n"
+    mode: "0600"
+
+- name: Set autostart ({{ case.name }})
+  ansible.builtin.copy:
+    dest: "{{ stub_dir }}/autostart"
+    content: "{{ case.autostart }}\n"
+    mode: "0600"
+
+- name: Make the network's definitions stale ({{ case.name }})
+  when: case.stale
+  ansible.builtin.replace:
+    path: "{{ item }}"
+    regexp: "<dns>"
+    replace: "<dns>\n    <host ip='10.77.0.99'><hostname>old.example</hostname></host>"
+  loop: ["{{ persistent }}", "{{ live }}"]
+
+# A network MainBus defined before it wrote the metadata (local's until its
+# first `up` with it): the same definition without it, running too.
+- name: Take the metadata out of the network's definitions ({{ case.name }})
+  when: case.legacy | default(false)
+  ansible.builtin.replace:
+    path: "{{ item }}"
+    regexp: '\n?[ \t]*<metadata>(.|\n)*?</metadata>'
+    replace: ""
+  loop: "{{ [persistent] + ([live] if live is file else []) }}"
+
+- name: Run the role ({{ case.name }})
+  ansible.builtin.include_role:
+    name: libvirt_network
+    tasks_from: "{{ case.tasks_from | default('network') }}"
+  vars:
+    libvirt_network_virsh: "{{ stub }}"
+    libvirt_network_pending_also: "{{ [store] if case.store is defined else [] }}"
+
+- name: Read the calls ({{ case.name }})
+  ansible.builtin.slurp:
+    src: "{{ calls }}"
+  register: calls_file
+
+- name: Read the network afterwards ({{ case.name }})
+  ansible.builtin.stat:
+    path: "{{ live }}"
+  register: live_stat
+
+- name: Check the calls and the definitions ({{ case.name }})
+  vars:
+    called: "{{ (calls_file.content | b64decode).splitlines() | map('split', ' ') | map('first') | list }}"
+    persistent_xml: "{{ lookup('ansible.builtin.file', persistent) }}"
+    live_xml: "{{ lookup('ansible.builtin.file', live) if live_stat.stat.exists else '' }}"
+  ansible.builtin.assert:
+    that:
+      - ('net-define' in called) == (case.tasks_from | default('network') == 'network')
+      - (libvirt_network_defined is changed) == case.changed
+      - ('net-destroy' in called) == case.destroy
+      - ('net-start' in called) == case.start
+      - ('net-autostart' in called) == case.disable
+      - (libvirt_network_pending_warning is not skipped) == case.warn
+      - persistent_xml is search('<uuid>' ~ stub_uuid ~ '</uuid>')
+      - persistent_xml is not search('old.example')
+      - persistent_xml is search('<hostname>api\.')
+      # Whose network it is, in every definition up writes.
+      - persistent_xml is search('<mainbus:network xmlns:mainbus=.' ~ (mainbus_vm_namespace | regex_escape))
+      - persistent_xml is search('<mainbus:environment>' ~ mainbus_environment ~ '</mainbus:environment>')
+      # With VMs running the old definition keeps running; after `start`'s
+      # check the network is stopped, for env_power to start it; otherwise
+      # it runs the definition just written. A running network that only
+      # gained the metadata keeps running without it: nothing else differs.
+      - >-
+        (live_xml is search('old.example')) if case.warn
+        else (not live_stat.stat.exists) if case.tasks_from | default('') == 'pending'
+        else (live_xml is not search('<metadata>')
+              and live_xml == persistent_xml | regex_replace('\n?[ \t]*<metadata>(.|\n)*?</metadata>', ''))
+             if case.legacy | default(false) and case.running
+        else live_xml == persistent_xml
+      - lookup('ansible.builtin.file', stub_dir ~ '/autostart') == 'no'
+    fail_msg: "{{ case.name }}: calls {{ calls_file.content | b64decode }}"
+    quiet: true

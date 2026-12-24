@@ -1,0 +1,121 @@
+---
+# One case of stub_run.yml: sh changes the stub directory before the
+# preflight, undo puts it back after; problems are the patterns the one
+# message must show, one problem each, and nothing more; warnings the
+# patterns of what it could not check.
+- name: Prepare the case ({{ case.name }})
+  ansible.builtin.shell:
+    cmd: "{{ case.sh }}"
+    chdir: "{{ stub_dir }}"
+    executable: /bin/bash
+  changed_when: true
+  when: case.sh is defined
+
+- name: The environment's domain ({{ case.name }})
+  ansible.builtin.copy:
+    dest: "{{ stub_dir }}/domain.xml"
+    content: "{{ ours }}"
+    mode: "0644"
+  when: case.xml | default(false)
+
+# Facts, above the inventory and the play's own values, for this case only.
+- name: The environment of the case ({{ case.name }})
+  ansible.builtin.set_fact:
+    mainbus_env: >-
+      {{ (test_env_edited if case.env_edit | default(false) else test_env)
+         | dict2items | rejectattr('key', 'eq', 'libvirt' if case.no_libvirt | default(false) else '')
+         | items2dict
+         | combine({'network': {'encrypt_pod_traffic': true}} if case.env_encrypt | default(false) else {},
+                   recursive=true)
+         | combine(case.env_merge | default({}), recursive=true) }}
+    # The environments next to this one (mainbus_env_cross_problems): the
+    # inventory's, or the case's own directory.
+    mainbus_env_dir: "{{ (stub_dir ~ '/' ~ case.env_dir) if case.env_dir is defined else inventory_dir | dirname }}"
+    # The registered environment repositories: none but the case's own,
+    # never the workstation's registry.
+    mainbus_env_repos: "{{ [stub_dir ~ '/' ~ case.repo] if case.repo is defined else [] }}"
+    mainbus_flux_sync: >-
+      {{ test_flux_sync | combine({'url': case.flux_url | default(test_flux_sync.url),
+                                   'ref': case.flux_ref | default(test_flux_sync.ref)}) }}
+    mainbus_code: >-
+      {{ test_code | combine({'url': case.code_url | default(test_code.url),
+                              'ref': case.code_ref | default(test_code.ref)}) }}
+    mainbus_typed_secrets: >-
+      {{ test_typed + ([{'file': 'mail/mail-new.sops.yaml', 'name': 'mail-new', 'namespace': 'mail',
+                         'keys': ['TOKEN']}] if case.typed_extra | default(false) else []) }}
+
+- name: Note the time ({{ case.name }})
+  ansible.builtin.set_fact:
+    case_start: "{{ now().timestamp() }}"
+
+- name: Run the preflight ({{ case.name }})
+  # The stub virsh for hypervisor_check, ahead of any real one.
+  environment:
+    PATH: "{{ stub_dir }}/path:{{ lookup('ansible.builtin.env', 'PATH') }}"
+  block:
+    - name: Include the preflight ({{ case.name }})
+      ansible.builtin.include_role:
+        name: preflight
+      vars:
+        preflight_command: "{{ case.command | default('up') }}"
+        preflight_checks: "{{ case.checks | default(test_checks) }}"
+        preflight_system_tools: "{{ case.system_tools | default(test_system_tools) }}"
+        preflight_docker_check: "{{ case.docker | default('true') }}"
+        preflight_cluster_required: "{{ case.required | default(false) }}"
+        preflight_pod_network_change: "{{ case.backend_change | default(false) }}"
+        mainbus_maintenance_now: "{{ case.now | default(now().timestamp() | int) }}"  # noqa: var-naming[no-role-prefix]
+        mainbus_maintenance_reason: "{{ case.reason | default('') }}"  # noqa: var-naming[no-role-prefix]
+
+    - name: Passed ({{ case.name }})
+      ansible.builtin.set_fact:
+        case_message: ""
+  rescue:
+    - name: Keep the refusal ({{ case.name }})
+      ansible.builtin.set_fact:
+        case_message: "{{ ansible_failed_result.msg | default('failed without a message') }}"
+
+- name: How long the preflight took ({{ case.name }})
+  ansible.builtin.debug:
+    msg: "{{ case.name }}: {{ '%.1f' | format(now().timestamp() - case_start | float) }} s"
+  when: case.timed | default(false)
+
+- name: Refused exactly with the problems of the case, in one message ({{ case.name }})
+  ansible.builtin.assert:
+    that:
+      - preflight_result.problems | length == case.problems | default([]) | length
+      - (case_message == '') == (case.problems | default([]) | length == 0)
+      - case_message == '' or case_message is search('Nothing was changed')
+      - preflight_done | bool == (case_message == '')
+    fail_msg: "{{ case.name }}: {{ preflight_result | to_nice_json }}"
+    quiet: true
+
+- name: Every problem of the case is in the message ({{ case.name }})
+  ansible.builtin.assert:
+    that: case_message is search(item)
+    fail_msg: "{{ case.name }}: '{{ item }}' not in: {{ case_message }}"
+    quiet: true
+  loop: "{{ case.problems | default([]) }}"
+
+- name: Every warning of the case is shown ({{ case.name }})
+  ansible.builtin.assert:
+    that:
+      - preflight_result.warnings | length == case.warnings | default([]) | length
+      - preflight_result.warnings | join(' ') is search(item)
+    fail_msg: "{{ case.name }}: '{{ item }}' not in: {{ preflight_result.warnings }}"
+    quiet: true
+  loop: "{{ case.warnings | default([]) }}"
+
+- name: No warning when the case expects none ({{ case.name }})
+  ansible.builtin.assert:
+    that: preflight_result.warnings | length == 0
+    fail_msg: "{{ case.name }}: {{ preflight_result.warnings }}"
+    quiet: true
+  when: case.warnings is not defined
+
+- name: Undo the case ({{ case.name }})
+  ansible.builtin.shell:
+    cmd: "{{ case.undo }}"
+    chdir: "{{ stub_dir }}"
+    executable: /bin/bash
+  changed_when: true
+  when: case.undo is defined

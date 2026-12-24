@@ -1,0 +1,12 @@
+---
+# The VPN clients' resolver (README.md). Its own namespace, not mainbus-vpn:
+# Pod Security is per namespace, wg-portal needs NET_ADMIN, root and an
+# unsafe sysctl, and these pods meet restricted, so this namespace enforces
+# it. Stateless and holds no volume, so it can be pruned. No secrets, so it
+# is here rather than in platform/namespaces.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mainbus-vpn-dns
+  labels:
+    pod-security.kubernetes.io/enforce: restricted

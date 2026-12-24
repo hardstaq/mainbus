@@ -1,0 +1,15 @@
+---
+# Traefik on Hetzner Cloud (ADR-0038, "Addresses"): no LoadBalancer Service.
+# The Hetzner Load Balancer sends 80 and 443 with PROXY protocol to
+# Traefik's host ports over the private network, so the chart's Service is a
+# ClusterIP, and Traefik trusts PROXY protocol and forwarded headers from the
+# Load Balancer's address alone (${ingress_trusted_ips}). Selected by `components: [hcloud]` in
+# clusters/<env>/traefik.yaml; the libvirt files in ../ stay as they are.
+# See ../README.md, "On Hetzner Cloud".
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  # valuesContent is one string: the whole hcloud values replace it, and
+  # mainbus test checks they equal ../helmchartconfig.yaml's but for the
+  # service block and the trusted IPs.
+  - path: helmchartconfig.yaml

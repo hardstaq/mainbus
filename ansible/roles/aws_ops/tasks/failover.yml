@@ -1,0 +1,103 @@
+---
+# mainbus failover [node] on aws (https://docs.hardstaq.com/mainbus/aws.html#status-drift-and-failover),
+# break-glass with the cluster_failover key, which can move the VPN address
+# and nothing else: the floating secondary address aws.network.vpn_private_ip
+# assigned to the node's network interface (AllowReassignment takes it from
+# the holder), then the VPN's Elastic IP associated to it
+# (AllowReassociation), then both read back. The node given, or the first
+# running node of the inventory that does not hold it. keepalived's
+# reconcile on the nodes does the same on its own; this is for when it
+# cannot.
+- name: Stop without the VPN's Elastic IP in provider.yml
+  ansible.builtin.assert:
+    that: aws_ops_vpn_allocation | length > 0
+    fail_msg: >-
+      provider.yml of {{ aws_ops_env }} names no VPN Elastic IP (mainbus_provider_aws.vpn_allocation_id): run mainbus
+      reserve -e {{ aws_ops_env }} first. Nothing was called.
+    quiet: true
+
+- name: The key is the environment's
+  ansible.builtin.include_role:
+    name: aws_reserve
+    tasks_from: identity
+  vars:
+    aws_reserve_identity_kind: cluster_failover
+
+- name: The VPN address, every call on the region
+  module_defaults:
+    mainbus_aws:
+      kind: cluster_failover
+      region: "{{ mainbus_aws_region }}"
+      endpoint_override: "{{ mainbus_aws_endpoint_override }}"
+  block:
+    - name: Look up the environment's instances
+      mainbus_aws:
+        kind: cluster_failover
+        service: ec2
+        action: DescribeInstances
+        params:
+          Filter: "{{ aws_ops_tag_filter }}"
+        paginate: true
+      register: aws_ops_instances
+
+    - name: Look up who holds the VPN address
+      ansible.builtin.include_tasks: vpn.yml
+
+    - name: Where it goes
+      ansible.builtin.set_fact:
+        aws_ops_from: "{{ aws_ops_vpn.eip_node }}"
+        aws_ops_to: >-
+          {{ aws_ops_instances.result | aws_ops_instances(aws_ops_env)
+             | aws_ops_failover(aws_ops_nodes, aws_ops_vpn.eip_node, aws_ops_failover_to) }}
+
+    - name: Stop when there is no node to move it to
+      ansible.builtin.assert:
+        that: aws_ops_to.problem | length == 0
+        fail_msg: "{{ aws_ops_to.problem }} Nothing was changed."
+        quiet: true
+
+    - name: Assign the floating address to {{ aws_ops_to.node }}
+      mainbus_aws:
+        kind: cluster_failover
+        service: ec2
+        action: AssignPrivateIpAddresses
+        params:
+          NetworkInterfaceId: "{{ aws_ops_node_enis[aws_ops_to.node] }}"
+          PrivateIpAddress: ["{{ aws_ops_vpn_ip }}"]
+          AllowReassignment: true
+      when: aws_ops_vpn.floating != [aws_ops_to.node]
+
+    - name: Associate the VPN's Elastic IP to it
+      mainbus_aws:
+        kind: cluster_failover
+        service: ec2
+        action: AssociateAddress
+        params:
+          AllocationId: "{{ aws_ops_vpn_allocation }}"
+          NetworkInterfaceId: "{{ aws_ops_node_enis[aws_ops_to.node] }}"
+          PrivateIpAddress: "{{ aws_ops_vpn_ip }}"
+          AllowReassociation: true
+      when: aws_ops_vpn.eip_node != aws_ops_to.node or aws_ops_vpn.eip_private_ip != aws_ops_vpn_ip
+
+    - name: Read it back
+      ansible.builtin.include_tasks: vpn.yml
+
+    - name: Stop unless the node holds both, {{ aws_ops_to.node }}
+      ansible.builtin.assert:
+        that:
+          - aws_ops_vpn.eip_node == aws_ops_to.node
+          - aws_ops_vpn.eip_private_ip == aws_ops_vpn_ip
+          - aws_ops_vpn.floating == [aws_ops_to.node]
+        fail_msg: >-
+          After the move AWS says: the Elastic IP {{ aws_ops_vpn.public_ip }} on {{ aws_ops_vpn.eip_node or 'nothing' }}
+          ({{ aws_ops_vpn.eip_private_ip or '-' }}), {{ aws_ops_vpn_ip }} on {{ aws_ops_vpn.floating | join(', ')
+          or 'no node' }}. Run mainbus failover -e {{ aws_ops_env }} {{ aws_ops_to.node }} again, or look at the
+          addresses in the console.
+        quiet: true
+
+- name: The VPN address
+  ansible.builtin.debug:
+    msg: >-
+      The VPN address {{ aws_ops_vpn.public_ip }} ({{ aws_ops_vpn_ip }}) is on {{ aws_ops_to.node }}
+      {{- (', moved from ' ~ aws_ops_from) if aws_ops_from and aws_ops_from != aws_ops_to.node else '' }}.
+      keepalived's reconcile on the nodes keeps it with its MASTER from now on.

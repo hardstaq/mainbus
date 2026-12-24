@@ -1,0 +1,15 @@
+---
+# One fixture (item) of render.yml's last play: its verdict, or "error"
+# when the judgement fails.
+- name: Judge {{ item.key }}
+  block:
+    - name: Judge crictl info {{ item.key }}
+      ansible.builtin.set_fact:
+        crictl_verdicts: >-
+          {{ crictl_verdicts | default({}) | combine({item.key: rke2_server_nonroot_devices_running | bool}) }}
+      vars:
+        rke2_server_crictl_info: {rc: 0, stdout: "{{ item.value | to_json }}"}
+  rescue:
+    - name: Record the error for {{ item.key }}
+      ansible.builtin.set_fact:
+        crictl_verdicts: "{{ crictl_verdicts | default({}) | combine({item.key: 'error'}) }}"

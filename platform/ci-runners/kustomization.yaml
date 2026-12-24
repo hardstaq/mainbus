@@ -1,0 +1,20 @@
+---
+# The CI runners (README.md). The namespace is in
+# platform/namespaces, shared with ci-runners-secrets; the secrets are per
+# environment, in clusters/<env>/secrets/ci-runners; the certificate whose
+# ca.crt the pods trust git.<domain> with is applied by forgejo-certificate
+# (platform/forgejo/certificate/ci-runners.yaml); the PodMonitor is in
+# monitoring/, applied by ci-runners-monitoring. Not listed: job-pod.yaml,
+# the reference copy of the Job the spawner creates per job, and
+# job-image/, the job image's Dockerfile.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - admission.yaml
+  - clusternetworkpolicy.yaml
+  - networkpolicy.yaml
+  - quota.yaml
+  - rbac.yaml
+  - config.yaml
+  - cache.yaml
+  - deployment.yaml

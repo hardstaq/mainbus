@@ -1,0 +1,35 @@
+---
+# A node whose first boot is done: its tags and metadata options converged,
+# started when it is stopped. Nothing else: no volume, image or type change
+# (a changed aws.instance_type is only a warning, tasks/main.yml), since a
+# node is rebuilt, never patched. Writes only what differs, so a second
+# run reads only.
+- name: The instance of {{ aws_nodes_node }}
+  ansible.builtin.set_fact:
+    aws_nodes_instance_id: "{{ aws_nodes_instances[aws_nodes_node].id }}"
+    aws_nodes_kept: "{{ aws_nodes_instances[aws_nodes_node] }}"
+
+- name: Converge the tags of {{ aws_nodes_node }}
+  mainbus_aws:
+    service: ec2
+    action: CreateTags
+    params:
+      ResourceId: ["{{ aws_nodes_instance_id }}"]
+      Tag: "{{ aws_nodes_instance_tags | mainbus_aws_tag_list }}"
+  when: aws_nodes_kept.tags | combine(aws_nodes_instance_tags) != aws_nodes_kept.tags
+
+- name: Converge the metadata options of {{ aws_nodes_node }}
+  mainbus_aws:
+    service: ec2
+    action: ModifyInstanceMetadataOptions
+    params: "{{ aws_nodes_metadata | combine({'InstanceId': aws_nodes_instance_id}) }}"
+  when: >-
+    aws_nodes_kept.metadata != {'httpTokens': aws_nodes_metadata.HttpTokens,
+                                'httpPutResponseHopLimit': aws_nodes_metadata.HttpPutResponseHopLimit | string,
+                                'httpEndpoint': aws_nodes_metadata.HttpEndpoint,
+                                'instanceMetadataTags': aws_nodes_metadata.InstanceMetadataTags}
+
+# mainbus up brings every node up: the plays after this one need SSH to it.
+- name: Start the node when it is not running ({{ aws_nodes_node }})
+  ansible.builtin.include_tasks: running.yml
+  when: aws_nodes_kept.state != 'running'

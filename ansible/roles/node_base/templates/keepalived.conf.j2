@@ -1,0 +1,73 @@
+# Managed by MainBus (node_base, ADR-0038 "Addresses"). Changes here are
+# overwritten.
+#
+# keepalived elects which server reconciles the VPN Floating IP; it moves
+# no address itself. The Floating IP stays on lo of every server
+# (mainbus-addresses.service), and only mainbus-vpn-address, run on the
+# MASTER, asks Hetzner to route it here. So the instance has no virtual
+# address (no_virtual_ipaddress): keepalived removes its virtual addresses
+# on leaving MASTER, which would take a real one off this server.
+#
+# keepalived 2.3.1+git86.59c39afe (Leap Micro 6.2's): no_virtual_ipaddress
+# is accepted in any VRRP version outside strict mode (vrrp.c,
+# vrrp_complete_instance); unicast adverts from an address that is not a
+# unicast_peer are dropped only with check_unicast_src (vrrp.c,
+# vrrp_check_packet), so it is set. The host firewall admits VRRP only on
+# the private interface and only from the nodes (node_firewall).
+{% if mainbus_provider == 'aws' %}
+#
+# On aws (ADR-0046, "VPN address"): the same election, the reconcile asks
+# AWS to associate the VPN's Elastic IP with the floating private address
+# on this node's network interface, which holds mainbus_node_ip and is the
+# "private interface" above; VPCs are layer 3 as Hetzner's Networks.
+{% endif %}
+
+global_defs {
+    router_id {{ node_base_node }}
+    # The scripts below run as root and must not be writable by anyone
+    # else (keepalived checks their path).
+    script_user root
+    enable_script_security
+}
+
+# The local etcd member's /health (mainbus-etcd-health: curl --max-time 2).
+# Failing fall times in a row puts this server in FAULT: never MASTER while
+# its member has no leader or no quorum.
+vrrp_script mainbus_etcd {
+    script "{{ node_base_keepalived_dir }}/etcd-health {{ node_base_etcd_health_url }}"
+    interval {{ node_base_vrrp_check_interval }}
+    timeout {{ node_base_vrrp_check_interval + 1 }}
+    fall {{ node_base_vrrp_check_fall }}
+    rise {{ node_base_vrrp_check_rise }}
+}
+
+vrrp_instance mainbus_vpn {
+    # Every server starts as BACKUP: nopreempt needs it, and a returning
+    # server never takes the role back from a healthy MASTER.
+    state BACKUP
+    nopreempt
+    version 3
+    interface {{ node_base_keepalived_interface }}
+    virtual_router_id {{ node_base_vrrp_router_id }}
+    # By inventory order: {{ groups['rke2_servers'] | join(', ') }}.
+    priority {{ node_base_vrrp_priority }}
+    # A BACKUP takes over about 3.6 s after the last advert (RFC 5798).
+    advert_int 1
+    # Unicast over the private Network: Hetzner's Networks are layer 3, no
+    # multicast.
+    unicast_src_ip {{ mainbus_node_ip }}
+    unicast_peer {
+{% for peer in node_base_vrrp_peers %}
+        {{ peer }}
+{% endfor %}
+    }
+    check_unicast_src
+    no_virtual_ipaddress
+    track_script {
+        mainbus_etcd
+    }
+    notify_master "{{ node_base_keepalived_dir }}/notify MASTER"
+    notify_backup "{{ node_base_keepalived_dir }}/notify BACKUP"
+    notify_fault "{{ node_base_keepalived_dir }}/notify FAULT"
+    notify_stop "{{ node_base_keepalived_dir }}/notify STOP"
+}

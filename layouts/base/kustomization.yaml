@@ -1,0 +1,151 @@
+---
+# The Flux Kustomizations every environment runs, whatever its provider
+# (ADR-0040, layouts/README.md). Never applied alone: layouts/libvirt and
+# layouts/hcloud add each provider's Traefik and wg-portal, and the
+# Kustomization platform of an environment repository's
+# clusters/<env>/platform.yaml applies one of them through the GitRepository
+# mainbus. The platform ones read that source; the secrets ones read the
+# environment's own, flux-system, at ./clusters/<env>/secrets/<component>.
+# Platform components are added here one at a time, each under platform/. The
+# environment's values come from environment.yml, as variables substituted
+# from the ConfigMap mainbus-environment (layouts/README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespaces.yaml
+  - longhorn.yaml
+  - cnpg.yaml
+  - db.yaml
+  # >>> backups (ADR-0031): the gateway and its keys, Longhorn's
+  # jobs, the Barman Cloud plugin the platform database archives through, and the platform database's
+  # base backups >>>
+  - backup-secrets.yaml
+  - backup.yaml
+  # The customer databases' gateway (ADR-0045), apart from backup.
+  - customer-backup.yaml
+  - longhorn-backup.yaml
+  - barman-cloud.yaml
+  # The platform database's base backups, after db and backup.
+  - db-backup.yaml
+  # <<< backups <<<
+  - cert-manager.yaml
+  - mainbus-ca.yaml
+  - monitoring-metrics-certificate.yaml
+  - monitoring-metrics.yaml
+  - monitoring-logs.yaml
+  - monitoring-collector.yaml
+  # Monitoring scrapes the platform database's instances, after monitoring (not before the platform database).
+  - db-monitoring.yaml
+  # Alloy scrapes Traefik, after monitoring-metrics (not before Traefik).
+  - traefik-monitoring.yaml
+  # >>> Monitoring scrapes cert-manager, the CloudNativePG operator and the
+  # Flux Operator, each after monitoring-metrics, so none of them waits for
+  # monitoring (https://docs.hardstaq.com/mainbus/alerts.html) >>>
+  - cert-manager-monitoring.yaml
+  - cnpg-monitoring.yaml
+  - flux-monitoring.yaml
+  # Alloy scrapes the backup gateway, after monitoring-metrics and backup.
+  - backup-monitoring.yaml
+  # <<< Monitoring scrapes <<<
+  # >>> MainBus's own alerts (https://docs.hardstaq.com/mainbus/alerts.html), after monitoring-metrics >>>
+  - monitoring-alerts.yaml
+  # <<< MainBus's own alerts <<<
+  # >>> groups 1B: grafana-network >>>
+  # Who may reach Loki, Prometheus and Alertmanager: policies of Calico's
+  # tier kube-admin (after calico-tiers), after monitoring-metrics.
+  - monitoring-network.yaml
+  # <<< groups 1B: grafana-network <<<
+  # Forgejo with its database role and secrets.
+  - db-secrets.yaml
+  - forgejo-secrets.yaml
+  # >>> Forgejo sign-in through authentik: the certificate whose ca.crt Forgejo
+  # trusts authentik with, applied before the pod >>>
+  - forgejo-certificate.yaml
+  # <<< Forgejo sign-in <<<
+  - forgejo.yaml
+  # Alloy scrapes Forgejo, after the monitoring stack and Forgejo (not
+  # before Forgejo).
+  - forgejo-monitoring.yaml
+  # >>> Support organisation (ADR-0025), after Forgejo >>>
+  - forgejo-support.yaml
+  # <<< Support organisation <<<
+  # >>> Vaultwarden, with its database role (db-secrets) >>>
+  - vaultwarden-secrets.yaml
+  # >>> Vaultwarden's sign-in through authentik: the certificate whose ca.crt
+  # Vaultwarden trusts authentik with, applied before the pod >>>
+  - vaultwarden-certificate.yaml
+  # <<< Vaultwarden's sign-in <<<
+  - vaultwarden.yaml
+  # <<< Vaultwarden <<<
+  # >>> authentik (ADR-0008) with its database role and secrets, and
+  # Grafana's OIDC client secret (monitoring-secrets) >>>
+  - authentik-secrets.yaml
+  - authentik.yaml
+  # Alloy scrapes authentik, after the monitoring stack and authentik (not
+  # before authentik).
+  - authentik-monitoring.yaml
+  - monitoring-secrets.yaml
+  # <<< authentik <<<
+  # >>> Support links on authentik's login page (ADR-0025), after authentik >>>
+  - authentik-support.yaml
+  # <<< Support links on authentik's login page <<<
+  # >>> Cluster access through authentik (ADR-0017): RBAC for authentik groups >>>
+  - cluster-access.yaml
+  # <<< Cluster access <<<
+  # >>> Cluster UI (Headlamp, ADR-0017), with its OIDC client secret >>>
+  - headlamp-secrets.yaml
+  - headlamp-certificate.yaml
+  - headlamp.yaml
+  # <<< Cluster UI <<<
+  # >>> VPN (wg-portal, ADR-0026), with its database role, its authentik client
+  # secret (authentik-secrets) and its certificate >>>
+  - wg-portal-secrets.yaml
+  - wg-portal-certificate.yaml
+  # wg-portal.yaml is the provider's.
+  # The VPN clients' resolver, and Alloy scraping it after the monitoring
+  # stack (not before the resolver).
+  - vpn-dns.yaml
+  - vpn-dns-monitoring.yaml
+  # Alloy scrapes wg-portal, after the monitoring stack and wg-portal (not
+  # before the VPN); wg-portal.yaml is the provider's.
+  - wg-portal-monitoring.yaml
+  # <<< VPN <<<
+  # >>> VPN leavers job >>>
+  - vpn-leavers-secrets.yaml
+  - vpn-leavers.yaml
+  # <<< VPN leavers <<<
+  # >>> MainBus UI, with its
+  # authentik client secret (authentik-secrets) and its certificate >>>
+  - mainbus-ui-secrets.yaml
+  - mainbus-ui-certificate.yaml
+  - mainbus-ui.yaml
+  # Alloy scrapes the UI, after the monitoring stack (not before the UI).
+  - mainbus-ui-monitoring.yaml
+  # <<< MainBus UI <<<
+  # >>> Mail Relay (ADR-0018), with the owner's upstream credential >>>
+  - mail-relay-secrets.yaml
+  - mail-relay.yaml
+  # No platform pod but the relay's reaches an SMTP port (after Calico's
+  # tiers, below).
+  - mail-egress.yaml
+  # <<< Mail Relay <<<
+  # >>> Customer namespaces (ADR-0024): policies and the network boundary
+  # (after Calico's tiers), the customer repository in Forgejo, the account
+  # Flux reads it with, and its sync >>>
+  - calico-tiers.yaml
+  - customer-policy.yaml
+  - customer-objects-secrets.yaml
+  - forgejo-customer-objects.yaml
+  - customer-objects.yaml
+  # <<< Customer namespaces <<<
+  # >>> CI runners (platform/ci-runners): the spawner, the cache server and mainbus-ci's
+  # quota, policies and boundary, after customer-policy (its PriorityClass)
+  # and forgejo-customer-objects (the account mainbus-ci) >>>
+  - ci-runners-secrets.yaml
+  - ci-runners.yaml
+  # Alloy scrapes the spawner, after the monitoring stack (not before CI).
+  - ci-runners-monitoring.yaml
+  # <<< CI runners <<<
+  # Traefik and wg-portal are each provider's (layouts/libvirt,
+  # layouts/hcloud); the virtual machines are the Component
+  # layouts/components/vms.

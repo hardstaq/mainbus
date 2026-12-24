@@ -1,0 +1,38 @@
+---
+# Forgejo's metrics (/metrics on the chart's Service forgejo-http, port
+# http, 3000), scraped by Alloy (ADR-0012). No token:
+# metrics behind the VPN are open (README.md,
+# "Configuration choices", Metrics), so no authorization and no Secret for
+# Alloy to read. The selector is the labels chart 17.3.1 gives forgejo-http
+# (templates/gitea/http-svc.yaml, read with helm template); component http
+# leaves out forgejo-ssh. No NetworkPolicy selects Forgejo's pod, so Alloy
+# reaches it from the nodes' host network.
+#
+# interval and scrapeTimeout: authentik's (platform/authentik/monitoring),
+# 30 s and 20 s. The answer comes from the same process that serves the web
+# UI and Git, and Forgejo counts its objects in the database on each scrape
+# (gitea_repositories, gitea_users and the rest), so under load it can answer
+# late for the same reason authentik's server does.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: forgejo
+  namespace: mainbus-forgejo
+  labels:
+    app.kubernetes.io/name: forgejo
+    app.kubernetes.io/instance: forgejo
+    app.kubernetes.io/component: http
+spec:
+  endpoints:
+    - port: http
+      interval: 30s
+      scrapeTimeout: 20s
+      path: /metrics
+  namespaceSelector:
+    matchNames:
+      - mainbus-forgejo
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: forgejo
+      app.kubernetes.io/instance: forgejo
+      app.kubernetes.io/component: http

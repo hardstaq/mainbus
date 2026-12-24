@@ -1,0 +1,32 @@
+---
+# The support organisation (ADR-0025, platform/forgejo/README.md "Support
+# organisation"): a Job that creates and converges it through Forgejo's API.
+# After forgejo, which is Ready once the HelmRelease is, so Forgejo answers
+# when the Job starts (the Job still waits for it). wait: Ready once the Job
+# has completed; a failed Job leaves this Kustomization failed. Its own
+# Kustomization so a failed bootstrap does not mark Forgejo itself as failed.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: forgejo-support
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: forgejo
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/forgejo/support
+  prune: true
+  wait: true
+  # Longer than the Job's activeDeadlineSeconds (14 minutes).
+  timeout: 15m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html), as
+    # every component; none is used today, and the Job's files use no
+    # variable in Flux's braced form (bootstrap.sh).
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

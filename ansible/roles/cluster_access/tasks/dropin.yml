@@ -1,0 +1,19 @@
+---
+# The RKE2 drop-in that makes the API server read the authentication
+# configuration. Its only writer: tasks/main.yml and tasks/first_start.yml
+# (rke2_server, before RKE2's first start) both include this file, so the
+# drop-in is the same byte for byte and 45-cluster-access.yml never sees it
+# changed on a server rke2_server prepared. Registers
+# cluster_access_dropin_result.
+- name: Create the RKE2 drop-in directory
+  ansible.builtin.file:
+    path: "{{ cluster_access_dropin_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Write the RKE2 drop-in for the API server
+  ansible.builtin.template:
+    src: rke2-cluster-access.yaml.j2
+    dest: "{{ cluster_access_dropin }}"
+    mode: "0600"
+  register: cluster_access_dropin_result

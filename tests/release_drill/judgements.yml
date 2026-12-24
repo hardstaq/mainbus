@@ -1,0 +1,664 @@
+---
+# Offline checks of what the release drills judge
+# (ansible/roles/release_drill/vars/main.yml,
+# https://docs.hardstaq.com/mainbus/drills.html): fixtures shaped like what the
+# drills read (kubectl get -o json, psql -qAt, ls -1t, files/fingerprint.sh,
+# rke2's output) in, the verdict out. Fixtures are task vars: they outrank the
+# role's vars files. Run by `mainbus test` with the libvirt sample's inventory;
+# needs no cluster.
+- name: Judgements of the release drills
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/release_drill/defaults/main.yml
+    - ../../ansible/roles/release_drill/vars/main.yml
+  vars:
+    ok: {rc: 0, stderr: ""}
+    conditions_ok:
+      - {type: Ready, status: "True"}
+      - {type: ContinuousArchiving, status: "True"}
+    cnpg_ok:
+      spec: {instances: 3}
+      status: {currentPrimary: platform-2, conditions: "{{ conditions_ok }}"}
+  tasks:
+    # >>> guard >>>
+    - name: The stage guard lets lab and pre through, with a known drill
+      ansible.builtin.assert:
+        that: release_drill_guard_problems == []
+        fail_msg: "{{ release_drill_guard_problems }}"
+        quiet: true
+      vars:
+        mainbus_stage: "{{ item.0 }}"
+        mainbus_drill: "{{ item.1 }}"
+      loop: "{{ ['lab', 'pre'] | product(['pitr', 'etcd-restore', 'all', 'health']) | list }}"
+
+    # Per drill (ADR-0027): health and pitr also on prod, pitr there only
+    # with the typed code of bin/mainbus (release_drill_prod_confirmed).
+    - name: On prod the guard lets health through, and pitr once confirmed
+      ansible.builtin.assert:
+        that: release_drill_guard_problems == []
+        fail_msg: "{{ item }}: {{ release_drill_guard_problems }}"
+        quiet: true
+      vars:
+        mainbus_stage: prod
+        mainbus_drill: "{{ item.drill }}"
+        release_drill_prod_confirmed: "{{ item.confirmed }}"
+      loop:
+        - {drill: health, confirmed: false}
+        - {drill: pitr, confirmed: true}
+
+    - name: The stage guard refuses what stops the control plane on prod, pitr unconfirmed, and unknown drills
+      ansible.builtin.assert:
+        that:
+          - release_drill_guard_problems | length == item.n
+          - release_drill_guard_problems | join(' ') is search(item.says)
+        fail_msg: "{{ release_drill_guard_problems }}"
+        quiet: true
+      vars:
+        mainbus_stage: "{{ item.stage }}"
+        mainbus_drill: "{{ item.drill }}"
+      loop:
+        - {stage: prod, drill: pitr, n: 1, says: "pitr on .*, stage prod, runs only after the typed code"}
+        - {stage: prod, drill: all, n: 1, says: "drill all runs only on stage lab, pre .* is prod"}
+        - {stage: prod, drill: etcd-restore, n: 1, says: "drill etcd-restore runs only on stage lab, pre"}
+        - {stage: staging, drill: health, n: 1, says: "drill health runs only on stage lab, pre, prod"}
+        - {stage: lab, drill: restore, n: 1, says: "unknown drill restore"}
+        - {stage: prod, drill: "", n: 1, says: "unknown drill"}
+
+    - name: The drills are gated on the same stages in the run frame (cli/src/run/verbs.rs)
+      ansible.builtin.assert:
+        that:
+          - >-
+            script is search('let stages = if matches!\\(drill.as_str\\(\\), "etcd-restore" [|] "all"\\)
+            [{] "lab or pre" [}] else [{] "lab, pre or prod" [}];')
+          - >-
+            release_drill_stages == {'pitr': ['lab', 'pre', 'prod'], 'etcd-restore': ['lab', 'pre'],
+                                     'all': ['lab', 'pre'], 'health': ['lab', 'pre', 'prod']}
+        quiet: true
+      vars:
+        script: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../../cli/src/run/verbs.rs') }}"
+
+    - name: Which drills run
+      ansible.builtin.assert:
+        that:
+          - (release_drill_run_pitr | bool) == item.pitr
+          - (release_drill_run_etcd | bool) == item.etcd
+          - (release_drill_run_health | bool) == item.health
+        quiet: true
+      vars:
+        mainbus_drill: "{{ item.drill }}"
+      loop:
+        - {drill: pitr, pitr: true, etcd: false, health: false}
+        - {drill: etcd-restore, pitr: false, etcd: true, health: false}
+        - {drill: all, pitr: true, etcd: true, health: false}
+        - {drill: health, pitr: false, etcd: false, health: true}
+
+    # health (mainbus test-full's recovery check): drill.yml's own play runs
+    # the drills' health.yml, etcd included, with mainbus start's timeout and
+    # never waking the database; the finish smokes as after any drill but
+    # writes no record (health_run.yml runs both on stubs).
+    - name: The health mode waits for health and etcd, smokes, and writes no record
+      ansible.builtin.assert:
+        that:
+          - health_play | length == 1
+          - health_task['ansible.builtin.include_role'].tasks_from == 'health'
+          - health_task.when == 'release_drill_health_run | bool'
+          - health_task.vars.release_drill_health_etcd is not defined
+          - "'release_drill_health_check_timeout' in health_task.vars.release_drill_health_timeout"
+          - release_drill_health_check_timeout == env_power_defaults.env_power_healthy_timeout
+          - health_task.vars.env_power_cnpg_hibernated is false
+          - (drill_plays | map(attribute='name') | list)[-2:] == ['Health check only', 'Smoke test and record']
+          - record_block | length == 1
+          - record_block[0].when == 'not (release_drill_health_run | bool)'
+          - record_block[0].block | map('list') | flatten | select('equalto', 'ansible.builtin.copy') | list
+            | length == 1
+          - finish | map('list') | flatten | select('equalto', 'ansible.builtin.copy') | list | length == 0
+          - finish | map(attribute='name') | select('equalto', 'Run the smoke test') | list | length == 1
+        quiet: true
+      vars:
+        drill_plays: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/playbooks/drill.yml') | from_yaml }}
+        health_play: "{{ drill_plays | selectattr('name', 'equalto', 'Health check only') | list }}"
+        health_task: "{{ health_play[0].tasks[0] }}"
+        finish: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/release_drill/tasks/finish.yml')
+             | from_yaml }}
+        record_block: "{{ finish | selectattr('block', 'defined') | list }}"
+        env_power_defaults: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/env_power/defaults/main.yml')
+             | from_yaml }}
+    # <<< guard <<<
+
+    # >>> pitr >>>
+    - name: The archive's server name is platform-<cluster id>
+      ansible.builtin.assert:
+        that:
+          - release_drill_cluster_id_problems == []
+          - release_drill_pitr_server == 'platform-c0692b17'
+        quiet: true
+      vars:
+        release_drill_cluster_id_cmd: {stdout: "c0692b17\n"}
+
+    - name: A cluster id that is not eight hex characters is refused
+      ansible.builtin.assert:
+        that: release_drill_cluster_id_problems | length == 1
+        quiet: true
+      vars:
+        release_drill_cluster_id_cmd: {stdout: "${backup_cluster_id}"}
+
+    - name: The platform database Ready, archiving, with a primary
+      ansible.builtin.assert:
+        that:
+          - release_drill_pitr_source_problems == []
+          - release_drill_cnpg_primary == 'platform-2'
+        fail_msg: "{{ release_drill_pitr_source_problems }}"
+        quiet: true
+      vars:
+        release_drill_cnpg_cmd: "{{ ok | combine({'stdout': cnpg_ok | to_json}) }}"
+
+    - name: The platform database not archiving and without a primary
+      ansible.builtin.assert:
+        that:
+          - release_drill_pitr_source_problems | length == 2
+          - release_drill_pitr_source_problems[0] is search('not archiving')
+          - release_drill_pitr_source_problems[1] is search('no current primary')
+        fail_msg: "{{ release_drill_pitr_source_problems }}"
+        quiet: true
+      vars:
+        release_drill_cnpg_cmd:
+          rc: 0
+          stdout: "{{ {'status': {'conditions': [{'type': 'Ready', 'status': 'True'},
+                      {'type': 'ContinuousArchiving', 'status': 'False'}]}} | to_json }}"
+
+    - name: The platform database that could not be read
+      ansible.builtin.assert:
+        that: release_drill_pitr_source_problems == ['could not read CloudNativePG cluster mainbus-db/platform']
+        fail_msg: "{{ release_drill_pitr_source_problems }}"
+        quiet: true
+      vars:
+        release_drill_cnpg_cmd: {rc: 1, stdout: ""}
+
+    # The ObjectStore's status as read on a cluster.
+    - name: A base backup in this cluster's recovery window, and none for another server name
+      ansible.builtin.assert:
+        that: (release_drill_pitr_needs_backup | bool) == item.needs
+        quiet: true
+      vars:
+        release_drill_cluster_id_cmd: {stdout: "{{ item.id }}"}
+        release_drill_objectstore_cmd:
+          stdout: >-
+            {"status": {"serverRecoveryWindow": {"platform-c0692b17": {"firstRecoverabilityPoint":
+            "2026-11-06T05:57:25Z", "lastSuccessfulBackupTime": "2026-11-06T05:57:25Z"}}}}
+      loop:
+        - {id: c0692b17, needs: false}
+        - {id: 8ecc2330, needs: true}
+
+    - name: The marker session writes the table, rows before, T, rows after, then switches WAL
+      ansible.builtin.assert:
+        that:
+          - release_drill_pitr_mark_args | length == 2 * release_drill_pitr_mark_sql | length
+          - release_drill_pitr_mark_args[0::2] | unique == ['-c']
+          - release_drill_pitr_mark_args[1::2] == release_drill_pitr_mark_sql
+          - sql[0] is match('create table drill_marker ')
+          - sql[1:4] == ["insert into drill_marker (seq, phase) values (1, 'before')",
+                         "insert into drill_marker (seq, phase) values (2, 'before')",
+                         "insert into drill_marker (seq, phase) values (3, 'before')"]
+          - sql[4] == 'select pg_sleep(2)'
+          - sql[5] is search("'T=' \|\| to_char\(clock_timestamp\(\) at time zone 'UTC'")
+          - sql[6] == 'select pg_sleep(2)'
+          - sql[7:10] == ["insert into drill_marker (seq, phase) values (101, 'after')",
+                          "insert into drill_marker (seq, phase) values (102, 'after')",
+                          "insert into drill_marker (seq, phase) values (103, 'after')"]
+          - sql[10] == "select 'WAL=' || pg_walfile_name(pg_switch_wal())"
+        fail_msg: "{{ release_drill_pitr_mark_args }}"
+        quiet: true
+      vars:
+        sql: "{{ release_drill_pitr_mark_sql }}"
+
+    # psql -qAt: pg_sleep prints an empty line.
+    - name: The target time and the closed segment are read from the session
+      ansible.builtin.assert:
+        that:
+          - release_drill_pitr_mark_problems == []
+          - release_drill_pitr_target_time == '2026-11-06T10:15:02.123456Z'
+          - release_drill_pitr_switched_wal == '00000001000000000000001A'
+        fail_msg: "{{ release_drill_pitr_mark_problems }}"
+        quiet: true
+      vars:
+        release_drill_pitr_mark_cmd:
+          rc: 0
+          stdout_lines: ["", "T=2026-11-06T10:15:02.123456Z", "", "WAL=00000001000000000000001A"]
+
+    - name: A failed session, or one without T and WAL
+      ansible.builtin.assert:
+        that:
+          - release_drill_pitr_mark_problems | length == 3
+          - release_drill_pitr_mark_problems[0] is search('relation "drill_marker" already exists')
+        fail_msg: "{{ release_drill_pitr_mark_problems }}"
+        quiet: true
+      vars:
+        release_drill_pitr_mark_cmd:
+          rc: 1
+          stdout_lines: []
+          stderr: 'ERROR:  relation "drill_marker" already exists'
+
+    - name: Archived once the archiver is at the switched segment or past it
+      ansible.builtin.assert:
+        that: (release_drill_pitr_archived | bool) == item.archived
+        fail_msg: "{{ item | to_json }}"
+        quiet: true
+      vars:
+        release_drill_pitr_mark_cmd: {rc: 0, stdout_lines: ["T=2026-11-06T10:15:02Z", "WAL=00000001000000000000001A"]}
+        release_drill_pitr_archiver_cmd: {stdout: "{{ item.last }}\n"}
+      loop:
+        - {last: "00000001000000000000001A", archived: true}
+        - {last: "00000001000000000000001B", archived: true}
+        - {last: "000000010000000100000000", archived: true}
+        - {last: "000000010000000000000019", archived: false}
+        - {last: 00000002.history, archived: false}
+        - {last: "", archived: false}
+
+    - name: The recovered copy holds the rows before T and none after
+      ansible.builtin.assert:
+        that: release_drill_pitr_problems == []
+        fail_msg: "{{ release_drill_pitr_problems }}"
+        quiet: true
+      vars:
+        release_drill_pitr_rows_cmd: {rc: 0, stdout_lines: ["1", "2", "3"]}
+
+    - name: A copy with a row after T, one missing before it and one never written
+      ansible.builtin.assert:
+        that: release_drill_pitr_problems == expected
+        fail_msg: "{{ release_drill_pitr_problems }}"
+        quiet: true
+      vars:
+        release_drill_pitr_rows_cmd: {rc: 0, stdout_lines: ["1", "3", "7", "101"]}
+        expected:
+          - "rows written before the target time are missing from the recovered copy: 2"
+          - "rows written after the target time are in the recovered copy: 101"
+          - "rows the drill never wrote are in the recovered copy: 7"
+
+    - name: A copy recovered to the end of the archive fails (every row there)
+      ansible.builtin.assert:
+        that: release_drill_pitr_problems == expected
+        fail_msg: "{{ release_drill_pitr_problems }}"
+        quiet: true
+      vars:
+        release_drill_pitr_rows_cmd: {rc: 0, stdout_lines: ["1", "2", "3", "101", "102", "103"]}
+        expected: ["rows written after the target time are in the recovered copy: 101, 102, 103"]
+
+    - name: A copy without the scratch database fails, saying why
+      ansible.builtin.assert:
+        that:
+          - release_drill_pitr_problems | length == 1
+          - release_drill_pitr_problems[0] is search('could not read the rows .*database "drillpitr" does not exist')
+        fail_msg: "{{ release_drill_pitr_problems }}"
+        quiet: true
+      vars:
+        release_drill_pitr_rows_cmd:
+          rc: 2
+          stdout_lines: []
+          stderr: 'psql: error: FATAL:  database "drillpitr" does not exist'
+    # <<< pitr <<<
+
+    # >>> etcd-restore >>>
+    - name: Nothing moved between the snapshot and the stop
+      ansible.builtin.assert:
+        that: release_drill_etcd_window_problems == []
+        fail_msg: "{{ release_drill_etcd_window_problems }}"
+        quiet: true
+      vars:
+        lines: ["claim mainbus-forgejo forgejo-data pvc-1", "cnpg instance platform-1", "cnpg primary platform-2",
+                "engine pvc-1-e-0 pvc-1 mbsample-node-1", "replica pvc-1-r-a pvc-1 mbsample-node-2"]
+        release_drill_etcd_before_cmd: {rc: 0, stdout_lines: "{{ lines }}"}
+        release_drill_etcd_window_cmd: {rc: 0, stdout_lines: "{{ lines }}"}
+
+    - name: A failover and a rebuilt replica since the snapshot stop the drill before the restore
+      ansible.builtin.assert:
+        that: release_drill_etcd_window_problems == expected
+        fail_msg: "{{ release_drill_etcd_window_problems }}"
+        quiet: true
+      vars:
+        release_drill_etcd_before_cmd:
+          rc: 0
+          stdout_lines: ["cnpg primary platform-2", "replica pvc-1-r-a pvc-1 mbsample-node-2"]
+        release_drill_etcd_window_cmd:
+          rc: 0
+          stdout_lines: ["cnpg primary platform-3", "replica pvc-1-r-b pvc-1 mbsample-node-3"]
+        expected:
+          - "gone since the snapshot: cnpg primary platform-2"
+          - "gone since the snapshot: replica pvc-1-r-a pvc-1 mbsample-node-2"
+          - "new since the snapshot: cnpg primary platform-3"
+          - "new since the snapshot: replica pvc-1-r-b pvc-1 mbsample-node-3"
+
+    - name: A reading that failed is never "nothing moved"
+      ansible.builtin.assert:
+        that: release_drill_etcd_window_problems == [item.says]
+        fail_msg: "{{ release_drill_etcd_window_problems }}"
+        quiet: true
+      vars:
+        release_drill_etcd_before_cmd: "{{ item.before }}"
+        release_drill_etcd_window_cmd: "{{ item.now }}"
+      loop:
+        - before: {rc: 0, stdout_lines: ["cnpg primary platform-2"]}
+          now: {rc: 1, stdout_lines: []}
+          says: could not read the state after the snapshot
+        - before: {rc: 0, stdout_lines: []}
+          now: {rc: 0, stdout_lines: []}
+          says: could not read the state before the snapshot
+
+    # ls -1t: newest first; a longer name with the same start is another run's.
+    - name: The snapshot's file is the newest of this run's name
+      ansible.builtin.assert:
+        that: release_drill_etcd_snapshot_file == item.file
+        fail_msg: "{{ release_drill_etcd_snapshot_file }}"
+        quiet: true
+      vars:
+        release_drill_id: 20261106t101500
+        release_drill_etcd_ls_cmd: {stdout_lines: "{{ item.ls }}"}
+      loop:
+        - ls: ["etcd-snapshot-mbsample-node-1-1793930400.zip",
+               "mainbus-drill-20261106t101500-mbsample-node-1-1793960101.zip",
+               "mainbus-pre-v1.36.5-rke2r1-mbsample-node-1-1793900000.zip"]
+          file: mainbus-drill-20261106t101500-mbsample-node-1-1793960101.zip
+        - ls: ["mainbus-drill-20261106t1015001-mbsample-node-1-1793960101.zip", "etcd-snapshot-mbsample-node-1-1.zip"]
+          file: ""
+        - ls: []
+          file: ""
+
+    - name: The reset counts only when RKE2 says it reset the membership
+      ansible.builtin.assert:
+        that: (release_drill_etcd_reset_ok | bool) == item.ok
+        quiet: true
+      vars:
+        release_drill_etcd_reset_cmd: {rc: "{{ item.rc }}", stdout: "", stderr: "{{ item.err }}"}
+      loop:
+        - rc: 0
+          err: >-
+            time="2026-11-06T10:16:40Z" level=info msg="Managed etcd cluster membership has been reset, restart
+            without --cluster-reset flag now. Backup and delete ${datadir}/server/db on each peer etcd server and
+            rejoin the nodes"
+          ok: true
+        - {rc: 0, err: "", ok: false}
+        - {rc: 1, err: 'level=fatal msg="starting kubernetes: preparing server: failed to restore"', ok: false}
+
+    - name: The marker as it was at the snapshot, the later object gone
+      ansible.builtin.assert:
+        that: release_drill_etcd_marker_problems == []
+        fail_msg: "{{ release_drill_etcd_marker_problems }}"
+        quiet: true
+      vars:
+        release_drill_id: 20261106t101500
+        release_drill_etcd_marker_cmd:
+          rc: 0
+          stdout: >-
+            {"items": [{"metadata": {"name": "kube-root-ca.crt"}, "data": {"ca.crt": "x"}},
+            {"metadata": {"name": "marker"}, "data": {"value": "before-20261106t101500"}}]}
+
+    - name: A marker with the changed value, the later object still there, or no marker at all
+      ansible.builtin.assert:
+        that: release_drill_etcd_marker_problems == item.expected
+        fail_msg: "{{ release_drill_etcd_marker_problems }}"
+        quiet: true
+      vars:
+        release_drill_id: 20261106t101500
+        release_drill_etcd_marker_cmd: {rc: 0, stdout: "{{ {'items': item.objects} | to_json }}"}
+      loop:
+        - objects:
+            - {metadata: {name: marker}, data: {value: changed-after-the-snapshot}}
+            - {metadata: {name: after-snapshot}, data: {value: created-after-the-snapshot}}
+          expected:
+            - >-
+              the marker holds changed-after-the-snapshot, not the value before-20261106t101500 noted
+              before the snapshot
+            - mainbus-drill/after-snapshot, created after the snapshot, is still there
+        - objects: []
+          expected: [the marker ConfigMap mainbus-drill/marker is not back]
+
+    # Without the stop's time, before it is noted.
+    - name: Without the stop's time no node counts as fresh
+      ansible.builtin.assert:
+        that: release_drill_etcd_nodes_problems == expected
+        fail_msg: "{{ release_drill_etcd_nodes_problems }}"
+        quiet: true
+      vars:
+        release_drill_etcd_nodes_cmd: {rc: 0, stdout: '{"items": []}'}
+        expected: ["no time noted before the servers stopped ()"]
+
+    # As the stop leaves it: registered on the first server.
+    - name: The first server's clock before the stop
+      ansible.builtin.set_fact:
+        release_drill_etcd_stop_clock: {rc: 0, stdout: "2026-11-06T10:16:00Z\n"}
+      delegate_to: "{{ groups['rke2_servers'] | first }}"
+      delegate_facts: true
+
+    - name: The stop's time is read from the first server
+      ansible.builtin.assert:
+        that: release_drill_etcd_stopped_at == '2026-11-06T10:16:00Z'
+        fail_msg: "{{ release_drill_etcd_stopped_at }}"
+        quiet: true
+
+    - name: Nodes count only once they reported after the stop
+      ansible.builtin.assert:
+        that: release_drill_etcd_nodes_problems == item.expected
+        fail_msg: "{{ release_drill_etcd_nodes_problems }}"
+        quiet: true
+      vars:
+        release_drill_etcd_nodes_cmd:
+          rc: 0
+          stdout: >-
+            {{ {'items': [
+                {'metadata': {'name': 'mbsample-node-1'}, 'status': {'conditions': [{'type': 'Ready', 'status': 'True',
+                 'lastHeartbeatTime': '2026-11-06T10:19:12Z'}]}},
+                {'metadata': {'name': 'mbsample-node-2'}, 'status': {'conditions': [{'type': 'Ready', 'status': 'True',
+                 'lastHeartbeatTime': item.node2}]}}]} | to_json }}
+      loop:
+        - {node2: "2026-11-06T10:20:01Z", expected: []}
+        - {node2: "2026-11-06T10:14:30Z", expected: [node mbsample-node-2 has not reported since the restore]}
+
+    - name: Flux handled the reconcile requested after the restore, and is Ready
+      ansible.builtin.assert:
+        that: release_drill_flux_problems == item.expected
+        fail_msg: "{{ release_drill_flux_problems }}"
+        quiet: true
+      vars:
+        release_drill_id: 20261106t101500
+        ready: [{type: Ready, status: "True", message: "Applied revision: master@sha1:44f6369"}]
+        failing: [{type: Ready, status: "False", message: "dependency 'flux-system/cnpg' is not ready;\n retrying"}]
+        release_drill_flux_cmd: {rc: 0, stdout: "{{ {'items': item.objects} | to_json }}"}
+      loop:
+        - objects:
+            - {metadata: {namespace: flux-system, name: cnpg}, spec: {},
+               status: {lastHandledReconcileAt: drill-20261106t101500, conditions: "{{ ready }}"}}
+          expected: []
+        - objects:
+            - {metadata: {namespace: flux-system, name: cnpg}, spec: {},
+               status: {lastHandledReconcileAt: "2026-11-06T09:00:00Z", conditions: "{{ ready }}"}}
+            - {metadata: {namespace: flux-system, name: db}, spec: {},
+               status: {lastHandledReconcileAt: drill-20261106t101500, conditions: "{{ failing }}"}}
+            - {metadata: {namespace: flux-system, name: forgejo}, spec: {suspend: true}, status: {}}
+          expected:
+            - Flux Kustomization flux-system/cnpg has not reconciled since the restore
+            - >-
+              Flux Kustomization flux-system/db is not Ready: dependency 'flux-system/cnpg' is not
+              ready, retrying
+            - Flux Kustomization flux-system/forgejo is suspended
+        - objects: []
+          expected: [no Flux Kustomization at all]
+
+    - name: The platform database's primary writes and its replicas stream
+      ansible.builtin.assert:
+        that: release_drill_sql_problems == item.expected
+        fail_msg: "{{ release_drill_sql_problems }}"
+        quiet: true
+      vars:
+        release_drill_cnpg_cmd: "{{ ok | combine({'stdout': cnpg_ok | to_json}) }}"
+        release_drill_sql_cmd: {rc: "{{ item.rc }}", stdout: "{{ item.out }}", stderr: "{{ item.err | default('') }}"}
+      loop:
+        - {rc: 0, out: "f|2\n", expected: []}
+        # What psql prints for pg_is_in_recovery()::text, as a cluster answers.
+        - {rc: 0, out: "false|2\n", expected: []}
+        - rc: 0
+          out: "true|2"
+          expected: ["CloudNativePG cluster mainbus-db/platform's primary platform-2 is in recovery"]
+        - rc: 0
+          out: "f|1"
+          expected: ["CloudNativePG cluster mainbus-db/platform has 1 streaming replicas, expected 2"]
+        - rc: 0
+          out: "t|2"
+          expected: ["CloudNativePG cluster mainbus-db/platform's primary platform-2 is in recovery"]
+        - rc: 1
+          out: ""
+          err: 'error: unable to upgrade connection: container not found ("postgres")'
+          expected: ["could not ask CloudNativePG cluster mainbus-db/platform's primary: error: unable to upgrade
+                     connection: container not found (\"postgres\")"]
+
+    # A real failure: the first server's kubelet on cgroupfs
+    # after a cluster reset run outside systemd.
+    - name: Every kubelet must use the systemd cgroup driver
+      ansible.builtin.assert:
+        that: release_drill_kubelet_problems == item.expected
+        fail_msg: "{{ release_drill_kubelet_problems }}"
+        quiet: true
+      vars:
+        conf: '{"kubeletconfig": {"cgroupDriver": "%s", "allowedUnsafeSysctls": ["net.ipv4.ip_forward"]}}'
+        release_drill_kubelet_nodes_cmd: {rc: 0, stdout_lines: [node/mbsample-node-1, node/mbsample-node-2]}
+        release_drill_kubelet_configz_cmd:
+          results:
+            - {item: mbsample-node-1, rc: "{{ item.rc1 | default(0) }}", stdout: "{{ item.out1 }}"}
+            - {item: mbsample-node-2, rc: 0, stdout: "{{ conf | format('systemd') }}"}
+      loop:
+        - {out1: "{{ conf | format('systemd') }}", expected: []}
+        - out1: "{{ conf | format('cgroupfs') }}"
+          expected: ["the kubelet on mbsample-node-1 uses the cgroupfs cgroup driver, not systemd: its pods get killed
+                     and recreated"]
+        - out1: '{"kubeletconfig": {}}'
+          expected: ["the kubelet on mbsample-node-1 uses the unknown cgroup driver, not systemd: its pods get killed
+                     and recreated"]
+        - rc1: 1
+          out1: ""
+          expected: [could not read the kubelet configuration of mbsample-node-1]
+
+    - name: Without the nodes no kubelet counts as checked
+      ansible.builtin.assert:
+        that: release_drill_kubelet_problems == ['could not read the nodes']
+        fail_msg: "{{ release_drill_kubelet_problems }}"
+        quiet: true
+      vars:
+        release_drill_kubelet_nodes_cmd: {rc: "{{ item }}", stdout_lines: []}
+        release_drill_kubelet_configz_cmd: {results: []}
+      loop: [0, 1]
+
+    # A real failure: etcd outlived the stop on the other
+    # servers, kept quorum and took the restored first server back.
+    - name: No etcd may run on the other servers around the reset
+      ansible.builtin.assert:
+        that: release_drill_etcd_peers_problems == item.expected
+        fail_msg: "{{ release_drill_etcd_peers_problems }}"
+        quiet: true
+      vars:
+        release_drill_etcd_peers_cmd:
+          results:
+            - {item: mbsample-node-2, rc: 1, stdout_lines: []}
+            - {item: mbsample-node-3, rc: "{{ item.rc3 }}", stdout_lines: "{{ item.out3 }}"}
+      loop:
+        - {rc3: 1, out3: [], expected: []}
+        - rc3: 0
+          out3: ["78146 etcd --config-file=/var/lib/rancher/rke2/server/db/etcd/config"]
+          expected:
+            - >-
+              etcd still runs on mbsample-node-3: 78146 etcd
+              --config-file=/var/lib/rancher/rke2/server/db/etcd/config
+        - {rc3: 2, out3: [], expected: [could not look for etcd on mbsample-node-3 (rc 2)]}
+
+    - name: After the reset the first server's etcd is a cluster of one, itself
+      ansible.builtin.assert:
+        that: release_drill_etcd_reset_members_problems == item.expected
+        fail_msg: "{{ release_drill_etcd_reset_members_problems }}"
+        quiet: true
+      vars:
+        release_drill_etcd_members_cmd:
+          rc: "{{ item.rc | default(0) }}"
+          stdout: "{{ item.out | default({'members': item.members}) | to_json if item.rc | default(0) == 0 else '' }}"
+          stderr: "{{ item.err | default('') }}"
+      loop:
+        - members: [{ID: 5187866832537233708, name: mbsample-node-1-abfb07e7, peerURLs: ["https://10.78.0.11:2380"]}]
+          expected: []
+        # What the first server listed on the lab after the failed restore.
+        - members:
+            - {ID: 1774141521138309563, name: mbsample-node-2-155454c9}
+            - {ID: 5187866832537233708, name: mbsample-node-1-abfb07e7}
+            - {ID: 14995529253167933138, name: mbsample-node-3-1b2c755c}
+          expected:
+            - >-
+              etcd on mbsample-node-1 lists 3 members after the reset (mbsample-node-2-155454c9,
+              mbsample-node-1-abfb07e7, mbsample-node-3-1b2c755c), expected only its own: an etcd of the old
+              cluster still ran on another server and took the restored member back
+        - members: [{ID: 1774141521138309563, name: mbsample-node-2-155454c9}]
+          expected:
+            - >-
+              etcd on mbsample-node-1 lists 1 members after the reset (mbsample-node-2-155454c9), expected only
+              its own: an etcd of the old cluster still ran on another server and took the restored member back
+        - rc: 1
+          err: no running etcd container on mbsample-node-1
+          expected: ["could not read etcd's members on mbsample-node-1: no running etcd container on mbsample-node-1"]
+
+    - name: A server rejoins only when no member of it is left
+      ansible.builtin.assert:
+        that: release_drill_etcd_rejoin_problems == item.expected
+        fail_msg: "{{ release_drill_etcd_rejoin_problems }}"
+        quiet: true
+      vars:
+        release_drill_etcd_rejoin_host: mbsample-node-2
+        release_drill_etcd_members_cmd: {rc: 0, stdout: "{{ {'members': item.members} | to_json }}"}
+      loop:
+        - members: [{ID: 5187866832537233708, name: mbsample-node-1-abfb07e7}]
+          expected: []
+        # Before the third server: the first and the second, joined anew.
+        - members:
+            - {ID: 5187866832537233708, name: mbsample-node-1-abfb07e7}
+            - {ID: 1311768467463790320, name: mbsample-node-3-0a1b2c3d}
+            - {ID: 81985529216486895, name: mbsample-node-20-00000000}
+          expected: []
+        - members:
+            - {ID: 1774141521138309563, name: mbsample-node-2-155454c9}
+            - {ID: 5187866832537233708, name: mbsample-node-1-abfb07e7}
+            - {ID: 14995529253167933138, name: mbsample-node-3-1b2c755c}
+          expected:
+            - >-
+              etcd on mbsample-node-1 still lists mbsample-node-2-155454c9 (ID 189f04504cb859bb) of
+              mbsample-node-2: the restore did not take
+
+    - name: A server does not rejoin when the members cannot be read
+      ansible.builtin.assert:
+        that: release_drill_etcd_rejoin_problems == expected
+        fail_msg: "{{ release_drill_etcd_rejoin_problems }}"
+        quiet: true
+      vars:
+        expected: ["could not read etcd's members on mbsample-node-1: no output"]
+        release_drill_etcd_rejoin_host: mbsample-node-2
+        release_drill_etcd_members_cmd: {rc: 1, stdout: "", stderr: ""}
+    # <<< etcd-restore <<<
+
+# Under TZ=Pacific/Kiritimati (UTC+14, tests/suites.toml): a start read as local
+# time would be 14 hours off.
+- name: The run's start is Unix seconds, whatever the workstation's time zone
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Include guard.yml
+      ansible.builtin.include_role:
+        name: release_drill
+        tasks_from: guard
+      vars:
+        mainbus_environment: drilltest  # noqa: var-naming[no-role-prefix]
+        mainbus_stage: lab  # noqa: var-naming[no-role-prefix]
+        mainbus_drill: pitr  # noqa: var-naming[no-role-prefix]
+
+    - name: The start is the Unix time now
+      ansible.builtin.assert:
+        that: (release_drill_started | int - lookup('ansible.builtin.pipe', 'date -u +%s') | int) | abs < 5
+        fail_msg: >-
+          release_drill_started {{ release_drill_started }},
+          date -u +%s {{ lookup('ansible.builtin.pipe', 'date -u +%s') }}
+        quiet: true

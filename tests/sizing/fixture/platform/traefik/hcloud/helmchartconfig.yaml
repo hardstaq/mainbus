@@ -1,0 +1,14 @@
+---
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: rke2-traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    service:
+      type: ClusterIP
+    resources:
+      requests:
+        cpu: ${sizing_traefik_traefik_requests_cpu:=100m}
+        memory: ${sizing_traefik_traefik_requests_memory:=144Mi}

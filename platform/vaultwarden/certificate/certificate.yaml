@@ -1,0 +1,28 @@
+---
+# Vaultwarden's Ingress certificate, declared here and applied by its own Flux
+# Kustomization (vaultwarden-certificate) instead of by cert-manager's
+# ingress-shim from an annotation on the Ingress. Vaultwarden's pod mounts the
+# ca.crt of this Secret (its trust in authentik, README.md "Trust and names"), so the
+# Secret must exist before the pod: vaultwarden depends on
+# vaultwarden-certificate, which waits for this Certificate to be Ready. The
+# same move as Forgejo's, Grafana's, Headlamp's and wg-portal's.
+#
+# On an installation that is already up the shim made the Certificate and the
+# Secret of this name from the Ingress's annotation: the same name, Secret and
+# spec, so Flux takes the Certificate over and cert-manager issues nothing
+# new (README.md, "Rolling it out").
+# ${mainbus_domain} is substituted by Flux from the ConfigMap
+# mainbus-environment.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: vaultwarden-tls
+  namespace: mainbus-vaultwarden
+spec:
+  secretName: vaultwarden-tls
+  dnsNames:
+    - ${vaultwarden_host}
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: mainbus-ca

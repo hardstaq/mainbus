@@ -1,0 +1,70 @@
+---
+# Installs or upgrades RKE2 to release.kubernetes.rke2.version with the pinned
+# upstream installer, RPM method. Shared by main.yml (first install) and the
+# node_maintenance role (`mainbus maintain`, upgrades).
+#
+# On Leap Micro the installer detects a transactional system and runs zypper
+# through `transactional-update run`, so the result is a new snapshot that
+# takes effect at the next reboot. The caller reboots. Run it only when no
+# other snapshot is pending: the installer bases its snapshot on the booted
+# one, not on a newer default.
+
+- name: Download the pinned RKE2 installer
+  ansible.builtin.get_url:
+    url: "{{ release.kubernetes.rke2.installer_url }}"
+    dest: /root/rke2-install.sh
+    checksum: "sha256:{{ release.kubernetes.rke2.installer_sha256 }}"
+    mode: "0700"
+
+# Installs, or upgrades, rke2-server, rke2-common and rke2-selinux into a new
+# snapshot. For an upgrade the installer runs `zypper install
+# rke2-server-<version>`, which moves the installed packages to that version.
+#
+# VARIANT_ID=sle-micro: the installer picks the RPM repository from
+# /etc/os-release, and for Leap Micro (ID=opensuse-leap-micro, no
+# VARIANT_ID) it falls back to the "microos" one, built for Tumbleweed. Its
+# rke2-selinux policy (module version 24) is too new for Leap Micro 6.2's
+# libsepol 3.8 (up to 22): semodule fails inside the transaction, the RPMs
+# install anyway, and after the reboot etcd cannot start
+# (rke2_service_db_t unknown, "write .../attr/keycreate: invalid
+# argument"). Leap Micro 6.2 is built from SL Micro 6.2, whose "slemicro"
+# repository has a policy it loads. The installer sources os-release, which
+# sets no VARIANT_ID here, so the value from the environment survives; in the
+# pinned installer it only selects the repository.
+- name: Run the installer (RPM method, into a new snapshot)
+  ansible.builtin.command:
+    cmd: sh /root/rke2-install.sh
+  environment:
+    INSTALL_RKE2_METHOD: rpm
+    INSTALL_RKE2_TYPE: server
+    INSTALL_RKE2_VERSION: "{{ release.kubernetes.rke2.version }}"
+    VARIANT_ID: sle-micro
+  changed_when: true
+
+# rke2-selinux reports a failed semodule only in its scriptlet output, not in
+# its exit code. Check inside the new snapshot that the module is really
+# there; if not, transactional-update discards the snapshot and this fails
+# before the node reboots into a policy without RKE2's types.
+- name: Check that the RKE2 SELinux module is installed in the new snapshot
+  ansible.builtin.command:
+    cmd: >-
+      transactional-update --continue --no-selfupdate --non-interactive
+      run sh -c 'semodule -l | grep -qx rke2'
+  changed_when: false
+
+# The installer writes /etc/zypp/repos.d/rancher-rke2.repo enabled, for the
+# whole 1.x channel. Left enabled, any `transactional-update up` (OS updates,
+# or Leap Micro's own daily timer) moves RKE2 to the newest patch of the
+# channel, past the release file. Disabled inside the new snapshot: the
+# installer writes the file there, and for a path the new snapshot changed
+# itself, its first boot keeps the snapshot's version and drops whatever the
+# running system did to it meanwhile (transactional-update 5.0.9,
+# dracut/sync-etc-state.cpp). The installer rewrites the file enabled on
+# every run, so the next upgrade needs nothing undone. repository.yml does the same on the running
+# system for nodes installed before this rule.
+- name: Disable the RKE2 repository inside the new snapshot
+  ansible.builtin.command:
+    cmd: >-
+      transactional-update --continue --no-selfupdate --non-interactive
+      run sed -i 's/^enabled=1$/enabled=0/' {{ rke2_server_repo_file }}
+  changed_when: true

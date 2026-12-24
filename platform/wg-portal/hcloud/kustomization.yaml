@@ -1,0 +1,42 @@
+---
+# wg-portal on Hetzner Cloud (ADR-0038, "Addresses"): no LoadBalancer
+# Service. A Hetzner Load Balancer cannot carry UDP, so the VPN endpoint is
+# the Floating IP ${vpn_ip}, which every server holds on lo
+# (mainbus-addresses.service) and keepalived's reconcile points at one of
+# them. wg-portal-wireguard becomes a ClusterIP Service listing that address
+# in externalIPs: kube-proxy forwards it, on whichever node Hetzner routes it
+# to, to wherever wg-portal runs, as it forwards kube-vip's address on the
+# lab. Public port 51821 to the container's 51820, so the Hetzner Firewall
+# rule (by port, not by destination) never opens flannel's 51820.
+# Selected by `components: [hcloud]` in clusters/<env>/wg-portal.yaml; the
+# libvirt files in ../ stay as they are. See ../README.md, "Endpoint on
+# other providers".
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  # A JSON patch, so the build fails if ../service.yaml no longer has what
+  # it replaces. No kube-vip annotation and no
+  # allocateLoadBalancerNodePorts (refused on a Service that is not a
+  # LoadBalancer); externalTrafficPolicy Cluster stays, which a ClusterIP
+  # Service with externalIPs accepts.
+  - target:
+      kind: Service
+      name: wg-portal-wireguard
+      namespace: mainbus-vpn
+    patch: |
+      - op: remove
+        path: /metadata/annotations/kube-vip.io~1loadbalancerIPs
+      - op: replace
+        path: /spec/type
+        value: ClusterIP
+      - op: remove
+        path: /spec/allocateLoadBalancerNodePorts
+      - op: add
+        path: /spec/externalIPs
+        value: ["${vpn_ip}"]
+      - op: test
+        path: /spec/ports/0/name
+        value: wireguard
+      - op: replace
+        path: /spec/ports/0/port
+        value: 51821

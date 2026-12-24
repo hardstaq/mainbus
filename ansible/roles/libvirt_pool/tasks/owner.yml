@@ -1,0 +1,21 @@
+---
+# Reads the pool's definition (libvirt_pool_existing; rc != 0 when it is not
+# defined) and refuses a pool whose directory is not the one environment.yml
+# names (libvirt_pool_foreign in vars/main.yml). Run before the pool is
+# defined (tasks/main.yml, backup_store_vm) and before teardown starts it,
+# deletes volumes in it or removes it (env_teardown). A pool that does not
+# exist is nobody's: it passes.
+- name: Read the definition of the pool {{ libvirt_pool_check.name }}
+  ansible.builtin.command:
+    cmd: virsh --connect {{ mainbus_libvirt_uri }} pool-dumpxml --inactive {{ libvirt_pool_check.name }}
+  register: libvirt_pool_existing
+  changed_when: false
+  failed_when: >-
+    libvirt_pool_existing.rc != 0
+    and 'storage pool not found' not in libvirt_pool_existing.stderr | lower
+
+- name: Check that this environment owns the pool {{ libvirt_pool_check.name }}
+  ansible.builtin.assert:
+    that: libvirt_pool_foreign | length == 0
+    fail_msg: "{{ libvirt_pool_foreign }}"
+    quiet: true

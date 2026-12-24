@@ -1,0 +1,719 @@
+---
+# MainBus release v0.2.0: the bill of materials (ADR-0009): the version of
+# every component this release installs and of the tools MainBus runs on the
+# workstation, with the digest where one is pinned.
+#
+# The only place component versions are set. Environments reference a release;
+# upgrading the platform means moving that reference to the next certified
+# release. Status "draft" means not yet certified: the install, upgrade and
+# restore tests have not all passed.
+release: v0.2.0
+status: certified
+certification:
+  date: "2026-12-24"
+  commit: ca38cde691142b0f431b8dd8be2a98586dc4c93e
+  providers:
+    - environment: local
+      provider: libvirt
+      install: fresh, mainbus up at ca38cde6
+      smoke: passed, 0 failed
+      drill: all, passed in 724 s, point in time recovery 78 s
+      record: local-all-20261224t100157.yml
+  upgrade: not run, v0.2.0 is the first public release
+
+nodes:
+  os:
+    name: openSUSE Leap Micro
+    version: "6.2"
+    image: openSUSE-Leap-Micro.x86_64-6.2-Base-qcow-Build12.9.qcow2
+    # yamllint disable-line rule:line-length
+    url: https://download.opensuse.org/distribution/leap-micro/6.2/appliances/openSUSE-Leap-Micro.x86_64-6.2-Base-qcow-Build12.9.qcow2
+    sha256: 2a7a05c7e8833d609fbc6d3664a8d55af4508c990461726fd126b0a2de675361
+    # The same build as a raw disk image, for Hetzner Cloud: mainbus node-image
+    # writes it to a server's disk from the rescue system and snapshots it
+    # (ADR-0038). Its sha256 is the one in <url>.sha256, signed in
+    # <url>.sha256.asc by the openSUSE Project Signing Key AD48 5664 E901 B867
+    # 051A B15F 35A2 F86E 29B7 00A4 (the key of the openSUSE-build-key
+    # package). 1.2 GB compressed, 2.8 GiB written to the disk.
+    raw:
+      arch: x86_64
+      image: openSUSE-Leap-Micro.x86_64-6.2-Base-Build12.9.raw.xz
+      # yamllint disable-line rule:line-length
+      url: https://download.opensuse.org/distribution/leap-micro/6.2/appliances/openSUSE-Leap-Micro.x86_64-6.2-Base-Build12.9.raw.xz
+      sha256: 7631c18a7bee561812e468a06eb67080f6bcdd7b3fcb2b87820059feee50fd60
+
+kubernetes:
+  rke2:
+    # The CI seccomp profile moves with it (its containerd's RuntimeDefault;
+    # ADR-0042; mainbus test checks it). v1.36.7+rke2r1 ships Kubernetes
+    # v1.36.7, containerd v2.3.7 and runc v1.4.4. Not 1.37: cert-manager
+    # 1.21 supports Kubernetes 1.33 to 1.36 only, CloudNativePG 1.30 lists
+    # 1.37 as tested, not supported, and KubeVirt's support matrix has no
+    # 1.37 column.
+    version: v1.36.7+rke2r1
+    # The installer is fetched from the tagged release, not from get.rke2.io,
+    # and checked against this digest before it runs.
+    installer_url: https://raw.githubusercontent.com/rancher/rke2/v1.36.7%2Brke2r1/install.sh
+    installer_sha256: 42983c86d1da64a92061d83afb57630cedd69241989f1b0673f3db6c3d92ee6b
+    cni: [multus, canal]
+
+networking:
+  kube_vip:
+    # Control-plane VIP and Services of type LoadBalancer (ARP mode). Not
+    # v1.3.0, which reports itself as v1.2.4. From v1.3.0 on, only Services of
+    # the same lease share a VIP; in MainBus each Service names its own
+    # address. When this moves, compare the output of `kube-vip manifest pod`
+    # with rke2_server's kube-vip.yaml.j2.
+    image: ghcr.io/kube-vip/kube-vip:v1.3.2
+  traefik:
+    # Packaged with RKE2, not installed by Flux: these are the versions
+    # v1.36.7+rke2r1 ships (its release notes and image list) and move with
+    # RKE2. Flux only configures it, through a HelmChartConfig in
+    # platform/traefik, whose values are checked against this chart.
+    ingress_controller: traefik
+    version: v3.7.20
+    image: docker.io/rancher/hardened-traefik:v3.7.20-build20261125
+    chart: https://rke2-charts.rancher.io
+    chart_name: rke2-traefik
+    chart_version: 40.1.29
+    chart_digest: 28639343b03aa91d8a0f4fcc758dc3d0eb9c59168b26cc0fcf3cefd65991a437
+  coredns:
+    # Packaged with RKE2 like Traefik. platform/traefik overrides its values
+    # (coredns-helmchartconfig.yaml, ADR-0026) and copies the chart's default
+    # server block, so a new chart version needs that block compared again.
+    # The container runs as uid and gid 65532 (runAsNonRoot, seccomp
+    # RuntimeDefault) with NET_BIND_SERVICE for :53, and RKE2's containerd
+    # template sets enable_unprivileged_ports on any kernel from 4.11; both
+    # probes start at once (initialDelaySeconds 0). After an RKE2 upgrade,
+    # check that cluster DNS is Ready and answers on :53.
+    version: v1.14.7
+    image: docker.io/rancher/hardened-coredns:v1.14.7-build20261126
+    chart: https://rke2-charts.rancher.io
+    chart_name: rke2-coredns
+    chart_version: 1.50.804
+    chart_digest: cc8c1e189f54cb8f0b9ed991e28a9667532a9a3a5ce19100e90e1899a7206614
+  vpn_dns:
+    # The VPN clients' resolver (platform/vpn-dns): RKE2's CoreDNS image
+    # above, no other, by the digest of its multi-arch index (Docker Hub,
+    # `docker buildx imagetools inspect`). mainbus test holds the tag to
+    # coredns.image and the Deployment to this.
+    # yamllint disable-line rule:line-length
+    image: docker.io/rancher/hardened-coredns:v1.14.7-build20261126@sha256:6b0a4e82f24885e5e54364c7c52b0e432b4f03b3e317cc167d2bc50d6b8cbf7a
+    manifests_dir: vpn-dns
+  canal:
+    # The CNI (ADR-0013): flannel carries pod traffic, Calico's Felix
+    # enforces policy. Packaged with RKE2 like Traefik, the versions
+    # v1.36.7+rke2r1 ships (charts/chart_versions.yaml, scripts/build-images).
+    # The customer network boundary uses its ClusterNetworkPolicy CRD and
+    # Calico's tiers (platform/customer-namespaces); the pod traffic
+    # encryption option its flannel values (rke2_server). A new chart version
+    # needs these compared again: the CRDs, the flannel values, Calico's
+    # ClusterNetworkPolicy conversion and the tier orders. In this one
+    # calico-node may create tiers itself
+    # (platform/customer-namespaces/README.md).
+    calico_version: v3.33.1
+    flannel_version: v0.28.11
+    chart: https://rke2-charts.rancher.io
+    chart_name: rke2-canal
+    chart_version: 3.33.108-build20261130
+    chart_digest: 53fb850f5e39e658969606018a565d87b49e2bab9363842799714131b99eab03
+
+gitops:
+  # Supports Kubernetes 1.36 from 1.36.1. What 2.10 changes for MainBus: the
+  # controllers' default RBAC creates no service account tokens (MainBus
+  # uses no object identity), Alert and Provider are v1 (none in the
+  # platform; the customer policy matches every version), the kubeConfig
+  # audiences key is new (no kubeConfig here; refused for customers), and
+  # allow-webhooks admits only the receiver port (no Receiver in the
+  # platform).
+  flux: v2.10.1
+  # Carries the Flux 2.9 and 2.10 distributions; Flux 2.10.1 needs v0.63.0 or
+  # later.
+  flux_operator: v0.64.0
+  # Installed by Ansible from the tagged release, checked against this digest
+  # (GitHub's asset digest, matched by a download).
+  # yamllint disable-line rule:line-length
+  flux_operator_manifest_url: https://github.com/controlplaneio-fluxcd/flux-operator/releases/download/v0.64.0/install.yaml
+  flux_operator_manifest_sha256: c22d6ad03445f3c9ba46d30fc9217637d37622d3010a2ae36aebff06960fccd6
+
+storage:
+  longhorn:
+    # A "Stable" release as Longhorn labels them (ADR-0015). Not 1.12.1:
+    # 1.12.2 has fixes for data loss in V1 volumes
+    # (platform/longhorn/README.md, "Upgrading Longhorn"). Longhorn has no
+    # downgrade.
+    version: v1.12.2
+    chart: https://charts.longhorn.io
+    chart_version: 1.12.2
+    # The directory under platform/ that deploys it; mainbus test checks that its
+    # HelmRelease pins exactly chart_version.
+    platform_dir: longhorn
+    # sha256 of longhorn-1.12.2.tgz, the digest of charts.longhorn.io's index.
+    chart_digest: 3514c3a802ec910b3e97698f0b816c038d66547e1bf3d1a4ebad44a9f5b8ac8a
+    data_engine: v1
+
+db:
+  cloudnative_pg:
+    # 1.30 is the minor that supports Kubernetes 1.36 (1.29 only tested it,
+    # and is past its end of life). 1.31 is the last minor with in-tree
+    # Barman Cloud, removed from 1.32; MainBus does not use it (backups go
+    # through the plugin). 1.30.2 does not fix cloudnative-pg#11982 (a
+    # deleted former primary that hangs until stopDelay, platform/db/
+    # cluster.yaml). chart_digest is the index's digest of
+    # cloudnative-pg-0.29.2.tgz, matched by a download.
+    version: v1.30.2
+    chart: https://cloudnative-pg.github.io/charts
+    chart_version: 0.29.2
+    platform_dir: cnpg
+    chart_digest: 9df3f074ecaa8af10277ad155899470618ea9a565d7c7c48187bdc7887655960
+  postgresql:
+    # The major version every platform component must support before it
+    # changes (ADR-0010). 18 is CloudNativePG 1.30's default (1.30.2 supports
+    # 15 to 18). Existing databases need a major upgrade to 19, a migration
+    # and not an update, so MainBus stays on 18. 18.7 is 1.30.2's default
+    # operand.
+    major: 18
+    # "standard" flavour, Debian trixie, pinned by digest: the multi-arch
+    # index of the tag 18.7-standard-trixie (the tag is rebuilt, the digest is
+    # not). mainbus test checks every Cluster under platform/ uses exactly
+    # this image.
+    # yamllint disable-line rule:line-length
+    image: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie@sha256:642f8994614f9cd395c59d29092d2c4b6e8d36694b27c76f16a3a5fecfb0343d
+  # authentik's connection pool (platform/db/pooler-authentik.yaml). 1.26.1 is
+  # CloudNativePG 1.30.2's default PgBouncer (in the operator binary), pinned
+  # by digest (multi-arch index). It tracks search_path on PostgreSQL 18 in
+  # transaction mode, which suits authentik (platform/authentik/README.md,
+  # "Database connections"). mainbus test checks every Pooler under platform/
+  # uses exactly this image.
+  pgbouncer:
+    # yamllint disable-line rule:line-length
+    image: ghcr.io/cloudnative-pg/pgbouncer:1.26.1@sha256:9f648625e11f67f5171f1edd31648c7d02a1a4a5e1b8adf7d4a9db30dce8c22b
+  # WAL archiving and base backups to the backup store (ADR-0031). The plugin
+  # replaces in-tree Barman Cloud, which CloudNativePG removes from 1.32. It
+  # needs CloudNativePG 1.30 or newer; Barman in its sidecar is 3.20.1.
+  # chart_digest is the index's digest of plugin-barman-cloud-0.9.0.tgz,
+  # matched by a download.
+  barman_cloud:
+    version: v0.16.0
+    chart: https://cloudnative-pg.github.io/charts
+    chart_name: plugin-barman-cloud
+    chart_version: 0.9.0
+    platform_dir: barman-cloud
+    chart_digest: 7fb78e89f25c18737e5649ae3c5e840065052f89757d541eaf310a1706ebd7dd
+
+# >>> backups: backups, outside the cluster (ADR-0031) >>>
+backup:
+  # The object store on its own VM in the local environment (ansible/roles/
+  # backup_store_garage). From 2.5.0 a node cannot go back to an older
+  # version, and bucket lifecycle calls need an owner key (the role's key is
+  # one; MainBus sets no lifecycle on Garage). The static musl binary from the
+  # project's release site, which publishes no checksum file: this sha256 is
+  # also that of /garage in the official image dxflrs/garage:v2.6.0
+  # (linux/amd64). 71 MB, one process, no dependencies.
+  garage:
+    version: v2.6.0
+    url: https://garagehq.deuxfleurs.fr/_releases/v2.6.0/x86_64-unknown-linux-musl/garage
+    sha256: c270bd65431ca32f0b0d5df23bab71e3b64a08517fdf9037968f146ed17c51c7
+  # The client side encryption: rclone serve s3 over a crypt remote, in the
+  # cluster (platform/backup). From 1.76.0 serve s3 quotes ETags in listings,
+  # lists an empty directory as its marker key (dir/) in a listing without
+  # delimiter, and answers 400 instead of 500 for an object over a directory
+  # (platform/backup/README.md, "rclone 1.76"). Multi-arch index digest, read
+  # from the registry. mainbus test checks every container there runs exactly
+  # this.
+  rclone:
+    version: v1.76.0
+    manifests_dir: backup
+    # yamllint disable-line rule:line-length
+    image: docker.io/rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466
+  # The daily check of the backup bucket's Object Lock (platform/backup/
+  # object-lock, the CronJob backup-object-lock): curl signs the S3
+  # requests itself (--aws-sigv4), with busybox's sh, sed and date. The image
+  # of the curl project. Multi-arch index digest from `docker buildx
+  # imagetools inspect`. mainbus test checks every container there runs
+  # exactly this.
+  object_lock_check:
+    version: 8.23.0
+    manifests_dir: backup/object-lock
+    # yamllint disable-line rule:line-length
+    image: docker.io/curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+# <<< backups <<<
+
+certificates:
+  cert_manager:
+    # 1.21 is the first minor that supports Kubernetes 1.36 (1.33 to 1.36);
+    # 1.20 stops at 1.35.
+    version: v1.21.3
+    chart: https://charts.jetstack.io
+    chart_version: v1.21.3
+    platform_dir: cert-manager
+    chart_digest: 9ec67938b2981d8b333af61b3fcf53e26b4f6f5deb7ccda3de4ea116bb373a17
+
+monitoring:
+  # ADR-0012. Prometheus Operator, Prometheus, Alertmanager, Grafana and
+  # kube-state-metrics, as pinned by this chart version; node-exporter is
+  # disabled (Alloy replaces it). The chart's upgrade notes that matter here
+  # and the admission webhook's kubernetes.io/tls secret are in
+  # platform/monitoring-metrics/README.md, "Upgrading the chart". The chart
+  # index's digest, matched by a download.
+  kube_prometheus_stack:
+    version: v0.95.2
+    chart: https://prometheus-community.github.io/helm-charts
+    chart_version: 94.4.2
+    platform_dir: monitoring-metrics
+    chart_digest: c45ed0888fa9bd0128ad28074ee377e644af832bd4e0f819e35fe656a6b412d0
+    bundles:
+      prometheus: v3.16.0
+      alertmanager: v0.35.1
+      grafana: 13.3.2
+      grafana_chart: 14.7.1
+      kube_state_metrics: v2.20.0
+  # The 3.7 line on purpose: Loki 4.0 is a release candidate. This chart ships
+  # 3.7.11 (its appVersion); its upgrade notes that matter here are in
+  # platform/monitoring-logs/README.md, "Upgrading the chart".
+  loki:
+    version: 3.7.11
+    # The chart's repository is grafana-community, no longer
+    # grafana/helm-charts.
+    chart: https://grafana-community.github.io/helm-charts
+    chart_version: 21.6.5
+    platform_dir: monitoring-logs
+    chart_digest: 69a8e02ccfbaf86541bfad54dc7642566aa99a3c2708675c8ea7d1d4715793cb
+  # The chart index's digest, matched by a download.
+  alloy:
+    version: v1.22.0
+    chart: https://grafana.github.io/helm-charts
+    chart_version: 1.16.0
+    platform_dir: monitoring-collector
+    chart_digest: efb95c875245af3c73a93b50331dfcece7cd573d5f788d934748a741c9c1747a
+  # >>> Grafana's data source filter >>>
+  # The data source filter (platform/monitoring-metrics/datasource-filter):
+  # nginx in front of Loki and Prometheus for Grafana, which lists the paths
+  # a data source may call. No chart: plain manifests. From the maintained
+  # repository nginx/nginx-unprivileged: nginxinc/nginx-unprivileged on Docker
+  # Hub stopped at 1.31.7. It is the image the Loki chart's own gateway names
+  # (gateway.image; the gateway stays off); the multi-arch index digest, read
+  # with docker buildx imagetools. mainbus test checks the manifest uses
+  # exactly this one.
+  datasource_filter:
+    version: 1.31.10
+    # yamllint disable-line rule:line-length
+    image: docker.io/nginx/nginx-unprivileged:1.31.10-alpine3.24@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a
+  # <<< Grafana's data source filter <<<
+
+# Git hosting, CI and the registry: one Forgejo (ADR-0006), which tracks Forgejo
+# LTS releases.
+git:
+  forgejo:
+    # 15.0 is the current LTS (supported until 15 July 2027, per
+    # forgejo.org/releases). 16.0 and 17.0 are not LTS and the next LTS is
+    # 19.0, so MainBus stays on 15 (ADR-0006).
+    version: v15.0.12
+    # The official chart (forgejo-helm), OCI only. Chart 17.x ships Forgejo
+    # 15 LTS. mainbus test checks the OCIRepository in platform/forgejo pins
+    # exactly this tag and digest.
+    chart: oci://code.forgejo.org/forgejo-helm/forgejo
+    chart_version: 17.3.3
+    platform_dir: forgejo
+    # OCI manifest digest of the chart artifact (what Flux pins), not the
+    # sha256 of the tarball.
+    chart_digest: 420f4ece79befff4c7b58afff86eda5632eede333a583571f274ddad409c6eb8
+    # Multi-arch index digest of the rootless image the chart runs; mainbus test
+    # checks the HelmRelease uses it.
+    # yamllint disable-line rule:line-length
+    image: code.forgejo.org/forgejo/forgejo:15.0.12-rootless@sha256:b670d7724274e1d5c7801b76017b7267e6e5432aa4fe8bed49f781d09476b9dd
+
+# >>> Vaultwarden: passwords for people, Vaultwarden (ADR-0007) >>>
+passwords:
+  vaultwarden:
+    # Vaultwarden has no LTS line and fixes only the latest release. 1.37.2
+    # or later is required by Bitwarden clients 2026.8 and newer. 1.37.5
+    # bundles web vault 2026.10.1 and refuses to start on an invalid setting
+    # (ranges, cron); every value platform/vaultwarden sets is within them.
+    version: 1.37.5
+    # No chart: plain manifests in this directory (platform/vaultwarden/
+    # README.md). mainbus test checks every container image there is exactly
+    # this one.
+    manifests_dir: vaultwarden
+    # Multi-arch index digest of the Debian image, the project's default
+    # flavour (ghcr.io, the same image as docker.io/vaultwarden/server).
+    # yamllint disable-line rule:line-length
+    image: ghcr.io/dani-garcia/vaultwarden:1.37.5@sha256:4fe17f415f90087377d37c755e0ea3cf189dcc6794e49cdd2a9adbb4937d9e1f
+# <<< Vaultwarden <<<
+
+# >>> authentik (ADR-0008): authentik alone, server and worker, on the platform database. >>>
+identity:
+  authentik:
+    # SECURITY.md supports 2026.8.x and 2026.11.x; 2026.8 drops out at the
+    # next release. What 2026.11 requires (platform/authentik/README.md,
+    # "2026.11"): the module authentik.tenants is gone, so the Vaultwarden
+    # email scope reads authentik.admin.utils.get_system_settings(); the Base
+    # URL is required (AUTHENTIK_WEB__BASE_URL); the authentik Read-only role
+    # opens the admin interface, so the rights check and the invariant alert
+    # treat it as the operator's; a role entry no longer adds Django's auth.*
+    # twin of a permission (the rights check tolerates a leftover). The
+    # database migration from 2026.8 is ONE WAY: back up before the upgrade
+    # (tests/customer_layer/authentik_upgrade_live.py runs that upgrade in
+    # Docker). Supports PostgreSQL 14 to 18. authentik needs no Redis, and the
+    # chart's optional Bitnami PostgreSQL subchart is disabled. chart_digest
+    # is the index's digest of authentik-2026.11.0.tgz, matched by a download.
+    version: 2026.11.0
+    chart: https://charts.goauthentik.io
+    chart_version: 2026.11.0
+    platform_dir: authentik
+    chart_digest: 7717d892931d6fa94026e5b175efdfed37c502a5edacd9854d503eb0326ef360
+    # Multi-arch index digest of the image server and worker both run; mainbus
+    # test checks the HelmRelease uses it (global.image.digest).
+    # yamllint disable-line rule:line-length
+    image: ghcr.io/goauthentik/server:2026.11.0@sha256:2621c13c611ef730d1c8bbc807bd4d7e2e786738347352f1c9cc05dcbd005398
+# <<< authentik <<<
+
+# >>> VPN: wg-portal, every MainBus tool behind it (ADR-0026) >>>
+vpn:
+  wg_portal:
+    # The stable v2 line (v1 is legacy upstream). MIT. Kernel WireGuard through
+    # wgctrl, PostgreSQL through gorm, OIDC sign-in.
+    version: v2.3.1
+    # No chart: plain manifests in platform/wg-portal (README.md, "Why no
+    # chart"). mainbus test checks every container there runs exactly this.
+    manifests_dir: wg-portal
+    # Multi-arch index digest (amd64, arm64, arm/v7) from ghcr.io, the
+    # project's registry; the image's org.opencontainers.image.revision is
+    # the v2.3.1 tag's commit 27d1648. Alpine 3.23 with iptables (nft
+    # backend), nftables, wireguard-tools, bash and curl.
+    # yamllint disable-line rule:line-length
+    image: ghcr.io/h44z/wg-portal:v2.3.1@sha256:6f9d929c326caba36a3b483c410cb8c3fb633a6bb32499e816829ac0596fc274
+# <<< VPN <<<
+
+# >>> Cluster access through authentik and the cluster UI (ADR-0017) >>>
+cluster_access:
+  # The API server trusts authentik through structured authentication
+  # configuration, GA and locked on since Kubernetes 1.34
+  # (StructuredAuthenticationConfiguration), so it moves with
+  # kubernetes.rke2.version; written by ansible/roles/cluster_access.
+  authentication_config_api: apiserver.config.k8s.io/v1
+  # The kubectl plugin people sign in with
+  # (https://docs.hardstaq.com/mainbus/cluster-access.html). Not installed by
+  # MainBus: each user installs it. Its minor tracks client-go's.
+  kubelogin:
+    version: v1.36.5
+    url: https://github.com/int128/kubelogin/releases/download/v1.36.5/kubelogin_linux_amd64.zip
+    # From kubelogin_linux_amd64.zip.sha256 in the release, matched by a
+    # download.
+    sha256: 7be27e33aa15ff05c951037e504c45714581f84e7e261a70cb6707bc7e3138c4
+
+cluster_ui:
+  headlamp:
+    # Headlamp has no patch or LTS lines. Built on client-go v0.36.1
+    # (Kubernetes 1.36). RP-initiated OIDC logout, which signs out at
+    # authentik too, needs 0.46 or later.
+    version: v0.46.0
+    chart: https://kubernetes-sigs.github.io/headlamp/
+    chart_version: 0.46.0
+    platform_dir: headlamp
+    chart_digest: faa471a8c5c55125b3dceed1cf73000e1ced18f07e2088e5e12e75292fb9ae62
+    # Multi-arch index digest; mainbus test checks the HelmRelease's image.tag
+    # carries it.
+    # yamllint disable-line rule:line-length
+    image: ghcr.io/headlamp-k8s/headlamp:v0.46.0@sha256:8a0ef97527544baa2b35825940ddf4db6e2d09c30cd5aa31fd269ff604cc8b75
+    plugins:
+      # Flux plugin, built on headlamp-plugin 0.14, copied in by an init
+      # container; multi-arch index digest. Not 0.8.0: it has a source release
+      # (flux-0.8.0) but no image in ghcr.io/headlamp-k8s.
+      # yamllint disable-line rule:line-length
+      flux: ghcr.io/headlamp-k8s/headlamp-plugin-flux:v0.7.0@sha256:636c7a5ae0d4eb196c192f8f1cde06f20f1f5ebdf1863f6e57d22444d8b8360c
+      # The VM UI: the community KubeVirt plugin stianfro-headlamp-kubevirt
+      # 0.1.0 (Artifact Hub, Apache-2.0). Its image has no version tag, only
+      # latest and the commit it was built from (37ea741, the last code change
+      # before the kubevirt-0.1.0 tag; the tag commit only adds metadata):
+      # pinned by that tag and the image's digest (linux/amd64 only). Its
+      # main.js is byte-identical to the release archive's
+      # (headlamp-plugin-kubevirt-0.1.0.tar.gz, Artifact Hub's
+      # SHA256:2e73c2d876ad1c961b8157f500bf0a3dbfef2fc07542ede58647481ce98ddfdd).
+      # yamllint disable-line rule:line-length
+      kubevirt: ghcr.io/stianfro/headlamp-plugin-kubevirt:37ea74111a39964d78896e2f80901523580fb7f4@sha256:b8b15fb695054bea940278452d99d8b14f434ba8677b4bc815f23919ab78d1c3
+# <<< Cluster access and cluster UI <<<
+
+# >>> KubeVirt: virtual machines (KubeVirt), optional per environment >>>
+vms:
+  kubevirt:
+    # Run it on Kubernetes 1.36, not 1.37: 1.10 is built on the 1.36
+    # libraries (v0.36.4) and 1.9 supports 1.34 to 1.36; the support matrix
+    # (kubevirt/sig-release, releases/k8s-support-matrix.md) has no 1.10 row.
+    # Not 1.9: the fix for CVE-2026-13318 (virt-api port-forward SSRF) is not
+    # backported to it. Flux applies the operator manifest server side, so
+    # the CRD over the client-side 256 KiB annotation limit is no issue.
+    # MainBus sets no feature gates (MigrationStallDetection must be off to
+    # upgrade).
+    version: v1.10.0
+    # The release's operator manifest, vendored unchanged into manifests_dir;
+    # mainbus test checks the file against this digest (GitHub's asset digest,
+    # matched by a download).
+    # yamllint disable-line rule:line-length
+    manifest_url: https://github.com/kubevirt/kubevirt/releases/download/v1.10.0/kubevirt-operator.yaml
+    manifest_sha256: ad36ebf8aab206c538e1746e9ac295cb7ac473489dc27b99a6225a17915e9bf2
+    manifests_dir: vms/operators/kubevirt
+    # Multi-arch index digest of virt-operator, set by the kustomization's
+    # images: transformer; mainbus test checks it.
+    # yamllint disable-line rule:line-length
+    image: quay.io/kubevirt/virt-operator:v1.10.0@sha256:37c1287ad094eed25c4c6cc78744c06dd9bf340f7301eb0d26bdf3c4c230b738
+  cdi:
+    # Containerized Data Importer. CDI publishes no support matrix; its CI's
+    # "latest" lane runs on Kubernetes 1.36 (automation/latest-hpp.sh,
+    # TARGET=k8s-1.36).
+    version: v1.66.1
+    # yamllint disable-line rule:line-length
+    manifest_url: https://github.com/kubevirt/containerized-data-importer/releases/download/v1.66.1/cdi-operator.yaml
+    manifest_sha256: c7d92bd1b2ee1a3952a5990000437c08d58109f31c0bd48ab6188ec27a13e224
+    manifests_dir: vms/operators/cdi
+    # yamllint disable-line rule:line-length
+    image: quay.io/kubevirt/cdi-operator:v1.66.1@sha256:470b2997b87c152b2573cdb4a3feb2a7925f60602e16c052de94e8d765b97357
+# <<< KubeVirt <<<
+
+# >>> Mail Relay: outbound mail through one relay (ADR-0018) >>>
+mail_relay:
+  postfix:
+    # bokysan/docker-postfix: Postfix 3.10.13 on Debian trixie, relay-only.
+    # Not 5.1.0, whose Postfix 3.10.5 lacks the fix for CVE-2026-43964 (in
+    # 3.10.9). From 5.2.0 rspamd is the DKIM backend (idle here, no DKIM) and
+    # /tmp an emptyDir in memory (platform/mail-relay/README.md).
+    version: v5.2.1
+    # The project's own chart, "mail". The repository has versions up to
+    # 5.1.0 twice (5.1.0 and v5.1.0, same content, different digests), 5.2.x
+    # only without the v; pinned without the v. chart_digest is the index's
+    # digest of mail-5.2.1.tgz, matched by a download.
+    chart: https://bokysan.github.io/docker-postfix/
+    chart_name: mail
+    chart_version: 5.2.1
+    platform_dir: mail-relay
+    chart_digest: e14fcfb24ab70a9e5e64793f94df08aa2ee5c7d81fe10847e62eb775eb56626d
+    # Multi-arch index digest of the Debian image (the default flavour; the
+    # tags 5.2.1 and v5.2.1 are the same index, and so is
+    # ghcr.io/bokysan/postfix:5.2.1, the chart's default). mainbus test
+    # checks the HelmRelease's image.repository and image.tag give exactly
+    # this.
+    # yamllint disable-line rule:line-length
+    image: docker.io/boky/postfix:5.2.1@sha256:0632783c64183446c4edeae9092a2e015fdc0c4e8a3976bdf8878a7fc2146361
+# <<< Mail Relay <<<
+
+# >>> MainBus's own components (ADR-0033; rust/, Dockerfile) >>>
+mainbus:
+  # One image for mainbus-ui, vpn-leavers and runner-spawner (rust/src/bin),
+  # built by mainbus image (reproducible: the same sources, base images and
+  # BuildKit, toolchain.buildkit, give the same digest on any machine whatever
+  # the commit, so the digest is pinned here in the same commit as the change;
+  # docker's own builder is never used, its BuildKit moves with docker).
+  # Self-contained per installation (ADR-0029): `mainbus up` builds it again,
+  # checks it has this digest, and pushes it to the installation's own Forgejo
+  # registry as git.<domain>/<repository>:<version>; the Deployment and the
+  # CronJob of platform_dirs pull it from there by digest, through the Flux
+  # variable mainbus_image. After a change in rust/ (sources, Cargo.toml,
+  # Cargo.lock), the Dockerfile, or of toolchain.buildkit: `mainbus
+  # image-check`, then put the digest it builds here (mainbus test does not
+  # build; `mainbus up` refuses to push a build with another digest).
+  version: v0.2.0-dev
+  repository: mainbus-operator/mainbus
+  digest: sha256:8050ae59741a1b360cfd6bedb3827306e95b25a61a6f33c5de5fd5bd9e0a1ce0
+  platform_dirs: [ci-runners, mainbus-ui, vpn-leavers]
+# <<< MainBus's own components <<<
+
+# >>> CI runners (ADR-0042, platform/ci-runners) >>>
+ci_runners:
+  platform_dir: ci-runners
+  # Forgejo Runner. Not 13.2.2: 13.3.0 has security fixes (step script paths
+  # from unsanitised input, actionlint expression size). The spawner uses
+  # one-job --handle, --uuid, --token-url and --label, and cache-server
+  # (internal/app/cmd at the tag). Its image is the job image's base
+  # (platform/ci-runners/job-image/Dockerfile; mainbus test checks the pin).
+  # yamllint disable-line rule:line-length
+  runner_image: code.forgejo.org/forgejo/runner:13.3.0@sha256:99467ac759767c1e47088d766dc452d70a64cd737b077e9a374cf97927c2f015
+  # The job image (platform/ci-runners/job-image): reproducible like
+  # MainBus's own (mainbus image --ci-job, mainbus image-check), pushed by
+  # `mainbus up` into the installation's Forgejo registry as
+  # git.<domain>/<repository>:<version>, beside MainBus's own image; Flux
+  # gets it as ci_job_image. After a change to its Dockerfile, its
+  # entrypoint or toolchain.buildkit: `mainbus image-check`, then the digest
+  # it builds here. 86 MiB compressed.
+  job_image:
+    version: v0.2.0-dev
+    repository: mainbus-operator/ci-job
+    digest: sha256:99330b013702078affb1995dc322c3a8111e4a2c3e4e85d92f15e0088a5e8539
+  # Rootless BuildKit, each job pod's sidecar: toolchain.buildkit's version,
+  # its -rootless image (multi-arch index digest). The CI seccomp profile is
+  # made for it (ADR-0042). mainbus test checks the spawner's Deployment and
+  # the job image use it.
+  # yamllint disable-line rule:line-length
+  buildkit_image: docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
+# <<< CI runners <<<
+
+toolchain:
+  # pyproject.toml's pin (uv.lock), which uv installs; mainbus test checks
+  # they agree. 2.22 needs Python 3.13 on the controller (.python-version).
+  ansible_core: 2.22.1
+  collections: requirements.yml
+  # Static binaries for the workstation (the Ansible controller), installed by
+  # the workstation_tools role into ~/.cache/mainbus, never system-wide, each
+  # checked against its sha256 before use. linux/amd64 only.
+  # `binaries` maps the command name to its path inside the download.
+  workstation:
+    # Encrypts the bootstrap secrets committed under clusters/ (ADR-0003).
+    sops:
+      version: v3.13.3
+      # yamllint disable-line rule:line-length
+      url: https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64
+      # From sops-v3.13.3.checksums.txt in the release.
+      sha256: e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b
+      binaries:
+        - {name: sops, path: sops-v3.13.3.linux.amd64}
+    # age-keygen creates the per-environment key; sops encrypts to it.
+    # From 1.4.0 age-keygen makes post-quantum hybrid keys by default and age
+    # warns on every use of a classic X25519 key. MainBus uses classic keys
+    # (env_secrets runs age-keygen -pq=false): Flux decrypts with the same key.
+    # sops 3.13.3 reads the post-quantum ones too; before a change of key type,
+    # check that Flux's kustomize-controller decrypts them. The scans find both
+    # kinds of secret key (scripts/mainbus_check.py, KEY_MARKERS).
+    age:
+      version: v1.4.0
+      # yamllint disable-line rule:line-length
+      url: https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz
+      # age publishes no checksum file, only a Sigsum proof per artefact
+      # (SIGSUM.md in the age repository). This is GitHub's digest of the
+      # release asset, and the proof verifies with sigsum-verify v0.13.1
+      # against age's two Sigsum keys and the policy sigsum-generic-2025-1.
+      # The tarball also holds age-inspect and four age-plugin-* binaries,
+      # which are not unpacked.
+      sha256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+      binaries:
+        - {name: age, path: age/age}
+        - {name: age-keygen, path: age/age-keygen}
+    # The same version as RKE2's Kubernetes (kubernetes.rke2.version), for the
+    # workstation kubeconfig that `mainbus env` exports.
+    kubectl:
+      version: v1.36.7
+      url: https://dl.k8s.io/release/v1.36.7/bin/linux/amd64/kubectl
+      # From kubectl.sha256 next to the binary, matched by a download.
+      sha256: b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
+      binaries:
+        - {name: kubectl, path: kubectl}
+    # Helm 4: Flux v2.10.1 ships helm-controller v1.7.2, built on the Helm
+    # v4.3 SDK (v4.3.1). For inspecting Flux's releases and rendering charts
+    # locally.
+    helm:
+      version: v4.3.2
+      url: https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz
+      # From helm-v4.3.2-linux-amd64.tar.gz.sha256sum, matched by a download.
+      sha256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
+      binaries:
+        - {name: helm, path: linux-amd64/helm}
+    # KubeVirt's command line (VM start, stop, console, migrate); the same
+    # version as vms.kubevirt, which mainbus test checks.
+    virtctl:
+      version: v1.10.0
+      # yamllint disable-line rule:line-length
+      url: https://github.com/kubevirt/kubevirt/releases/download/v1.10.0/virtctl-v1.10.0-linux-amd64
+      # KubeVirt publishes no checksum file (only a signature of the source
+      # tarball). GitHub's digest of the release asset, matched by a
+      # download. 1.10 has no create vm flags --volume-blank,
+      # --volume-datasource and --volume-clone-pvc (use --volume-import).
+      sha256: a46a344917e7131c5bdebcc186804b16127b9b6606525e39beacfbb9e326e737
+      binaries:
+        - {name: virtctl, path: virtctl-v1.10.0-linux-amd64}
+    # Rust (ADR-0033), for MainBus's own components (rust/): mainbus lint runs
+    # cargo fmt --check and cargo clippy -D warnings, mainbus test runs cargo
+    # test, and the image builds with the same release (Dockerfile,
+    # RUST_VERSION; mainbus test checks they agree). The official standalone
+    # installer, not rustup: one archive checked by sha256, then its own
+    # install.sh puts the five components MainBus needs (the compiler,
+    # Cargo, the standard library, clippy, rustfmt) into one prefix of this
+    # directory; the rest of the archive (documentation, rust-analyzer, LLVM
+    # tools) is never unpacked. 210 MiB download, 616 MiB installed. No
+    # musl standard library here: the static binaries are built only in the
+    # image, whose build stage is a musl host.
+    rust:
+      version: 1.100.1
+      # yamllint disable-line rule:line-length
+      url: https://static.rust-lang.org/dist/2026-11-27/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+      # The xz_hash of pkg.rust for x86_64-unknown-linux-gnu in
+      # static.rust-lang.org/dist/channel-rust-stable.toml (2026-11-27),
+      # matched by a download.
+      sha256: cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea
+      unpack:
+        - rust-1.100.1-x86_64-unknown-linux-gnu/install.sh
+        - rust-1.100.1-x86_64-unknown-linux-gnu/components
+        - rust-1.100.1-x86_64-unknown-linux-gnu/rust-installer-version
+        - rust-1.100.1-x86_64-unknown-linux-gnu/version
+        - rust-1.100.1-x86_64-unknown-linux-gnu/rustc
+        - rust-1.100.1-x86_64-unknown-linux-gnu/cargo
+        - rust-1.100.1-x86_64-unknown-linux-gnu/rust-std-x86_64-unknown-linux-gnu
+        - rust-1.100.1-x86_64-unknown-linux-gnu/clippy-preview
+        - rust-1.100.1-x86_64-unknown-linux-gnu/rustfmt-preview
+      # Run once after the unpack (workstation_tools); the unpacked tree is
+      # removed afterwards.
+      install:
+        script: rust-1.100.1-x86_64-unknown-linux-gnu/install.sh
+        prefix: toolchain
+        components: [rustc, cargo, rust-std-x86_64-unknown-linux-gnu, clippy-preview, rustfmt-preview]
+      binaries:
+        - {name: cargo, path: toolchain/bin/cargo}
+        - {name: rustc, path: toolchain/bin/rustc}
+        - {name: rustdoc, path: toolchain/bin/rustdoc}
+        - {name: rustfmt, path: toolchain/bin/rustfmt}
+        - {name: cargo-fmt, path: toolchain/bin/cargo-fmt}
+        - {name: cargo-clippy, path: toolchain/bin/cargo-clippy}
+        - {name: clippy-driver, path: toolchain/bin/clippy-driver}
+    # promtool, for MainBus's own alert rules
+    # (https://docs.hardstaq.com/mainbus/alerts.html): mainbus test runs
+    # `promtool check rules` and `promtool test rules` (tests/alerts). The same
+    # version as monitoring.kube_prometheus_stack.bundles.prometheus, which
+    # mainbus test checks. Only promtool is unpacked: 109 MiB download, 117 MiB
+    # unpacked.
+    promtool:
+      version: v3.16.0
+      # yamllint disable-line rule:line-length
+      url: https://github.com/prometheus/prometheus/releases/download/v3.16.0/prometheus-3.16.0.linux-amd64.tar.gz
+      # From sha256sums.txt in the release, matched by a download.
+      sha256: 68727009472a2c02e1ff7f062fd5b3e637285bffc8fc2d340c76fb449d6e0f34
+      binaries:
+        - {name: promtool, path: prometheus-3.16.0.linux-amd64/promtool}
+    # amtool, for Alertmanager's routing: mainbus test checks the configuration
+    # and where each kind of alert goes (`amtool check-config`, `amtool
+    # config routes test`). The same version as
+    # monitoring.kube_prometheus_stack.bundles.alertmanager, which mainbus test
+    # checks. Only amtool is unpacked: 41 MiB download, 30 MiB unpacked.
+    amtool:
+      version: v0.35.1
+      # yamllint disable-line rule:line-length
+      url: https://github.com/prometheus/alertmanager/releases/download/v0.35.1/alertmanager-0.35.1.linux-amd64.tar.gz
+      # From sha256sums.txt in the release, matched by a download.
+      sha256: 626bb9ae4486e14044705a6d6a0394f2ad8e3bf40df918f18f15b3d3775aa069
+      binaries:
+        - {name: amtool, path: alertmanager-0.35.1.linux-amd64/amtool}
+    # Alloy, for the collector's redaction of credentials in logs: mainbus
+    # test runs the pipeline of platform/monitoring-collector/config.alloy on
+    # it (tests/collector, platform/monitoring-collector/README.md). The same
+    # version as monitoring.alloy.version, which mainbus test checks. Only
+    # alloy is unpacked, from a zip archive (Ansible needs unzip for it): 181
+    # MB download, 606 MB unpacked.
+    alloy:
+      version: v1.22.0
+      # yamllint disable-line rule:line-length
+      url: https://github.com/grafana/alloy/releases/download/v1.22.0/alloy-linux-amd64.zip
+      # From SHA256SUMS in the release, matched by a download.
+      sha256: 62d177feb18c9b6ffd636c8273aa82a6afc75a507d096ff951749df23c3176f9
+      binaries:
+        - {name: alloy, path: alloy-linux-amd64}
+  # The BuildKit that builds MainBus's own image (mainbus image, mainbus
+  # image-oci, mainbus image-check, and so mainbus up), in a buildx builder of
+  # its own (scripts/image-builder.sh; mainbus test checks the CLI's
+  # BUILDKIT_IMAGE is this). Pinned because the image's digest depends on it:
+  # BuildKit compresses the layers itself, and docker's built-in BuildKit,
+  # which changes with docker, can give another digest for the same sources.
+  # Not older than v0.34.2, which fixes GHSA-2fqp-xg6f-v7gj (a daemon panic
+  # from the Git source resolver) and an xattr write outside the state
+  # directory. Multi-arch index digest, from `docker buildx imagetools
+  # inspect`. Dependabot does not follow it: update it by hand.
+  buildkit:
+    # The CI seccomp profile moves with it too (ADR-0042).
+    version: v0.35.1
+    # yamllint disable-line rule:line-length
+    image: docker.io/moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c

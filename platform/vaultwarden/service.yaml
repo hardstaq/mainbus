@@ -1,0 +1,19 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vaultwarden
+  namespace: mainbus-vaultwarden
+  labels:
+    app.kubernetes.io/name: vaultwarden
+    app.kubernetes.io/part-of: vaultwarden
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: vaultwarden
+  ports:
+    # The web vault, the API and the WebSocket notifications, all on one port.
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

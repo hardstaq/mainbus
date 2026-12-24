@@ -1,0 +1,58 @@
+---
+# After the snapshot, on the workstation: change the marker and add an
+# object the restore must take away, then read again what a restore would
+# put back. If anything moved since the snapshot (a Longhorn replica, an
+# engine, a claim, the platform database's primary), the drill does not restore: the
+# restored etcd would hold state older than the volumes and the database.
+# It removes its marker and snapshot and stops, with nothing restored.
+
+- name: Change the marker after the snapshot
+  ansible.builtin.command:
+    cmd: >-
+      {{ release_drill_kubectl }} apply --server-side
+      --field-manager={{ release_drill_field_manager }} -f -
+    stdin: "{{ release_drill_manifest | to_json }}"
+  vars:
+    release_drill_manifest:
+      apiVersion: v1
+      kind: List
+      items:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: "{{ release_drill_etcd_marker }}"
+            namespace: "{{ release_drill_etcd_namespace }}"
+            labels: {mainbus.hardstaq.com/drill: etcd-restore}
+          data:
+            value: changed-after-the-snapshot
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: "{{ release_drill_etcd_after }}"
+            namespace: "{{ release_drill_etcd_namespace }}"
+            labels: {mainbus.hardstaq.com/drill: etcd-restore}
+          data:
+            value: created-after-the-snapshot
+  changed_when: true
+
+- name: Read what a restore would put back, after the snapshot
+  ansible.builtin.script:
+    cmd: >-
+      fingerprint.sh {{ release_drill_cnpg_namespace }} {{ release_drill_cnpg_name }} {{ release_drill_kubectl }}
+  register: release_drill_etcd_window_cmd
+  changed_when: false
+  failed_when: false
+
+- name: Stop without restoring when anything moved since the snapshot
+  when: release_drill_etcd_window_problems | length > 0
+  block:
+    - name: Remove the marker and the snapshot
+      ansible.builtin.include_tasks: etcd_cleanup.yml
+
+    - name: Stop, nothing restored
+      ansible.builtin.fail:
+        msg: >-
+          etcd drill stopped before the restore, nothing restored: the cluster changed since the
+          snapshot ({{ release_drill_etcd_window_problems | join('; ') }}). Restoring would put that
+          back older than the volumes and the database. Run it again when nothing moves (no
+          rebuild, failover or volume rebuild going on).

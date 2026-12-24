@@ -1,0 +1,33 @@
+---
+# The address wg-portal hands its peers as DNS: pinned, ${vpn_dns_ip}, at
+# its offset in the service CIDR (mainbus_service_ip_offsets.vpn_dns in
+# group_vars, .53 of it; ADR-0026), inside
+# the AllowedIPs peers route. Port 53 to the pods' 1053. The metrics port is
+# for the ServiceMonitor (monitoring/); wg-portal's firewall lets peers reach
+# only DNS and HTTPS in the service range, so they never see it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vpn-dns
+  namespace: mainbus-vpn-dns
+  labels:
+    app.kubernetes.io/name: vpn-dns
+    app.kubernetes.io/part-of: vpn
+spec:
+  type: ClusterIP
+  clusterIP: ${vpn_dns_ip}
+  selector:
+    app.kubernetes.io/name: vpn-dns
+  ports:
+    - name: dns
+      port: 53
+      targetPort: dns
+      protocol: UDP
+    - name: dns-tcp
+      port: 53
+      targetPort: dns-tcp
+      protocol: TCP
+    - name: metrics
+      port: 9153
+      targetPort: metrics
+      protocol: TCP

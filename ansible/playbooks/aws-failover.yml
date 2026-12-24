@@ -1,0 +1,28 @@
+---
+# `mainbus failover -e <env> [node]` on AWS (ADR-0046;
+# https://docs.hardstaq.com/mainbus/aws.html#status-drift-and-failover),
+# break-glass: the VPN's floating private address and
+# its Elastic IP moved to the node given (-e mainbus_failover_to=<node>) or to
+# the first running node that does not hold them, then read back, with the
+# cluster_failover key, which can do nothing else. Run by bin/mainbus, which
+# holds the environment's lock.
+- name: AWS, the VPN address to another node
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  tasks:
+    - name: Stop unless the environment is on AWS
+      ansible.builtin.assert:
+        that: mainbus_provider == 'aws'
+        fail_msg: >-
+          aws-failover.yml is for an environment on AWS, and {{ mainbus_env_file }} is on
+          {{ mainbus_provider or 'no single provider' }} (ADR-0046). Nothing was called.
+        quiet: true
+
+    - name: The failover
+      ansible.builtin.include_role:
+        name: aws_ops
+        tasks_from: failover

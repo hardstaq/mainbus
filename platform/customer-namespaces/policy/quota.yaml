@@ -1,0 +1,190 @@
+---
+# Limits of a customer namespace (ADR-0024, "Permissions are not the main
+# risk; shared resources are"; ../README.md "Quota and limits").
+#
+# Every customer namespace (label mainbus.hardstaq.com/layer=customer) has
+# exactly one ResourceQuota, customer-quota, and one LimitRange,
+# customer-limits:
+# - the quota caps CPU and memory requests, memory limits and storage
+#   requests (VM disks included), each at most the plan's ceiling
+#   (environment.yml customer_namespaces.max_quota), and allows no
+#   LoadBalancer or NodePort Service;
+# - the LimitRange gives every container default requests and a memory
+#   limit, so a pod without them is still counted.
+# A pod or a PersistentVolumeClaim is refused in a customer namespace until
+# both exist (the last two policies: a missing parameter denies).
+#
+# The built-in admin role, which customers get in their namespaces, cannot
+# write ResourceQuotas or LimitRanges (only read them): they come from the
+# customer repository's identity (customer-objects.yaml) or the operator.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-quota
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [resourcequotas]
+  validations:
+    - expression: object.metadata.name == 'customer-quota'
+      message: The one ResourceQuota of a customer namespace is named customer-quota.
+    # A scoped quota counts only some pods (BestEffort, a priority class...).
+    - expression: "!has(object.spec.scopes) && !has(object.spec.scopeSelector)"
+      message: The customer quota applies to every pod, without scopes.
+    - expression: >-
+        has(object.spec.hard)
+        && ['requests.cpu', 'requests.memory', 'limits.memory', 'requests.storage',
+            'services.loadbalancers', 'services.nodeports'].all(k, k in object.spec.hard)
+      message: >-
+        The customer quota sets requests.cpu, requests.memory, limits.memory,
+        requests.storage, services.loadbalancers and services.nodeports.
+    - expression: >-
+        !has(object.spec.hard) || !('requests.cpu' in object.spec.hard)
+        || quantity(object.spec.hard['requests.cpu']).compareTo(quantity('${customer_max_quota_cpu}')) <= 0
+      message: requests.cpu is above the plan's ceiling (${customer_max_quota_cpu}); ask the operator.
+    - expression: >-
+        !has(object.spec.hard)
+        || ['requests.memory', 'limits.memory'].all(k, !(k in object.spec.hard)
+            || quantity(object.spec.hard[k]).compareTo(quantity('${customer_max_quota_memory}')) <= 0)
+      message: Memory is above the plan's ceiling (${customer_max_quota_memory}); ask the operator.
+    - expression: >-
+        !has(object.spec.hard) || !('requests.storage' in object.spec.hard)
+        || quantity(object.spec.hard['requests.storage']).compareTo(quantity('${customer_max_quota_storage}')) <= 0
+      message: requests.storage is above the plan's ceiling (${customer_max_quota_storage}); ask the operator.
+    # LoadBalancer addresses and node ports are the platform's (kube-vip
+    # announces only the addresses environment.yml lists; the node firewall
+    # closes node ports, ADR-0028). Customer applications are reached through
+    # Ingresses.
+    - expression: >-
+        !has(object.spec.hard)
+        || ['services.loadbalancers', 'services.nodeports'].all(k, !(k in object.spec.hard)
+            || quantity(object.spec.hard[k]).compareTo(quantity('0')) == 0)
+      message: >-
+        A customer namespace has no LoadBalancer or NodePort Service
+        (services.loadbalancers and services.nodeports 0).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-quota
+spec:
+  policyName: mainbus-customer-quota
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-limits
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [limitranges]
+  validations:
+    - expression: object.metadata.name == 'customer-limits'
+      message: The one LimitRange of a customer namespace is named customer-limits.
+    - expression: >-
+        object.spec.limits.exists(l, l.type == 'Container'
+          && has(l.defaultRequest) && 'cpu' in l.defaultRequest && 'memory' in l.defaultRequest
+          && has(l.default) && 'memory' in l.default)
+      message: >-
+        The customer LimitRange gives containers a default CPU and memory
+        request and a default memory limit (type Container, defaultRequest
+        cpu and memory, default memory).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-limits
+spec:
+  policyName: mainbus-customer-limits
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+---
+# Nothing runs or claims storage in a customer namespace without its quota:
+# the binding's parameter is the namespace's own ResourceQuota customer-quota
+# (paramRef without a namespace: the request's namespace), and a missing one
+# denies (parameterNotFoundAction).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-requires-quota
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ResourceQuota
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods, persistentvolumeclaims]
+  validations:
+    - expression: >-
+        has(params.spec.hard) && 'requests.cpu' in params.spec.hard
+        && 'limits.memory' in params.spec.hard && 'requests.storage' in params.spec.hard
+      message: This customer namespace has no complete ResourceQuota customer-quota yet.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-requires-quota
+spec:
+  policyName: mainbus-customer-requires-quota
+  validationActions: [Deny]
+  paramRef:
+    name: customer-quota
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mainbus-customer-requires-limits
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: LimitRange
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+  validations:
+    - expression: params.spec.limits.exists(l, l.type == 'Container')
+      message: This customer namespace has no LimitRange customer-limits yet.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mainbus-customer-requires-limits
+spec:
+  policyName: mainbus-customer-requires-limits
+  validationActions: [Deny]
+  paramRef:
+    name: customer-limits
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mainbus.hardstaq.com/layer: customer

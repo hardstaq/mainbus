@@ -1,0 +1,21 @@
+---
+# The daily check of the backup bucket's Object Lock (README.md, "Object
+# Lock"; platform/backup/README.md): a CronJob and its script. Applied on
+# every installation with the backups, suspended but on hcloud stage pre
+# and prod (Flux variable backup_object_lock_check_suspend).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - cronjob.yaml
+configMapGenerator:
+  - name: backup-object-lock-script
+    namespace: mainbus-backup
+    files:
+      - check.sh
+    options:
+      labels:
+        app.kubernetes.io/name: backup-object-lock
+        app.kubernetes.io/part-of: backup
+      annotations:
+        # A shell script: its variables are not Flux variables.
+        kustomize.toolkit.fluxcd.io/substitute: disabled

@@ -1,0 +1,30 @@
+---
+# `stop`, before it hibernates or drains anything: is any VM of the
+# environment still not shut off? On an environment stopped already the API
+# cannot answer, and hibernate.yml and quiesce.yml would only warn that
+# nothing could be hibernated or detached. Sets env_power_stop_needed:
+# false only when every VM env_teardown selects reads "shut off" (a VM
+# whose state could not be read counts as running).
+- name: Select the domains MainBus created for this environment
+  ansible.builtin.import_role:
+    name: env_teardown
+    tasks_from: targets
+
+- name: Read the state of each VM before the stop
+  when: env_teardown_targets | length > 0
+  ansible.builtin.script:
+    cmd: domain-states.sh {{ env_teardown_targets | join(',') }} {{ env_power_virsh }}
+  register: env_power_states_cmd
+  changed_when: false
+
+- name: Note whether anything is left to stop
+  ansible.builtin.set_fact:
+    env_power_stop_needed: "{{ env_teardown_targets | length > 0 and env_power_not_off | length > 0 }}"
+
+- name: Say there is nothing to hibernate or drain
+  when: not env_power_stop_needed | bool
+  ansible.builtin.debug:
+    msg: >-
+      Every VM of {{ mainbus_environment }} is off already
+      ({{ env_teardown_targets | join(', ') if env_teardown_targets else 'none' }}): nothing to
+      hibernate or drain.

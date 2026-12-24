@@ -1,0 +1,56 @@
+# Local state and secrets never belong in the repository.
+*.retry
+.vault-pass*
+# Anchored to the root: an unanchored kubeconfig* also hid ansible/roles/kubeconfig.
+/kubeconfig*
+*.kubeconfig
+.env
+.envrc
+
+# Per-environment generated secrets and state: cluster token, SSH keys,
+# known_hosts. Created by the playbooks, never committed. Environments live
+# in their own repositories (ADR-0040), whose .gitignore has this rule
+# (examples/.gitignore); it stays here so that a .secrets made in this
+# checkout is never committed.
+environments/*/.secrets/
+
+# Python and Ansible tooling, installed by `mainbus deps`.
+.venv/
+.collections/
+__pycache__/
+
+# Output of the offline render test.
+tests/render/out/
+
+# CA certificates exported for the workstation trust store (https://docs.hardstaq.com/mainbus/environments.html).
+/mainbus-ca*.crt
+
+# Key material, anywhere in the tree, in case a typo or a copy puts it
+# outside environments/*/.secrets/. mainbus test also refuses any file git
+# would see that holds a private key or an age secret key
+# (tests/render/validate.py, "Key material").
+*.key
+*.key.*
+*.pem
+*.age
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ecdsa*
+id_ed25519*
+age.key*
+rke2-token*
+credentials.md
+wg-*.conf
+*.dec
+*.dec.*
+*.plain
+*.unencrypted*
+*.decrypted*
+
+# Cargo build output (rust/, mainbus rust-lint and rust-test).
+/rust/target/
+# The CLI's (cli/, mainbus cli-install).
+/cli/target/

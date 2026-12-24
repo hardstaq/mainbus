@@ -1,0 +1,16 @@
+---
+# Runs on the controller before Flux is installed (40-flux.yml). The preflight
+# of `mainbus up` has done this already in the run (roles/preflight) and
+# stopped on a problem; a 40-flux.yml run on its own does it here. Every Git
+# source Flux reads (mainbus_flux_sources: the environment's, and with two
+# sources the code's), each with its own deploy key.
+
+- name: Check the access to the platform repository
+  ansible.builtin.include_tasks: read.yml
+  when: not (preflight_done | default(false) | bool)
+
+- name: Stop if a deploy key is not allowed yet, or a ref is not pushed
+  ansible.builtin.assert:
+    that: flux_access_problem | default('') | length == 0
+    fail_msg: "{{ flux_access_problem }}"
+    quiet: true

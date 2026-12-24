@@ -1,0 +1,9 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mainbus-db
+  annotations:
+    # Deleting the namespace would delete the database with it. Flux never
+    # prunes it; removing it is a deliberate kubectl delete.
+    kustomize.toolkit.fluxcd.io/prune: disabled

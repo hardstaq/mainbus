@@ -1,0 +1,34 @@
+---
+# The nodes on AWS and their first boot (ADR-0046, "Servers, image and first
+# boot"; https://docs.hardstaq.com/mainbus/aws.html#the-nodes): run by playbooks/10-aws-nodes.yml after
+# mainbus reserve and mainbus node-image, with the cluster_write key that
+# bin/mainbus hands the run. The tests (tests/aws_nodes) set the endpoint to
+# their local harness, ssh to a stub and the waits short. No absent path
+# here: mainbus down's role aws_teardown terminates the instances.
+
+# The nodes this run handles: every node of the environment.
+aws_nodes_nodes: "{{ groups['mainbus_nodes'] | default([]) }}"
+
+# Where every call goes: AWS's regional endpoints when empty; the tests'
+# harness on loopback otherwise (group_vars, mainbus_aws_endpoint_override).
+aws_nodes_endpoint_override: "{{ mainbus_aws_endpoint_override }}"
+
+# How the controller reaches a node: the ssh binary, and how long to wait
+# for the node's own sshd after its first boot (Combustion runs in that
+# boot), as hcloud_nodes waits.
+aws_nodes_ssh: ssh
+aws_nodes_ssh_retries: 60
+aws_nodes_ssh_delay: 10
+
+# How long to wait for AWS: an instance to run, a volume to detach, a
+# snapshot to complete (each asked every delay seconds, retries times).
+aws_nodes_wait_retries: 60
+aws_nodes_wait_delay: 5
+
+# The seed: an ext4 filesystem of this many MiB labelled combustion with
+# combustion/script, built on the workstation (mkfs.ext4 -d, e2fsprogs 1.43
+# or later), uploaded as a snapshot of a 1 GiB volume (EBS direct) and
+# attached at launch as /dev/sdh. The rest of the 1 GiB volume stays zero,
+# and zero blocks are never sent.
+aws_nodes_mkfs: mkfs.ext4
+aws_nodes_seed_mib: 16

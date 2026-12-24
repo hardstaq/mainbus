@@ -1,0 +1,31 @@
+---
+# What the stub holds now, as `objects` ({kind: [objects as the API shows
+# them]}) and `servers` ({name: server}); what the stub ssh saw, as `ssh`
+# (one entry per call); and the environment's known_hosts, as
+# `known_lines`.
+- name: Read what the stub holds
+  ansible.builtin.uri:
+    url: "{{ stub.control }}/objects"
+    return_content: true
+  register: objects_read
+
+- name: Read the stub ssh's log
+  ansible.builtin.slurp:
+    src: "{{ nodes_dir }}/ssh/log.jsonl"
+  register: ssh_read
+  failed_when: false
+
+- name: Read the environment's known_hosts
+  ansible.builtin.slurp:
+    src: "{{ known_hosts }}"
+  register: known_read
+  failed_when: false
+
+- name: What the stub holds, what ssh saw and what known_hosts holds
+  ansible.builtin.set_fact:
+    objects: "{{ objects_read.json }}"
+    servers: "{{ objects_read.json.servers | items2dict(key_name='name', value_name='id') }}"
+    server_objects: "{{ dict(objects_read.json.servers | map(attribute='name') | zip(objects_read.json.servers)) }}"
+    ssh: >-
+      {{ (ssh_read.content | default('') | b64decode).splitlines() | map('from_json') | list }}
+    known_lines: "{{ (known_read.content | default('') | b64decode).splitlines() }}"

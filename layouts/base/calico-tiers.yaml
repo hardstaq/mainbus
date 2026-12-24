@@ -1,0 +1,28 @@
+---
+# Calico's policy tiers (platform/customer-namespaces/tiers), which
+# calico-node in RKE2's Canal cannot create itself. Before customer-policy,
+# whose network boundary needs the tier kube-admin to exist: without it
+# every customer pod would lose its traffic. Before mail-egress too, whose
+# SMTP block is a policy of the same tier. Calico's CRDs come with RKE2's
+# rke2-canal chart, so this needs nothing else.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: calico-tiers
+  namespace: flux-system
+spec:
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/customer-namespaces/tiers
+  prune: true
+  wait: true
+  timeout: 2m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html); none
+    # used today.
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

@@ -1,0 +1,185 @@
+---
+# Offline check of the ref judgement of flux_access
+# (ansible/roles/flux_access/vars/main.yml): the `git ls-remote <url> <ref>
+# <ref>^{}` output of one Git source in, whether its ref is on the remote and
+# the commit Flux reads out. The ref must match a line's ref exactly:
+# refs/heads/mastery is not refs/heads/master. Branches and tags (ADR-0040:
+# the code's ref may be a tag), and for an annotated tag the commit it
+# points to, the peeled line <ref>^{}, not the tag object. Run by
+# `mainbus test`; needs no network.
+- name: Ref judgement
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/flux_access/vars/main.yml
+  vars:
+    # git separates the hash and the ref with a tab (no literal tabs here:
+    # ansible-lint refuses them).
+    tab: "{{ '%c' % 9 }}"
+    mastery: "{{ ['1111111111111111111111111111111111111111', 'refs/heads/mastery'] | join(tab) }}"
+    master: "{{ ['2222222222222222222222222222222222222222', 'refs/heads/master'] | join(tab) }}"
+    # An annotated tag: its own line names the tag object, the peeled line
+    # the commit.
+    tag_object: "{{ ['3333333333333333333333333333333333333333', 'refs/tags/v0.1.0'] | join(tab) }}"
+    tag_commit: "{{ ['4444444444444444444444444444444444444444', 'refs/tags/v0.1.0^{}'] | join(tab) }}"
+    # A lightweight tag: one line, the commit itself.
+    light: "{{ ['5555555555555555555555555555555555555555', 'refs/tags/v0.1.0-rc.1'] | join(tab) }}"
+    # Another tag whose name ends like the one asked for.
+    other_tag: "{{ ['6666666666666666666666666666666666666666', 'refs/tags/x/refs/tags/v0.1.0'] | join(tab) }}"
+    other_peeled: "{{ ['7777777777777777777777777777777777777777', 'refs/tags/x/refs/tags/v0.1.0^{}'] | join(tab) }}"
+    env_source: {name: flux-system, ref: refs/heads/master, url: ssh://git@github.com/example/env.git}
+    code_source: {name: mainbus-code, ref: refs/tags/v0.1.0, url: ssh://git@github.com/example/code.git}
+  tasks:
+    - name: Only refs/heads/mastery on the remote, the sync ref is refs/heads/master
+      ansible.builtin.assert:
+        that: not flux_access_ref_on_remote
+        quiet: true
+      vars:
+        flux_access_source: "{{ env_source }}"
+        flux_access_ls: {rc: 0, stdout: "{{ mastery }}"}
+
+    - name: The sync branch among others
+      ansible.builtin.assert:
+        that: flux_access_ref_on_remote
+        quiet: true
+      vars:
+        flux_access_source: "{{ env_source }}"
+        flux_access_ls: {rc: 0, stdout: "{{ [mastery, master] | join('\n') }}"}
+
+    - name: A ref written without refs/heads/ names the same branch
+      ansible.builtin.assert:
+        that: flux_access_ref_on_remote and flux_access_full_ref == 'refs/heads/master'
+        quiet: true
+      vars:
+        flux_access_source: "{{ env_source | combine({'ref': 'master'}) }}"
+        flux_access_ls: {rc: 0, stdout: "{{ master }}"}
+
+    - name: Nothing on the remote
+      ansible.builtin.assert:
+        that: not flux_access_ref_on_remote and flux_access_sha == ''
+        quiet: true
+      vars:
+        flux_access_source: "{{ env_source }}"
+        flux_access_ls: {rc: 0, stdout: ""}
+
+    # The commit Flux reads, which the preflight checks the pushed secrets
+    # against.
+    - name: The sha of the sync branch, not of another one
+      ansible.builtin.assert:
+        that: flux_access_sha == '2222222222222222222222222222222222222222'
+        fail_msg: "{{ flux_access_sha }}"
+        quiet: true
+      vars:
+        flux_access_source: "{{ env_source }}"
+        flux_access_ls: {rc: 0, stdout: "{{ [mastery, master] | join('\n') }}"}
+
+    - name: No sha without the sync branch
+      ansible.builtin.assert:
+        that: flux_access_sha == ''
+        quiet: true
+      vars:
+        flux_access_source: "{{ env_source }}"
+        flux_access_ls: {rc: 0, stdout: "{{ mastery }}"}
+
+    # >>> Tags (the code's ref, ADR-0040) >>>
+    - name: An annotated tag is on the remote, and Flux reads the commit of its peeled line
+      ansible.builtin.assert:
+        that:
+          - flux_access_ref_on_remote
+          - flux_access_sha == '4444444444444444444444444444444444444444'
+          - flux_access_source_problem == ''
+        fail_msg: "{{ flux_access_sha }}"
+        quiet: true
+      vars:
+        flux_access_source: "{{ code_source }}"
+        flux_access_ls: {rc: 0, stdout: "{{ [tag_object, tag_commit] | join('\n') }}"}
+
+    - name: The peeled line first or last, the same commit
+      ansible.builtin.assert:
+        that: flux_access_sha == '4444444444444444444444444444444444444444'
+        fail_msg: "{{ flux_access_sha }}"
+        quiet: true
+      vars:
+        flux_access_source: "{{ code_source }}"
+        flux_access_ls: {rc: 0, stdout: "{{ [tag_commit, tag_object] | join('\n') }}"}
+
+    - name: A lightweight tag is its own commit
+      ansible.builtin.assert:
+        that: flux_access_ref_on_remote and flux_access_sha == '5555555555555555555555555555555555555555'
+        fail_msg: "{{ flux_access_sha }}"
+        quiet: true
+      vars:
+        flux_access_source: "{{ code_source | combine({'ref': 'refs/tags/v0.1.0-rc.1'}) }}"
+        flux_access_ls: {rc: 0, stdout: "{{ light }}"}
+
+    # git ls-remote matches its patterns by their tail: a tag
+    # refs/tags/x/refs/tags/v0.1.0 comes back for refs/tags/v0.1.0.
+    - name: A tag whose name only ends like the ref is not the ref, nor its peeled line
+      ansible.builtin.assert:
+        that: not flux_access_ref_on_remote and flux_access_sha == ''
+        fail_msg: "{{ flux_access_sha }}"
+        quiet: true
+      vars:
+        flux_access_source: "{{ code_source }}"
+        flux_access_ls: {rc: 0, stdout: "{{ [other_tag, other_peeled] | join('\n') }}"}
+
+    - name: Only the peeled line of a tag is not the tag on the remote
+      ansible.builtin.assert:
+        that: not flux_access_ref_on_remote and flux_access_sha == ''
+        quiet: true
+      vars:
+        flux_access_source: "{{ code_source }}"
+        flux_access_ls: {rc: 0, stdout: "{{ tag_commit }}"}
+
+    - name: A branch named like the tag is not the tag
+      ansible.builtin.assert:
+        that: not flux_access_ref_on_remote
+        quiet: true
+      vars:
+        flux_access_source: "{{ code_source }}"
+        flux_access_ls:
+          rc: 0
+          stdout: "{{ ['8888888888888888888888888888888888888888', 'refs/heads/v0.1.0'] | join(tab) }}"
+    # <<< Tags <<<
+
+    # >>> What each source reports >>>
+    - name: A tag not pushed names the code's repository
+      ansible.builtin.assert:
+        that:
+          - >-
+            flux_access_source_problem
+            is search('refs/tags/v0.1.0 is not on the remote ssh://git@github.com/example/code.git')
+          - flux_access_source_problem is search('push it first')
+        fail_msg: "{{ flux_access_source_problem }}"
+        quiet: true
+      vars:
+        flux_access_source: "{{ code_source }}"
+        flux_access_ls: {rc: 0, stdout: "{{ master }}"}
+
+    - name: A refused code key says which key and how to allow it
+      ansible.builtin.assert:
+        that:
+          - >-
+            flux_access_source_problem is search('Flux cannot read ssh://git@github.com/example/code.git'
+                                                 ~ ' with its deploy key for the code [(]/k/flux-code-key[)]')
+          - "flux_access_source_problem is search('Add it once, read-only: gh repo deploy-key add')"
+        fail_msg: "{{ flux_access_source_problem }}"
+        quiet: true
+      vars:
+        flux_access_source: >-
+          {{ code_source | combine({'key': '/k/flux-code-key',
+                                    'hint': 'gh repo deploy-key add /k/flux-code-key.pub'}) }}
+        flux_access_ls: {rc: 128, stdout: "", stderr: "Permission denied (publickey)."}
+
+    - name: The environment's source reports as it always did
+      ansible.builtin.assert:
+        that:
+          - >-
+            flux_access_source_problem == 'refs/heads/master is not on the remote. Flux syncs what is pushed,'
+                                          ~ ' not the local checkout: push it first.'
+        fail_msg: "{{ flux_access_source_problem }}"
+        quiet: true
+      vars:
+        flux_access_source: "{{ env_source }}"
+        flux_access_ls: {rc: 0, stdout: "{{ mastery }}"}
+    # <<< What each source reports <<<

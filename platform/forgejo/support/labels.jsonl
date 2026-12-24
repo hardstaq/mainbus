@@ -1,0 +1,11 @@
+{"name":"status/new","color":"#1d76db","description":"Opened, not yet looked at by the operator","exclusive":true}
+{"name":"status/triaged","color":"#5319e7","description":"Read and prioritised by the operator, work is planned or in progress","exclusive":true}
+{"name":"status/waiting-customer","color":"#fbca04","description":"Waiting for an answer or an action from the reporter","exclusive":true}
+{"name":"status/resolved","color":"#0e8a16","description":"Done from the operator's side, closed once the reporter confirms or after a while","exclusive":true}
+{"name":"type/incident","color":"#b60205","description":"Something is broken or does not work as it should","exclusive":true}
+{"name":"type/request","color":"#0052cc","description":"A request for a change: more quota, deleting a namespace, a new setting","exclusive":true}
+{"name":"type/question","color":"#c5def5","description":"A question about using the platform","exclusive":true}
+{"name":"priority/p1","color":"#b60205","description":"The platform or a core service is down for everyone","exclusive":true}
+{"name":"priority/p2","color":"#d93f0b","description":"A service is down or badly degraded for some users, no workaround","exclusive":true}
+{"name":"priority/p3","color":"#fbca04","description":"Something does not work as expected, a workaround exists","exclusive":true}
+{"name":"priority/p4","color":"#c2e0c6","description":"A question, a request or a minor issue with no impact on work","exclusive":true}

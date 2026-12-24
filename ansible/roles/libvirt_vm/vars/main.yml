@@ -1,0 +1,11 @@
+---
+# The nodes whose existing domain MainBus did not create for this
+# environment, from the registered libvirt_vm_domains (tasks/main.yml): as
+# env_teardown selects and node_rebuild asserts, the namespace and then
+# <mainbus:environment> naming this environment. tests/libvirt_vm checks it
+# on fixtures.
+libvirt_vm_foreign: >-
+  {{ libvirt_vm_domains.results | default([]) | selectattr('stdout', 'defined')
+     | rejectattr('stdout', 'search', (mainbus_vm_namespace | regex_escape) ~ '[\s\S]*<mainbus:environment>'
+                                      ~ (mainbus_environment | regex_escape) ~ '</mainbus:environment>')
+     | map(attribute='item') | list }}

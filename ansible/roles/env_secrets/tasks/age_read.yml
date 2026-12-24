@@ -1,0 +1,50 @@
+---
+# Read-only: the environment's rule in .sops.yaml, its recipients, and the
+# age key on disk (ADR-0003, https://docs.hardstaq.com/mainbus/secrets.html). Part of the preflight
+# (roles/preflight) and of tasks/age.yml, which stops on
+# env_secrets_age_problem before it generates anything. Sets:
+#   env_secrets_recipients   the rule's recipients ([] without exactly one rule)
+#   env_secrets_age_new      .sops.yaml still has the placeholder: no key yet
+#   env_secrets_age_problem  empty, or what is wrong and how to fix it
+#                            (the messages are in vars/main.yml)
+- name: Read the SOPS creation rules for this environment
+  ansible.builtin.set_fact:
+    env_secrets_sops_rules: >-
+      {{ (lookup('ansible.builtin.file', mainbus_sops_config) | from_yaml).creation_rules
+         | selectattr('path_regex', 'search', '^\^?clusters/' ~ (mainbus_environment | regex_escape) ~ '/')
+         | list }}
+
+- name: Read the committed recipients
+  ansible.builtin.set_fact:
+    env_secrets_recipients: >-
+      {{ (env_secrets_sops_rules[0].age | split(',') | map('trim') | reject('equalto', '') | list)
+         if env_secrets_sops_rules | length == 1 else [] }}
+
+- name: Check for the age key
+  ansible.builtin.stat:
+    path: "{{ mainbus_age_key }}"
+  register: env_secrets_age_key
+
+# Read-only; runs under --check too. Only with the pinned age-keygen: the
+# preflight reports a missing one on its own.
+- name: Read the public key of the age key on disk
+  ansible.builtin.command:
+    cmd: "{{ mainbus_bin_dir }}/age-keygen -y {{ mainbus_age_key }}"
+  register: env_secrets_age_public
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: env_secrets_age_key.stat.exists and (mainbus_bin_dir ~ '/age-keygen') is file
+
+- name: Judge the age key against .sops.yaml
+  ansible.builtin.set_fact:
+    env_secrets_age_new: "{{ env_secrets_recipients == [env_secrets_age_placeholder] }}"
+    env_secrets_age_problem: >-
+      {{ env_secrets_age_rule_problem if env_secrets_sops_rules | length != 1
+         else env_secrets_age_lost_problem
+           if not env_secrets_age_key.stat.exists and env_secrets_recipients != [env_secrets_age_placeholder]
+         else env_secrets_age_mismatch_problem
+           if env_secrets_recipients != [env_secrets_age_placeholder]
+              and env_secrets_age_public.rc | default(1) == 0
+              and env_secrets_age_public.stdout not in env_secrets_recipients
+         else '' }}

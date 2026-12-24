@@ -1,0 +1,61 @@
+---
+# The nodes on Hetzner Cloud and their first boot (ADR-0038, "Servers, image
+# and first boot"; https://docs.hardstaq.com/mainbus/hcloud.html#the-nodes): run by
+# playbooks/10-hcloud-nodes.yml after mainbus reserve and mainbus node-image. The
+# tests (tests/hcloud_nodes) set the endpoint to the stub API, ssh to a
+# stub and the waits short.
+
+# present creates the missing servers and their Volumes, each with its first
+# boot, and converges the others (powered on, rescue never enabled);
+# absent deletes the servers and their Volumes and keeps the Primary IPs,
+# which are mainbus reserve's; mainbus down uses it.
+hcloud_nodes_state: present
+
+# The nodes this run handles: every node of the environment for mainbus up,
+# one for mainbus rebuild.
+hcloud_nodes_nodes: "{{ groups['mainbus_nodes'] | default([]) }}"
+
+# The nodes whose disk this run writes again in place, from the snapshot,
+# with Hetzner's rebuild action: only mainbus rebuild sets it (playbooks/
+# rebuild.yml, after roles/node_rebuild took the node out of the cluster;
+# its preflight, to judge the run before any change). Every other run of
+# this role (mainbus up, its preflight's hcloud group) refuses a server mainbus
+# rebuild left labelled mainbus/first-boot=rebuild.
+hcloud_nodes_rebuild: []
+
+# Every module of hetzner.hcloud is given this endpoint (module_defaults in
+# tasks/main.yml), so an HCLOUD_ENDPOINT in the operator's shell never
+# redirects the token. https only; http only to the tests' stub on loopback.
+hcloud_nodes_endpoint: https://api.hetzner.cloud/v1
+
+# The snapshot the servers are created from: the one mainbus node-image
+# (roles/hcloud_image) labels mainbus/os=<this> and
+# mainbus/env=<env>, of the node type's architecture, the newest when there
+# are several. The value mainbus node-image writes: the group variable
+# mainbus_hcloud_os_labels, from the release's raw image.
+hcloud_nodes_os_id: "{{ mainbus_hcloud_os_labels['mainbus/os'] }}"
+
+# Each node's Volumes, in GB (Hetzner's unit): Longhorn's data and
+# containerd's images, per environment from environment.yml's
+# hcloud.volumes.data_gb and images_gb (without them 100 and 40, ADR-0038,
+# "Storage and backups"), and the 10 GB seed, Hetzner's smallest, which
+# holds the first-boot script and is deleted once the node has booted. A
+# Volume gets its size when it is created (a new node, a resumed first
+# boot grows it); a running node's Volumes are never resized (action keep:
+# their filesystems would have to grow too), and Hetzner never shrinks
+# one, so a Volume larger than its size here is refused
+# (mainbus_hcloud_nodes_plan).
+hcloud_nodes_volume_gb:
+  data: "{{ mainbus_env.hcloud.volumes.data_gb | default(100) }}"
+  images: "{{ mainbus_env.hcloud.volumes.images_gb | default(40) }}"
+  seed: 10
+
+# The rescue system a new server boots first (Hetzner's only one).
+hcloud_nodes_rescue: linux64
+
+# How the controller reaches a server: the ssh binary, and how long to wait
+# for the rescue system and then for the node's own sshd after its first
+# boot (Combustion runs in that boot: 10 minutes).
+hcloud_nodes_ssh: ssh
+hcloud_nodes_ssh_retries: 60
+hcloud_nodes_ssh_delay: 10

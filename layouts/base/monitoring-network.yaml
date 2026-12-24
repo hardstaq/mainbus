@@ -1,0 +1,32 @@
+---
+# Who may reach Loki, Prometheus and Alertmanager (platform/monitoring-metrics/
+# network, README.md "The network of the monitoring stack"): three
+# ClusterNetworkPolicies of Calico's tier kube-admin, so after calico-tiers,
+# as the customer boundary and the SMTP egress block. After monitoring-metrics
+# too: Grafana's data sources point at the data source filter that release
+# applies, and the policies refuse Grafana's own pods at Loki and Prometheus,
+# so they must not begin before Grafana asks the filter.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: monitoring-network
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: calico-tiers
+    - name: monitoring-metrics
+  interval: 30m
+  retryInterval: 1m
+  path: ./platform/monitoring-metrics/network
+  prune: true
+  wait: true
+  timeout: 2m
+  sourceRef:
+    kind: GitRepository
+    name: mainbus
+  postBuild:
+    # The environment's values (environment.yml, https://docs.hardstaq.com/mainbus/environments.html); none
+    # used today.
+    substituteFrom:
+      - kind: ConfigMap
+        name: mainbus-environment

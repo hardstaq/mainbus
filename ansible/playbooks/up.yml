@@ -1,0 +1,59 @@
+---
+# `mainbus up <environment>`: from nothing to a running cluster. Idempotent:
+# a second run changes nothing. The preflight first: every problem it can
+# find without changing anything, in one message, within seconds.
+#
+# The provider (mainbus_provider, from environment.yml's section) decides
+# how the nodes come to be; everything from 20-nodes.yml on is shared. On
+# libvirt the hypervisor's network, pool and base image, the node VMs and
+# the backup store VM. On Hetzner Cloud (ADR-0038, https://docs.hardstaq.com/mainbus/hcloud.html#mainbus-up)
+# mainbus reserve's objects and mainbus node-image's snapshot must exist
+# already: the preflight's hcloud group checks them (and that Hetzner
+# matches provider.yml) with GETs only, and 10-hcloud-nodes.yml creates the
+# missing servers and Volumes with their first boot, and 16-object-store.yml
+# Loki's bucket (https://docs.hardstaq.com/mainbus/hcloud.html#the-buckets). On AWS (ADR-0046,
+# https://docs.hardstaq.com/mainbus/aws.html#mainbus-up) the same with mainbus reserve's stack and
+# mainbus node-image's AMI: the preflight's aws group checks them with
+# Describe calls and DryRun only, 10-aws-nodes.yml launches the missing
+# instances with their first boot, and 16-aws-buckets.yml creates and
+# converges both buckets (logs with cluster_write, backup with
+# backup_write). The hypervisor group stays the workstation, Ansible's
+# controller, on all three.
+- name: Preflight
+  ansible.builtin.import_playbook: preflight.yml
+- name: Hypervisor
+  ansible.builtin.import_playbook: 00-hypervisor.yml
+- name: Node VMs
+  ansible.builtin.import_playbook: 10-vms.yml
+  when: mainbus_provider == 'libvirt'
+- name: The nodes on Hetzner Cloud
+  ansible.builtin.import_playbook: 10-hcloud-nodes.yml
+  when: mainbus_provider == 'hcloud'
+- name: The nodes on AWS
+  ansible.builtin.import_playbook: 10-aws-nodes.yml
+  when: mainbus_provider == 'aws'
+- name: The backup store
+  ansible.builtin.import_playbook: 15-backup-store.yml
+  when: mainbus_provider == 'libvirt'
+- name: The buckets on Hetzner Object Storage
+  ansible.builtin.import_playbook: 16-object-store.yml
+  when: mainbus_provider == 'hcloud'
+- name: The buckets on S3
+  ansible.builtin.import_playbook: 16-aws-buckets.yml
+  when: mainbus_provider == 'aws'
+- name: Node preparation
+  ansible.builtin.import_playbook: 20-nodes.yml
+- name: Host firewall
+  ansible.builtin.import_playbook: 25-firewall.yml
+- name: RKE2
+  ansible.builtin.import_playbook: 30-rke2.yml
+- name: Flux
+  ansible.builtin.import_playbook: 40-flux.yml
+- name: The platform CA's intermediate
+  ansible.builtin.import_playbook: 42-mainbus-ca.yml
+- name: Cluster access through authentik
+  ansible.builtin.import_playbook: 45-cluster-access.yml
+- name: The operator's VPN peer
+  ansible.builtin.import_playbook: 46-vpn-operator.yml
+- name: MainBus's own image in the installation's registry
+  ansible.builtin.import_playbook: 47-mainbus-image.yml

@@ -1,0 +1,268 @@
+---
+# Offline checks of mainbus node-image's judgements (roles/hcloud_image,
+# vars/main.yml) on examples/environments/hcloud-sample's inventory: what it refuses
+# before and after its lookups (no mainbus reserve, an arm64 or unorderable or
+# too large temporary server, a node type the release cannot boot, a
+# foreign server of its name) and what it does with the snapshots it finds
+# (build, keep, wait, replace). Fixtures shaped like the hetzner.hcloud
+# info modules' results; no API. Run by mainbus test.
+- name: Node image judgements
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/hcloud_image/defaults/main.yml
+    - ../../ansible/roles/hcloud_image/vars/main.yml
+  vars:
+    env: hcloud-sample
+    fp: "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff"
+    os_labels:
+      mainbus/env: "{{ env }}"
+      mainbus/os: openSUSE-Leap-Micro.x86_64-6.2-Base-Build12.9
+      mainbus/arch: x86
+    good_description: mainbus-{{ env }} node OS, raw.xz sha256:{{ release.nodes.os.raw.sha256 }}
+    other_description: mainbus-{{ env }} node OS, raw.xz sha256:{{ '0' * 64 }}
+    here: [{name: fsn1, available: true, deprecation: null}, {name: nbg1, available: true, deprecation: null}]
+    types:
+      hcloud_server_type_info:
+        - {name: cax11, architecture: arm, disk: 40, cores: 2, deprecation: null, locations: "{{ here }}"}
+        - {name: cx23, architecture: x86, disk: 40, cores: 2, deprecation: null, locations: "{{ here }}"}
+        - {name: cx13, architecture: x86, disk: 20, cores: 1, locations: "{{ here }}",
+           deprecation: {announced: "2026-01-01T00:00:00Z", unavailable_after: "2027-01-01T00:00:00Z"}}
+        - {name: cpx22, architecture: x86, disk: 80, cores: 2, deprecation: null, locations: "{{ here }}"}
+        - name: cx33
+          architecture: x86
+          disk: 80
+          cores: 4
+          deprecation: null
+          locations: [{name: nbg1, available: false, deprecation: null}]
+        - {name: cpx42, architecture: x86, disk: 320, cores: 8, deprecation: null, locations: "{{ here }}"}
+    # What tasks/lookup.yml registers after mainbus reserve, on an empty
+    # project; each task below overrides what its case changes.
+    hcloud_image_key_info:
+      hcloud_ssh_key_info: [{name: "mainbus-{{ env }}", fingerprint: "{{ fp }}", labels: {mainbus/env: "{{ env }}"}}]
+    hcloud_image_firewall_info:
+      hcloud_firewall_info: [{name: "mainbus-{{ env }}-nodes", labels: {mainbus/env: "{{ env }}"}}]
+    hcloud_image_fingerprint: "{{ fp }}"
+    hcloud_image_type_info: "{{ types }}"
+    hcloud_image_server_info: {hcloud_server_info: []}
+    hcloud_image_info: {hcloud_image_info: []}
+    snap_ok:
+      {id: 11, type: snapshot, status: available, description: "{{ good_description }}",
+       labels: "{{ os_labels | combine({'mainbus/disk-size': '80'}) }}"}
+  tasks:
+    - name: The sample's OS labels and the names
+      ansible.builtin.assert:
+        that:
+          - >-
+            mainbus_hcloud_os_labels == {'mainbus/os': os_labels['mainbus/os'], 'mainbus/arch': 'x86'}
+          - >-
+            hcloud_image_selector
+            == 'mainbus/env=' ~ env ~ ',mainbus/os=' ~ os_labels['mainbus/os'] ~ ',mainbus/arch=x86'
+          - hcloud_image_server == 'mainbus-' ~ env ~ '-image'
+          - hcloud_image_firewall == 'mainbus-' ~ env ~ '-nodes'
+          - >-
+            hcloud_image_server_labels == {'mainbus/env': env, 'mainbus/role': 'image'}
+          - hcloud_image_env_problems == []
+          - hcloud_image_server_type == 'cpx22'
+        fail_msg: "{{ mainbus_hcloud_os_labels }} {{ hcloud_image_selector }} {{ hcloud_image_env_problems }}"
+        quiet: true
+
+    - name: An environment without a release is refused before any call
+      vars:
+        mainbus_env:
+          hcloud: {location: nbg1, server_type: cpx42}
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_env_problems | length == 1
+          - hcloud_image_env_problems[0] is search('names no release')
+        fail_msg: "{{ hcloud_image_env_problems }}"
+        quiet: true
+
+    - name: A libvirt environment is refused before any call
+      vars:
+        mainbus_env:
+          release: v0.1.0
+          libvirt: {uri: "qemu:///system"}
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_env_problems | select('search', 'runs only on Hetzner Cloud') | list | length == 1
+        fail_msg: "{{ hcloud_image_env_problems }}"
+        quiet: true
+
+
+    - name: After mainbus reserve, with the default types, nothing is refused and the build is planned
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_refusals == []
+          - hcloud_image_action == 'build'
+          - hcloud_image_orderable == ['cax11', 'cx23', 'cpx22', 'cpx42']
+          - >-
+            hcloud_image_snapshot_labels == os_labels | combine({'mainbus/disk-size': '80'})
+        fail_msg: "{{ hcloud_image_refusals }} {{ hcloud_image_action }} {{ hcloud_image_orderable }}"
+        quiet: true
+
+    - name: Before mainbus reserve, refused, naming what is missing
+      vars:
+        hcloud_image_key_info: {hcloud_ssh_key_info: []}
+        hcloud_image_firewall_info: {hcloud_firewall_info: []}
+        hcloud_image_fingerprint: ""
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_refusals | length == 1
+          - >-
+            hcloud_image_refusals[0] is search('runs after mainbus reserve -e ' ~ env ~ ', and did not find the SSH key
+            mainbus-' ~ env ~ ', the Firewall mainbus-' ~ env ~ '-nodes, the environment')
+        fail_msg: "{{ hcloud_image_refusals }}"
+        quiet: true
+
+    - name: A key and Firewall of that name without the environment's label count as missing
+      vars:
+        hcloud_image_key_info:
+          hcloud_ssh_key_info: [{name: "mainbus-{{ env }}", fingerprint: "{{ fp }}", labels: {}}]
+        hcloud_image_firewall_info:
+          hcloud_firewall_info: [{name: "mainbus-{{ env }}-nodes", labels: {mainbus/env: another}}]
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_refusals | length == 1
+          - hcloud_image_refusals[0] is search('did not find the SSH key mainbus-' ~ env ~ ', the Firewall')
+        fail_msg: "{{ hcloud_image_refusals }}"
+        quiet: true
+
+    - name: The project's key holding another public key is refused
+      vars:
+        hcloud_image_fingerprint: ff:ee:dd
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_refusals | length == 1
+          - hcloud_image_refusals[0] is search('would not take the key this run logs in with')
+        fail_msg: "{{ hcloud_image_refusals }}"
+        quiet: true
+
+    - name: An arm64 temporary server is refused
+      vars:
+        hcloud_image_server_type: cax11
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_refusals | length == 1
+          - hcloud_image_refusals[0] is search('cax11 is arm and the node type cpx42 x86')
+        fail_msg: "{{ hcloud_image_refusals }}"
+        quiet: true
+
+    - name: An arm64 node type is refused, the release's image being x86_64
+      vars:
+        hcloud_image_node_type: cax11
+      ansible.builtin.assert:
+        that:
+          - >-
+            hcloud_image_refusals | select('search', 'pins an image for x86_64 \(x86\) and the node type cax11 is arm')
+            | list | length == 1
+          - hcloud_image_refusals | select('search', 'cpx22 is x86 and the node type cax11 arm') | list | length == 1
+        fail_msg: "{{ hcloud_image_refusals }}"
+        quiet: true
+
+    - name: A type that is not orderable in the location is refused, the orderable ones named
+      vars:
+        hcloud_image_server_type: cx33
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_refusals | length == 1
+          - hcloud_image_refusals[0] is search('cx33 is not orderable in nbg1')
+          - hcloud_image_refusals[0] is search('smallest disk first. cx23, cpx22, cpx42\.$')
+        fail_msg: "{{ hcloud_image_refusals }}"
+        quiet: true
+
+    - name: A deprecated type and an unknown one are refused
+      vars:
+        hcloud_image_server_type: "{{ item.type }}"
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_refusals | length == 1
+          - hcloud_image_refusals[0] is search(item.says)
+        fail_msg: "{{ hcloud_image_refusals }}"
+        quiet: true
+      loop:
+        - {type: cx13, says: cx13 is not orderable in nbg1}
+        - {type: cx99, says: cx99 .hcloud_image_server_type, the temporary server. is not a Hetzner server type}
+
+    - name: A temporary server with a larger disk than the node type's is refused
+      vars:
+        hcloud_image_node_type: cx23
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_refusals | length == 1
+          - hcloud_image_refusals[0] is search('cpx22 has a 80 GB disk and the node type cx23 40 GB')
+        fail_msg: "{{ hcloud_image_refusals }}"
+        quiet: true
+
+    - name: A server of the temporary server's name is deleted if ours, refused if not
+      vars:
+        hcloud_image_server_info:
+          hcloud_server_info: [{name: "mainbus-{{ env }}-image", labels: "{{ item.labels }}"}]
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_old_server is not none
+          - (hcloud_image_refusals | length == 0) == item.ours
+          - item.ours or hcloud_image_refusals[0] is search('exists without the labels')
+        fail_msg: "{{ hcloud_image_refusals }}"
+        quiet: true
+      loop:
+        - {ours: true, labels: {mainbus/env: hcloud-sample, mainbus/role: image}}
+        - {ours: false, labels: {}}
+        - {ours: false, labels: {mainbus/env: hcloud-sample, mainbus/role: server}}
+        - {ours: false, labels: {mainbus/env: another, mainbus/role: image}}
+
+    # stale: what a replace deletes once the new snapshot is available; keep
+    # deletes nothing.
+    - name: What happens to the snapshots found
+      vars:
+        hcloud_image_info: {hcloud_image_info: "{{ item.images }}"}
+        hcloud_image_rebuild: "{{ item.rebuild | default(false) }}"
+      ansible.builtin.assert:
+        that:
+          - hcloud_image_action == item.action
+          - hcloud_image_stale | map(attribute='id') | list == item.stale
+        fail_msg: >-
+          {{ item.case }}: {{ hcloud_image_action }}, stale {{ hcloud_image_stale | map(attribute='id') | list }}
+        quiet: true
+      loop_control:
+        label: "{{ item.case }}"
+      loop:
+        - {case: none, images: [], action: build, stale: []}
+        - {case: a usable one, images: ["{{ snap_ok }}"], action: keep, stale: []}
+        - case: a usable one, rebuilt on request
+          images: ["{{ snap_ok }}"]
+          rebuild: true
+          action: replace
+          stale: [11]
+        - case: one being taken
+          images: ["{{ snap_ok | combine({'id': 12, 'status': 'creating'}) }}"]
+          action: wait
+          stale: []
+        - case: a failed one
+          images: ["{{ snap_ok | combine({'id': 13, 'status': 'unavailable'}) }}"]
+          action: replace
+          stale: [13]
+        - case: another build under the same name
+          images: ["{{ snap_ok | combine({'id': 14, 'description': other_description}) }}"]
+          action: replace
+          stale: [14]
+        - case: a disk larger than the node type's
+          images: ["{{ snap_ok | combine({'id': 15, 'labels': os_labels | combine({'mainbus/disk-size': '400'})}) }}"]
+          action: replace
+          stale: [15]
+        - case: no disk-size label
+          images: ["{{ snap_ok | combine({'id': 16, 'labels': os_labels}) }}"]
+          action: replace
+          stale: [16]
+        - case: a usable one and a failed one
+          images: ["{{ snap_ok }}", "{{ snap_ok | combine({'id': 13, 'status': 'unavailable'}) }}"]
+          action: keep
+          stale: [13]
+        # The API answering more than asked: never kept, never deleted.
+        - case: another environment's, another OS's and a backup
+          images:
+            - "{{ snap_ok | combine({'id': 17, 'labels': snap_ok.labels | combine({'mainbus/env': 'another'})}) }}"
+            - "{{ snap_ok | combine({'id': 18, 'labels': snap_ok.labels | combine({'mainbus/os': 'other'})}) }}"
+            - "{{ snap_ok | combine({'id': 19, 'type': 'backup'}) }}"
+          action: build
+          stale: []

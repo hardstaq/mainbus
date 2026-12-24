@@ -1,0 +1,580 @@
+---
+# Offline check of the first-server guard (rke2_server, vars/main.yml
+# rke2_server_init_refusals; ADR-0038, "First-server guard"): before the first server is given a
+# config without `server:`, a run that would start a new cluster on it
+# beside a running one is refused. Only when the first server has no etcd
+# of its own: then any other server that answers on 9345, has its own etcd
+# directory, or cannot be checked refuses the run. The environment's
+# .secrets/kubeconfig is not looked at: plain mainbus down keeps it, so a
+# fresh cluster after a down must pass. Fixtures shaped like the registered
+# stat, wait_for and delegated stat results in, the verdict out. Run by
+# `mainbus test`; needs no node.
+- name: The first-server guard
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/rke2_server/vars/main.yml
+  vars:
+    first: "{{ groups['rke2_servers'][0] }}"
+    s2: "{{ groups['rke2_servers'][1] }}"
+    s3: "{{ groups['rke2_servers'][2] }}"
+    # The stat of the first server's own etcd directory.
+    etcd_there: {changed: false, failed: false, stat: {exists: true, isdir: true, mode: "0700"}}
+    etcd_absent: {changed: false, failed: false, stat: {exists: false}}
+    # wait_for on another server's 9345, failed_when false: started when it
+    # answered, a timeout message (and no state) when it did not.
+    answers: {changed: false, failed: false, state: started, port: 9345, elapsed: 0}
+    silent: {changed: false, failed: false, failed_when_result: false, elapsed: 5,
+             msg: "Timeout when waiting for the address:9345"}
+    # The stat delegated to another server, failed_when false and
+    # ignore_unreachable: a stat, or unreachable and no stat.
+    unreachable: {changed: false, unreachable: true,
+                  msg: "Failed to connect to the host via ssh: ssh: connect to host port 22: No route to host"}
+  tasks:
+    # mainbus test runs this on both samples; on the hcloud one each
+    # server's mainbus_node_ip (private) differs from its ansible_host.
+    - name: The guard reads the inventory the role runs with
+      ansible.builtin.assert:
+        that:
+          - rke2_server_first == first
+          - rke2_server_init_peers == [s2, s3]
+          - rke2_server_join_url == 'https://' ~ hostvars[first].mainbus_node_ip ~ ':9345'
+          - hostvars[first].mainbus_node_ip | length > 0
+        fail_msg: "{{ rke2_server_first }}: {{ rke2_server_init_peers }} {{ rke2_server_join_url }}"
+        quiet: true
+
+    - name: A rerun on a running cluster passes (the first server has its etcd, the others answer)
+      ansible.builtin.assert:
+        that: rke2_server_init_refusals | length == 0
+        fail_msg: "{{ rke2_server_init_refusals }}"
+        quiet: true
+      vars:
+        rke2_server_first_etcd: "{{ etcd_there }}"
+        rke2_server_init_probe:
+          results: ["{{ answers | combine({'item': s2}) }}", "{{ answers | combine({'item': s3}) }}"]
+        rke2_server_init_peer_etcd:
+          results: ["{{ etcd_there | combine({'item': s2}) }}", "{{ etcd_there | combine({'item': s3}) }}"]
+
+    - name: A rerun with another server down passes (nothing is probed while the first server has its etcd)
+      ansible.builtin.assert:
+        that: rke2_server_init_refusals | length == 0
+        fail_msg: "{{ rke2_server_init_refusals }}"
+        quiet: true
+      vars:
+        rke2_server_first_etcd: "{{ etcd_there }}"
+        rke2_server_init_probe: {skipped: true, results: []}
+        rke2_server_init_peer_etcd: {skipped: true, results: []}
+
+    - name: Down then up passes (no etcd anywhere, nothing answers, the kubeconfig kept by mainbus down)
+      ansible.builtin.assert:
+        that: rke2_server_init_refusals | length == 0
+        fail_msg: "{{ rke2_server_init_refusals }}"
+        quiet: true
+      vars:
+        # A kubeconfig is there, as plain mainbus down leaves it: never read.
+        mainbus_kubeconfig: "{{ playbook_dir }}/judgements.yml"
+        rke2_server_first_etcd: "{{ etcd_absent }}"
+        rke2_server_init_probe:
+          results: ["{{ silent | combine({'item': s2}) }}", "{{ silent | combine({'item': s3}) }}"]
+        rke2_server_init_peer_etcd:
+          results: ["{{ etcd_absent | combine({'item': s2}) }}", "{{ etcd_absent | combine({'item': s3}) }}"]
+
+    - name: A recreated first server is refused when another server answers on 9345
+      ansible.builtin.assert:
+        that:
+          - rke2_server_init_refusals | length == 1
+          - rke2_server_init_refusals[0] is search(s2 ~ ' answers on ' ~ hostvars[s2].mainbus_node_ip ~ ':9345')
+        fail_msg: "{{ rke2_server_init_refusals }}"
+        quiet: true
+      vars:
+        rke2_server_first_etcd: "{{ etcd_absent }}"
+        rke2_server_init_probe:
+          results: ["{{ answers | combine({'item': s2}) }}", "{{ silent | combine({'item': s3}) }}"]
+        rke2_server_init_peer_etcd:
+          results: ["{{ etcd_absent | combine({'item': s2}) }}", "{{ etcd_absent | combine({'item': s3}) }}"]
+
+    - name: A recreated first server is refused when another server has its etcd, though RKE2 is stopped there
+      ansible.builtin.assert:
+        that:
+          - rke2_server_init_refusals | length == 1
+          - rke2_server_init_refusals[0] is search(s3 ~ ' has an etcd directory of its own')
+        fail_msg: "{{ rke2_server_init_refusals }}"
+        quiet: true
+      vars:
+        rke2_server_first_etcd: "{{ etcd_absent }}"
+        rke2_server_init_probe:
+          results: ["{{ silent | combine({'item': s2}) }}", "{{ silent | combine({'item': s3}) }}"]
+        rke2_server_init_peer_etcd:
+          results: ["{{ etcd_absent | combine({'item': s2}) }}", "{{ etcd_there | combine({'item': s3}) }}"]
+
+    - name: Another server that cannot be checked is refused while the first server has no etcd
+      ansible.builtin.assert:
+        that:
+          - rke2_server_init_refusals | length == 1
+          - rke2_server_init_refusals[0] is search(s3 ~ ' cannot be checked')
+        fail_msg: "{{ rke2_server_init_refusals }}"
+        quiet: true
+      vars:
+        rke2_server_first_etcd: "{{ etcd_absent }}"
+        rke2_server_init_probe:
+          results: ["{{ silent | combine({'item': s2}) }}", "{{ silent | combine({'item': s3}) }}"]
+        rke2_server_init_peer_etcd:
+          results: ["{{ etcd_absent | combine({'item': s2}) }}", "{{ unreachable | combine({'item': s3}) }}"]
+
+    - name: A server with no result at all counts as not checked
+      ansible.builtin.assert:
+        that:
+          - rke2_server_init_refusals | length == 1
+          - rke2_server_init_refusals[0] is search(s3 ~ ' cannot be checked')
+        fail_msg: "{{ rke2_server_init_refusals }}"
+        quiet: true
+      vars:
+        rke2_server_first_etcd: "{{ etcd_absent }}"
+        rke2_server_init_probe: {results: ["{{ silent | combine({'item': s2}) }}"]}
+        rke2_server_init_peer_etcd: {results: ["{{ etcd_absent | combine({'item': s2}) }}"]}
+
+    - name: Every reason is named, one line per server and reason
+      ansible.builtin.assert:
+        that:
+          - rke2_server_init_refusals | length == 3
+          - rke2_server_init_refusals | select('search', s2) | list | length == 2
+          - rke2_server_init_refusals | select('search', s3 ~ ' cannot be checked') | list | length == 1
+        fail_msg: "{{ rke2_server_init_refusals }}"
+        quiet: true
+      vars:
+        rke2_server_first_etcd: "{{ etcd_absent }}"
+        rke2_server_init_probe:
+          results: ["{{ answers | combine({'item': s2}) }}", "{{ silent | combine({'item': s3}) }}"]
+        rke2_server_init_peer_etcd:
+          results: ["{{ etcd_there | combine({'item': s2}) }}", "{{ unreachable | combine({'item': s3}) }}"]
+
+    # A rebuild of the first server never reaches the guard: rebuild.yml
+    # makes the server it evacuated through rke2_server_first, so the
+    # rebuilt node joins (rke2_server_is_first is false on it), and the
+    # guard's peers are the others.
+    - name: Read the rebuild playbook
+      ansible.builtin.set_fact:
+        rebuild_plays: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/playbooks/rebuild.yml') | from_yaml }}
+
+    - name: A rebuilt first server joins through another server, so the guard does not apply to it
+      ansible.builtin.assert:
+        that:
+          - rke2_includes | length == 1
+          - (rke2_includes[0] | dict2items | selectattr('key', 'equalto', 'ansible.builtin.include_role')
+             | map(attribute='value.name') | list) == ['rke2_server']
+          - rke2_includes[0].vars.rke2_server_first is search('node_rebuild_through')
+          - rke2_server_init_peers == [first, s3]
+        fail_msg: "{{ rke2_includes }}: {{ rke2_server_init_peers }}"
+        quiet: true
+      vars:
+        rke2_server_first: "{{ s2 }}"
+        # The one task of rebuild.yml that sets rke2_server_first.
+        rke2_includes: >-
+          {{ rebuild_plays | selectattr('tasks', 'defined') | map(attribute='tasks') | flatten
+             | selectattr('vars', 'defined') | selectattr('vars.rke2_server_first', 'defined') | list }}
+
+    # The order in tasks/main.yml: the stat, the probe and the delegated stat
+    # and the refusal come before config.yaml is written, only on the first
+    # server, and the other servers only while it has no etcd.
+    - name: Read the role's tasks
+      ansible.builtin.set_fact:
+        guard_tasks: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/rke2_server/tasks/main.yml')
+             | from_yaml }}
+
+    - name: The guard runs before the configuration is written, on the first server only
+      ansible.builtin.assert:
+        that:
+          - names.index(stat_first) < names.index(probe) < names.index(stat_peers) < names.index(refuse)
+            < names.index('Write the RKE2 configuration')
+          - (guard | map(attribute='when') | map('string') | select('search', 'rke2_server_is_first') | list
+             | length) == 4
+          - (guard[1:3] | map(attribute='when') | map('string') | select('search', 'rke2_server_first_etcd') | list
+             | length) == 2
+          # The file's text, never templated: both loops over the peers, the
+          # stat delegated to each.
+          - guard[1].loop == guard[2].loop and guard[1].loop is search('^\{\{ rke2_server_init_peers \}\}$')
+          - guard[2].delegate_to is search('^\{\{ item \}\}$') and guard[2].ignore_unreachable is true
+        fail_msg: "{{ names }}"
+        quiet: true
+      vars:
+        stat_first: Look for the first server's own etcd
+        probe: Probe the other servers' RKE2 supervisor port
+        stat_peers: Look for the other servers' etcd
+        refuse: Refuse to start a new cluster beside a running one
+        names: "{{ guard_tasks | map(attribute='name') | list }}"
+        guard: "{{ guard_tasks | selectattr('name', 'in', [stat_first, probe, stat_peers, refuse]) | list }}"
+
+# The network guard (vars/main.yml, rke2_server_network_refusals; ADR-0026): a
+# server whose config.yaml already names
+# another service or pod CIDR than the environment asks for is refused before
+# the file is rewritten; a key it lacks is RKE2's default. Fixtures shaped
+# like the slurp result: content (base64) when the file was read, a message
+# and no content when there was none.
+- name: The network guard
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/rke2_server/vars/main.yml
+  vars:
+    no_file: {changed: false, failed: true, msg: "file not found: /etc/rancher/rke2/config.yaml"}
+    # A config.yaml with the environment's own ranges, as the template
+    # writes them where they are not the defaults.
+    same_text: >-
+      {{ {'token': 'never-printed', 'node-ip': '192.0.2.11', 'service-cidr': mainbus_service_cidr,
+          'cluster-cidr': mainbus_pod_cidr} | to_nice_yaml }}
+    # One from before these keys: RKE2's defaults.
+    old_text: "{{ {'token': 'never-printed', 'node-ip': '192.0.2.11'} | to_nice_yaml }}"
+    other_text: >-
+      {{ {'token': 'never-printed', 'service-cidr': '172.20.0.0/16', 'cluster-cidr': '172.21.0.0/16'}
+         | to_nice_yaml }}
+  tasks:
+    - name: A new server, without a config.yaml, passes
+      ansible.builtin.assert:
+        that: rke2_server_network_refusals | length == 0
+        fail_msg: "{{ rke2_server_network_refusals }}"
+        quiet: true
+      vars:
+        rke2_server_config_before: "{{ no_file }}"
+
+    - name: A rerun on the environment's own ranges passes
+      ansible.builtin.assert:
+        that: rke2_server_network_refusals | length == 0
+        fail_msg: "{{ rke2_server_network_refusals }}"
+        quiet: true
+      vars:
+        rke2_server_config_before: {content: "{{ same_text | b64encode }}", encoding: base64}
+
+    # local runs on the defaults, and its config.yaml names no range.
+    - name: A config.yaml without the keys is RKE2's defaults, and passes only where those are asked for
+      ansible.builtin.assert:
+        that: >-
+          (rke2_server_network_refusals | length == 0)
+          == (mainbus_service_cidr == mainbus_network_defaults.service_cidr
+              and mainbus_pod_cidr == mainbus_network_defaults.pod_cidr)
+        fail_msg: "{{ rke2_server_network_refusals }}"
+        quiet: true
+      vars:
+        rke2_server_config_before: {content: "{{ old_text | b64encode }}", encoding: base64}
+
+    - name: Other ranges on the server are refused, each key named with both values, the token never
+      ansible.builtin.assert:
+        that:
+          - rke2_server_network_refusals | length == 2
+          - rke2_server_network_refusals[0] is search('^service-cidr is 172\.20\.0\.0/16 on this server,'
+            ~ ' environment.yml asks for ' ~ mainbus_service_cidr | regex_escape ~ '$')
+          - rke2_server_network_refusals[1] is search('^cluster-cidr is 172\.21\.0\.0/16 on this server')
+          - rke2_server_network_refusals | join(' ') is not search('never-printed')
+        fail_msg: "{{ rke2_server_network_refusals }}"
+        quiet: true
+      vars:
+        rke2_server_config_before: {content: "{{ other_text | b64encode }}", encoding: base64}
+
+    - name: Read the role's tasks
+      ansible.builtin.set_fact:
+        net_tasks: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/rke2_server/tasks/main.yml')
+             | from_yaml }}
+
+    - name: The file is read unlogged and judged before it is written, on every server
+      ansible.builtin.assert:
+        that:
+          - names.index(read) < names.index(refuse) < names.index('Write the RKE2 configuration')
+          - net[0]['ansible.builtin.slurp'].src is search('^\{\{ rke2_server_config_file \}\}$')
+          - net[0].no_log is true and net[0].failed_when is false
+          - net[0].when is not defined and net[1].when is not defined
+          - (net_tasks | selectattr('name', 'equalto', 'Write the RKE2 configuration') | first)
+            ['ansible.builtin.template'].dest is search('^\{\{ rke2_server_config_file \}\}$')
+        fail_msg: "{{ names }}"
+        quiet: true
+      vars:
+        read: Read the RKE2 configuration the server has
+        refuse: Refuse to change the cluster's networks
+        names: "{{ net_tasks | map(attribute='name') | list }}"
+        net: "{{ net_tasks | selectattr('name', 'in', [read, refuse]) | list }}"
+
+# The kubelet's reservations on a node (rke2_server, vars/main.yml and
+# ansible/filter_plugins/mainbus_kubelet.py;
+# https://docs.hardstaq.com/mainbus/environments.html#the-kubelet-section):
+# the environment's section judged against the size the node's facts
+# report, and, before a running node's RKE2 is restarted with them, the
+# node's pods summed against the Allocatable it will have. The fixtures
+# are shaped like kubectl get node -o json (capacity as the API writes it,
+# memory in Ki) and get pods -o json.
+- name: The kubelet's reservations on a node
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/rke2_server/vars/main.yml
+  vars:
+    # A 6 vCPU, 12 GiB node like the local lab's: 11.7Gi of capacity.
+    node_json: {status: {capacity: {cpu: "6", memory: 12268100Ki}}}
+  tasks:
+    - name: The sample's section fits a node of 6 vCPU and 12 GiB, and one of 8 vCPU and 16 GB
+      ansible.builtin.assert:
+        that: (mainbus_env | mainbus_kubelet_problems(mainbus_env_file, item)) == []
+        fail_msg: "{{ mainbus_env | mainbus_kubelet_problems(mainbus_env_file, item) }}"
+        quiet: true
+      loop:
+        - {cpu_m: "6000", memory_mib: "11980", what: mainbus-node-2}
+        - {cpu_m: 8000, memory_mib: 15610, what: hcloud-node-1}
+
+    - name: A node too small for the section, or one whose size is unknown, is refused
+      ansible.builtin.assert:
+        that:
+          - problems | length >= 1
+          - problems | join(' ') is search(item.says)
+        fail_msg: "{{ problems }}"
+        quiet: true
+      vars:
+        problems: "{{ mainbus_env | mainbus_kubelet_problems(mainbus_env_file, item.node) }}"
+      loop:
+        - {node: {cpu_m: 1000, memory_mib: 16000, what: tiny},
+           says: 'reserves 300m of CPU, more than 25% of the 1000m of tiny'}
+        - {node: {cpu_m: 8000, memory_mib: 4096, what: tiny}, says: 'takes 2036Mi of memory .* 4096Mi of tiny'}
+        - {node: {cpu_m: 0, memory_mib: 0, what: blind}, says: 'the size of blind is not known'}
+      loop_control:
+        label: "{{ item.node.what }}"
+
+    - name: What the section takes off each node
+      ansible.builtin.assert:
+        that:
+          - rke2_server_kubelet_reserved_total.cpu_m | int == 300
+          - rke2_server_kubelet_reserved_total.memory_mib | int == 2036
+        fail_msg: "{{ rke2_server_kubelet_reserved_total | to_json }}"
+        quiet: true
+
+    # 12268100Ki is 11980.6Mi; less 2036Mi, 9944.6Mi. 6000m less 300m,
+    # 5700m. Ended pods hold nothing; an init container counts when larger
+    # than the containers.
+    - name: Pods that fit the new Allocatable pass, with its arithmetic
+      ansible.builtin.assert:
+        that:
+          - fit.fits | bool
+          - "fit.capacity == {'cpu_m': 6000, 'memory_mib': 11981}"
+          - "fit.allocatable == {'cpu_m': 5700, 'memory_mib': 9945}"
+          - "fit.requested == {'cpu_m': 5200, 'memory_mib': 9216}"
+          - "fit.free == {'cpu_m': 500, 'memory_mib': 729}"
+        fail_msg: "{{ fit | to_json }}"
+        quiet: true
+      vars:
+        fit: "{{ node_json | mainbus_kubelet_fit({'items': pods}, rke2_server_kubelet_reserved_total) }}"
+        pods:
+          - {spec: {containers: [{resources: {requests: {cpu: "4", memory: 8Gi}}}]}, status: {phase: Running}}
+          - spec:
+              initContainers: [{resources: {requests: {cpu: 1200m, memory: 16Mi}}}]
+              containers: [{resources: {requests: {cpu: 100m, memory: 1Gi}}}, {resources: {requests: {cpu: 50m}}}]
+            status: {phase: Running}
+          - {spec: {containers: [{resources: {requests: {cpu: "2", memory: 4Gi}}}]}, status: {phase: Succeeded}}
+          - {spec: {containers: [{name: no-requests}]}, status: {phase: Pending}}
+
+    - name: Pods that would not fit the new Allocatable are refused, by CPU or by memory
+      ansible.builtin.assert:
+        that: not (fit.fits | bool)
+        fail_msg: "{{ fit | to_json }}"
+        quiet: true
+      vars:
+        fit: >-
+          {{ node_json | mainbus_kubelet_fit({'items': [{'spec': {'containers': [{'resources': {'requests': item}}]},
+                                                         'status': {'phase': 'Running'}}]},
+                                             rke2_server_kubelet_reserved_total) }}
+      loop:
+        - {cpu: 5701m, memory: 1Gi}
+        - {cpu: 100m, memory: 9946Mi}
+
+    # The memory in use, which requests do not bound. 11980.6Mi of
+    # capacity less 512Mi and 1Gi: the pods' cgroup limit 10444.6Mi. The
+    # node's working set MemTotal less MemFree and Inactive(file):
+    # (12268100 - 4000000 - 1000000) kB is 7097.8Mi, so 4882.8Mi available,
+    # above the 1Gi soft threshold. The pods: 7000Mi less 1000Mi inactive,
+    # under 9944.6Mi, the limit less the 500Mi hard threshold, where the
+    # kubelet's allocatableMemory.available evicts at once.
+    - name: Memory in use that fits the pods' new limit and stays above the soft eviction passes
+      ansible.builtin.assert:
+        that:
+          - rke2_server_kubelet_memory_fit.fits | bool
+          - rke2_server_kubelet_memory_fit.pods_limit_mib == 10445
+          - rke2_server_kubelet_memory_fit.pods_working_set_mib == 6000
+          - rke2_server_kubelet_memory_fit.pods_hard_eviction_mib == 9945
+          - rke2_server_kubelet_memory_fit.hard_eviction_mib == 500
+          - rke2_server_kubelet_memory_fit.available_mib == 4883
+          - rke2_server_kubelet_memory_fit.soft_eviction_mib == 1024
+        fail_msg: "{{ rke2_server_kubelet_memory_fit | to_json }}"
+        quiet: true
+      vars:
+        rke2_server_node_object: {stdout: "{{ node_json | to_json }}"}
+        rke2_server_node_meminfo:
+          stdout: "MemTotal: 12268100 kB\nMemFree: 4000000 kB\nInactive(file): 1000000 kB\nHugePages_Total: 0\n"
+        rke2_server_kubepods_current: {stdout: "7340032000\n"}
+        rke2_server_kubepods_stat: {stdout: "anon 5000000000\nfile 2000000000\ninactive_file 1048576000\n"}
+
+    - name: Memory above the pods' new limit or its hard eviction, under the soft threshold, or unreadable is refused
+      ansible.builtin.assert:
+        that: not (rke2_server_kubelet_memory_fit.fits | bool)
+        fail_msg: "{{ rke2_server_kubelet_memory_fit | to_json }}"
+        quiet: true
+      vars:
+        rke2_server_node_object: {stdout: "{{ node_json | to_json }}"}
+        rke2_server_node_meminfo: {stdout: "{{ item.meminfo }}"}
+        rke2_server_kubepods_current: {stdout: "{{ item.current }}"}
+        rke2_server_kubepods_stat: {stdout: "{{ item.stat }}"}
+      loop:
+        # The pods hold 11000Mi, above the 10444.6Mi limit.
+        - meminfo: "MemTotal: 12268100 kB\nMemFree: 1000000 kB\nInactive(file): 100000 kB\n"
+          current: "11534336000"
+          stat: "inactive_file 0\n"
+        # The pods hold 10200Mi, under the 10444.6Mi limit but above its
+        # 9944.6Mi less the hard threshold; the node's working set
+        # (12268100 - 1416100 - 100000) kB is 10500Mi, 1480.6Mi available,
+        # above the soft threshold. The hard allocatable eviction refuses it.
+        - meminfo: "MemTotal: 12268100 kB\nMemFree: 1416100 kB\nInactive(file): 100000 kB\n"
+          current: "10695475200"
+          stat: "inactive_file 0\n"
+        # (12268100 - 300000 - 200000) kB is 11492.3Mi in use: 488.3Mi
+        # available, under the 1Gi soft threshold.
+        - meminfo: "MemTotal: 12268100 kB\nMemFree: 300000 kB\nInactive(file): 200000 kB\n"
+          current: "7340032000"
+          stat: "inactive_file 1048576000\n"
+        # Nothing read from the pods' cgroup.
+        - meminfo: "MemTotal: 12268100 kB\nMemFree: 4000000 kB\nInactive(file): 1000000 kB\n"
+          current: ""
+          stat: ""
+
+    - name: The role checks the node's size before the drop-in, and the pods before the restart
+      ansible.builtin.assert:
+        that:
+          - names.index(size) < names.index(write) < names.index('Install RKE2')
+          - names.index(read) < names.index(refuse) < names.index(write_installed)
+            < names.index('Restart RKE2 to apply its configuration')
+          - names.index(read) < names.index(refuse_memory) < names.index(write_installed)
+          - (kr_tasks | selectattr('name', 'equalto', refuse_memory) | first).when is search(running)
+          - (kr_tasks | selectattr('name', 'equalto', read) | first).loop | select('search', 'kubepods_cgroup')
+            | list | length == 2
+          # A new server gets the drop-in before the installer's snapshot,
+          # an installed one only once its pods fit: a refused run leaves it.
+          - (kr_tasks | selectattr('name', 'equalto', write) | first).when == 'rke2_server_rpm.rc != 0'
+          - (kr_tasks | selectattr('name', 'equalto', write_installed) | first).when == 'rke2_server_rpm.rc == 0'
+          - names.index(userns_refuse) < names.index(userns_write_installed)
+            < names.index('Restart RKE2 to apply its configuration')
+          - (kr_tasks | selectattr('name', 'equalto', userns_write) | first).when == 'rke2_server_rpm.rc != 0'
+          - (kr_tasks | selectattr('name', 'equalto', userns_write_installed) | first).when == 'rke2_server_rpm.rc == 0'
+          - (kr_tasks | selectattr('name', 'equalto', read) | first).when is search(running)
+          # Only the two cgroup reads may fail: their empty output is the
+          # memory check's "unreadable", refused with its explanation.
+          - (kr_tasks | selectattr('name', 'equalto', read) | first).failed_when
+            == 'rke2_server_fit_reads.rc != 0 and rke2_server_kubepods_cgroup not in item'
+          - (kr_tasks | selectattr('name', 'equalto', refuse) | first).when is search(running)
+        fail_msg: "{{ names }}"
+        quiet: true
+      vars:
+        kr_tasks: >-
+          {{ lookup('ansible.builtin.file', playbook_dir ~ '/../../ansible/roles/rke2_server/tasks/main.yml')
+             | from_yaml }}
+        names: "{{ kr_tasks | map(attribute='name') | list }}"
+        size: Check the kubelet's reservations against the node's size
+        write: Set the kubelet's reservations and memory eviction
+        write_installed: Set the kubelet's reservations and memory eviction on an installed server
+        userns_write: Give each pod with its own user namespace the CI job pod's ID range
+        userns_write_installed: >-
+          Give each pod with its own user namespace the CI job pod's ID range on an installed server
+        userns_refuse: Refuse to restart the kubelet with another ID range under such pods
+        read: Read this node and its pods for the reservations' restart
+        refuse: Refuse the restart when the node's pods would not fit its new Allocatable
+        refuse_memory: Refuse the restart when the node's memory in use would not fit its new limits
+        running: rke2_server_kubelet_reserves_running
+
+# The VPN pod's image on every server (tasks/wg_portal_image.yml), run for
+# real against a stub crictl: the pull is of the release file's pin by digest
+# and of nothing else, only when the node lacks the image, and a registry that
+# does not answer, or stalls, is said and does not stop the run.
+- name: The VPN pod's image on a server
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../../ansible/roles/rke2_server/vars/main.yml
+  vars:
+    stub_dir: "{{ stub.path }}"
+    calls: "{{ stub_dir }}/calls"
+  tasks:
+    - name: The role pulls the release file's pin by digest, the image of the pod's three containers
+      ansible.builtin.assert:
+        that:
+          - rke2_server_wg_portal_image == release.vpn.wg_portal.image
+          - rke2_server_wg_portal_image is match('^ghcr\.io/h44z/wg-portal:v2\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$')
+        fail_msg: "{{ rke2_server_wg_portal_image }}"
+        quiet: true
+
+    - name: Make a stub crictl
+      ansible.builtin.tempfile:
+        state: directory
+      register: stub
+      changed_when: false
+
+    - name: Write it
+      ansible.builtin.copy:
+        dest: "{{ stub_dir }}/crictl"
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # inspecti exits with the first line of have (0: the image is there),
+          # pull with the first line of pull, after 5 s when hang is 1 (a
+          # registry that accepts and stalls, and then would have answered).
+          echo "$*" >> {{ calls }}
+          case "$1" in
+            inspecti) exit "$(head -n1 {{ stub_dir }}/have)" ;;
+            pull)
+              [ "$(head -n1 {{ stub_dir }}/hang)" = 1 ] && sleep 5
+              echo "pull failed: registry down" >&2
+              exit "$(head -n1 {{ stub_dir }}/pull)" ;;
+          esac
+          exit 99
+      changed_when: false
+
+    - name: Node without the image, registry up
+      ansible.builtin.include_tasks: wg_portal_image_case.yml
+      vars:
+        have: 1
+        pull: 0
+        want_calls:
+          - "inspecti {{ rke2_server_wg_portal_image }}"
+          - "pull {{ rke2_server_wg_portal_image }}"
+        want_failed: false
+
+    - name: Node with the image, registry never asked
+      ansible.builtin.include_tasks: wg_portal_image_case.yml
+      vars:
+        have: 0
+        pull: 1
+        want_calls:
+          - "inspecti {{ rke2_server_wg_portal_image }}"
+        want_failed: false
+
+    - name: Node without the image, registry down, the run goes on and says so after every try
+      ansible.builtin.include_tasks: wg_portal_image_case.yml
+      vars:
+        have: 1
+        pull: 1
+        want_calls:
+          - "inspecti {{ rke2_server_wg_portal_image }}"
+          - "pull {{ rke2_server_wg_portal_image }}"
+          - "pull {{ rke2_server_wg_portal_image }}"
+        want_failed: true
+
+    - name: Node without the image, a registry that stalls, each try is cut off by the timeout and the run goes on
+      ansible.builtin.include_tasks: wg_portal_image_case.yml
+      vars:
+        have: 1
+        pull: 0
+        hang: 1
+        want_calls:
+          - "inspecti {{ rke2_server_wg_portal_image }}"
+          - "pull {{ rke2_server_wg_portal_image }}"
+          - "pull {{ rke2_server_wg_portal_image }}"
+        want_failed: true
+
+    - name: Remove the stub
+      ansible.builtin.file:
+        path: "{{ stub_dir }}"
+        state: absent
+      changed_when: false

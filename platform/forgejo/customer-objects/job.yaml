@@ -1,0 +1,200 @@
+---
+# Creates and converges the customer repository mainbus-operator/
+# customer-objects (ADR-0024), the account mainbus-flux that Flux reads it
+# with, the registry account mainbus-images and its team (MainBus's own
+# image, ADR-0029), the MainBus UI's account mainbus-ui, which writes the
+# repository, the CI runner spawner's account mainbus-ci (../../ci-runners), and on
+# a lab installation the example namespace
+# c-example, through Forgejo's API: bootstrap.sh, idempotent. ../README.md, "Customer objects".
+#
+# When it runs: once, and again whenever its content changes (hashed
+# ConfigMaps, force), as ../support/job.yaml. To run it by hand: delete the
+# Job; Flux re-creates it at the next reconcile.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: forgejo-customer-objects
+  annotations:
+    kustomize.toolkit.fluxcd.io/force: enabled
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 840
+  template:
+    spec:
+      restartPolicy: Never
+      # It talks to Forgejo only, never to the Kubernetes API.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: bootstrap
+          # Forgejo's own image, the chart's (releases/<version>.yaml,
+          # git.forgejo.image): bash and curl. mainbus test checks it.
+          # yamllint disable-line rule:line-length
+          image: code.forgejo.org/forgejo/forgejo:15.0.12-rootless@sha256:b670d7724274e1d5c7801b76017b7267e6e5432aa4fe8bed49f781d09476b9dd
+          command: [bash, /etc/customer/script/bootstrap.sh]
+          env:
+            - name: FORGEJO_URL
+              value: http://forgejo-http:3000
+            - name: ORG
+              value: mainbus-operator
+            - name: ORG_FULL_NAME
+              value: MainBus operator
+            - name: ORG_DESCRIPTION
+              value: The operator's repositories for this installation, run by Hardstaq.
+            - name: REPO
+              value: customer-objects
+            - name: REPO_DESCRIPTION
+              value: Customer namespaces, written by the MainBus UI and applied by Flux.
+            # The account's address, mainbus-flux@<domain>: not a mailbox.
+            - name: DOMAIN
+              value: ${mainbus_domain}
+            # The installation's stage (ADR-0027): c-example is seeded on lab only.
+            - name: STAGE
+              value: ${mainbus_stage}
+            - name: EXAMPLE
+              value: c-example
+            - name: ADMIN_DIR
+              value: /run/secrets/forgejo-admin
+            - name: BOT_DIR
+              value: /run/secrets/forgejo-flux
+            - name: IMAGES_DIR
+              value: /run/secrets/forgejo-images
+            - name: UI_DIR
+              value: /run/secrets/forgejo-ui
+            - name: CI_DIR
+              value: /run/secrets/forgejo-ci
+            - name: IMAGES_TEAM
+              value: images
+            - name: IMAGES_TEAM_DESCRIPTION
+              value: The registry account that pushes and pulls MainBus's own image.
+            # The quota group without limit (../README.md, "Limits"): this
+            # organisation, the machine accounts and the administrator; the
+            # support Job adds mainbus-support.
+            - name: QUOTA_GROUP
+              value: mainbus-unlimited
+            - name: REPO_DIR
+              value: /etc/customer/repo
+            - name: EXAMPLE_DIR
+              value: /etc/customer/example
+          volumeMounts:
+            - name: script
+              mountPath: /etc/customer/script
+              readOnly: true
+            - name: repo
+              mountPath: /etc/customer/repo
+              readOnly: true
+            - name: example
+              mountPath: /etc/customer/example
+              readOnly: true
+            - name: admin
+              mountPath: /run/secrets/forgejo-admin
+              readOnly: true
+            - name: bot
+              mountPath: /run/secrets/forgejo-flux
+              readOnly: true
+            - name: images
+              mountPath: /run/secrets/forgejo-images
+              readOnly: true
+            - name: ui
+              mountPath: /run/secrets/forgejo-ui
+              readOnly: true
+            - name: ci
+              mountPath: /run/secrets/forgejo-ci
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: ${sizing_forgejo_customer_objects_bootstrap_requests_cpu:=10m}
+              memory: ${sizing_forgejo_customer_objects_bootstrap_requests_memory:=32Mi}
+            limits:
+              memory: ${sizing_forgejo_customer_objects_bootstrap_limits_memory:=64Mi}
+      volumes:
+        - name: script
+          configMap:
+            name: forgejo-customer-objects-script
+        # The repository's README files at their paths in the repository.
+        - name: repo
+          configMap:
+            name: forgejo-customer-objects-repo
+            items:
+              - key: README.md
+                path: README.md
+              - key: namespaces-README.md
+                path: namespaces/README.md
+        # The example namespace's files, pushed under namespaces/c-example/.
+        - name: example
+          configMap:
+            name: forgejo-customer-objects-example
+        # The local break-glass administrator (as ../support/job.yaml).
+        - name: admin
+          secret:
+            secretName: forgejo-admin
+            defaultMode: 288  # 0440
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        # mainbus-flux's user name and password (generated,
+        # clusters/<env>/secrets/customer-objects); the same password is
+        # Flux's, in flux-system/customer-objects-auth.
+        - name: bot
+          secret:
+            secretName: forgejo-flux
+            defaultMode: 288  # 0440
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        # mainbus-images's user name and password (generated, the same
+        # directory); the nodes' registries.yaml holds the same password.
+        - name: images
+          secret:
+            secretName: forgejo-images
+            defaultMode: 288  # 0440
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        # mainbus-ui's user name and password (generated, the same
+        # directory); the UI's Secret mainbus-ui-forgejo holds the same.
+        - name: ui
+          secret:
+            secretName: forgejo-ui
+            defaultMode: 288  # 0440
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        # mainbus-ci's user name and password (generated, the same
+        # directory); the spawner's Secret runner-spawner-forgejo in
+        # mainbus-ci holds the same.
+        - name: ci
+          secret:
+            secretName: forgejo-ci
+            defaultMode: 288  # 0440
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi

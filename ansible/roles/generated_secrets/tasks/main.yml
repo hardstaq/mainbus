@@ -1,0 +1,37 @@
+---
+# Generated secrets (https://docs.hardstaq.com/mainbus/secrets.html): every SOPS-encrypted Secret the
+# environment declares in mainbus_generated_secrets whose file does not exist
+# yet. Values are random (or literal, or built from other values of the same
+# run), rendered in memory, encrypted by the pinned sops from stdin; only the
+# ciphertext is written. Existing files are never touched, so this never
+# rotates anything. A copy of another Secret (copy:) is read from its
+# source's file with the age key. Needs env_secrets first (the age key and
+# its recipient in .sops.yaml).
+
+- name: Create the missing generated secrets
+  mainbus_generated_secrets:
+    root: "{{ mainbus_data_dir }}"
+    environment: "{{ mainbus_environment }}"
+    secrets: "{{ mainbus_generated_secrets | default([]) }}"
+    sops: "{{ mainbus_bin_dir }}/sops"
+    sops_config: "{{ mainbus_sops_config }}"
+    typed: "{{ mainbus_typed_secrets | default([]) | map(attribute='file') | list }}"
+    required_typed: "{{ generated_secrets_required_typed }}"
+    age_key: "{{ mainbus_age_key }}"
+  register: generated_secrets_result
+
+- name: Ask for the new encrypted files to be committed
+  ansible.builtin.debug:
+    msg:
+      - "New encrypted secrets for {{ mainbus_environment }} (ciphertext only, safe to commit):"
+      - "{{ generated_secrets_result.created }}"
+      - "Commit and push them (with .sops.yaml if it changed): Flux reads what is pushed."
+  when: generated_secrets_result.created | length > 0
+
+- name: Say which copies wait for a Secret to be typed in
+  ansible.builtin.debug:
+    msg:
+      - "Not written yet, copies of a Secret typed in with mainbus secret-set that does not exist yet:"
+      - "{{ generated_secrets_result.waiting }}"
+      - "mainbus secret-set of their source writes them; or run mainbus secrets-init again once it exists."
+  when: generated_secrets_result.waiting | default([]) | length > 0

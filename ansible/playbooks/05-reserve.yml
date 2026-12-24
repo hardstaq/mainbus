@@ -1,0 +1,16 @@
+---
+# `mainbus reserve -e <env>` (ADR-0038, "mainbus reserve"; https://docs.hardstaq.com/mainbus/hcloud.html): the
+# Hetzner objects with a stable identity and no server, created or
+# converged, and environments/<env>/inventory/provider.yml written. Run by
+# bin/mainbus, which holds the environment's lock and hands the cluster
+# project's Write token to this process only, as HCLOUD_TOKEN. In check mode
+# with the Read token (mainbus drift) it changes nothing.
+- name: Hetzner Cloud, the environment's stable objects
+  hosts: hypervisor
+  gather_facts: false
+  vars:
+    # Each module's payload through a pipe, never a file under ~/.ansible/tmp
+    # (the local connection does not read [ssh_connection] pipelining).
+    ansible_pipelining: true
+  roles:
+    - hcloud_reserve

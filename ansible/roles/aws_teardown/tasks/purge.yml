@@ -1,0 +1,81 @@
+---
+# mainbus purge, after down's instances: mainbus reserve's own absent (the
+# VPN's Elastic IP disassociated, termination protection lifted, the stack
+# deleted with every address, interface, security group, the load balancer
+# and the VPC, provider.yml removed, nothing left tagged that holds an
+# address), then the environment's AMIs deregistered and every snapshot
+# tagged for it deleted (the AMIs' and any seed's an interrupted first boot
+# left). Listed once more at the end: an AMI or snapshot still there fails
+# the run.
+- name: Delete mainbus reserve's stack and provider.yml
+  ansible.builtin.include_role:
+    name: aws_reserve
+  vars:
+    aws_reserve_mode: absent
+
+- name: Deregister the environment's AMIs
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DeregisterImage
+    params:
+      ImageId: "{{ item }}"
+    allow_errors: [InvalidAMIID.NotFound, InvalidAMIID.Unavailable]
+  loop: "{{ aws_teardown_images.result | aws_teardown_tagged(aws_teardown_env, 'imagesSet', 'imageId') }}"
+
+# After the AMIs: a snapshot an AMI uses cannot be deleted.
+- name: Look up the environment's snapshots
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DescribeSnapshots
+    params:
+      Owner: [self]
+      Filter: "{{ aws_teardown_tag_filter }}"
+    paginate: true
+  register: aws_teardown_snapshots
+
+- name: Delete the environment's snapshots
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DeleteSnapshot
+    params:
+      SnapshotId: "{{ item }}"
+    allow_errors: [InvalidSnapshot.NotFound]
+  loop: "{{ aws_teardown_snapshots.result | aws_teardown_tagged(aws_teardown_env, 'snapshotSet', 'snapshotId') }}"
+
+- name: Look up the environment's AMIs again
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DescribeImages
+    params:
+      Owner: [self]
+      Filter: "{{ aws_teardown_tag_filter }}"
+  register: aws_teardown_images_left
+
+- name: Look up the environment's snapshots again
+  mainbus_aws:
+    kind: cluster_write
+    service: ec2
+    action: DescribeSnapshots
+    params:
+      Owner: [self]
+      Filter: "{{ aws_teardown_tag_filter }}"
+    paginate: true
+  register: aws_teardown_snapshots_left
+
+- name: Stop when an AMI or a snapshot of the environment is left
+  ansible.builtin.assert:
+    that: left | length == 0
+    fail_msg: >-
+      mainbus purge left {{ left | join(', ') }} of {{ aws_teardown_env }}, which AWS keeps billing. Run mainbus purge
+      -e {{ aws_teardown_env }} again; if they stay, deregister or delete them in the console.
+    quiet: true
+  vars:
+    left: >-
+      {{ (aws_teardown_images_left.result | aws_teardown_tagged(aws_teardown_env, 'imagesSet', 'imageId')
+          | map('regex_replace', '^', 'AMI ') | list)
+         + (aws_teardown_snapshots_left.result | aws_teardown_tagged(aws_teardown_env, 'snapshotSet', 'snapshotId')
+            | map('regex_replace', '^', 'snapshot ') | list) }}

@@ -1,0 +1,18 @@
+---
+# The Flux Operator's metrics (Service flux-operator, port http, 8080; the
+# manifest of the operator v0.64.0 the release file pins). Besides its own,
+# it serves flux_resource_info for every Flux object in the cluster, with the
+# Ready condition's status and reason, and whether it is suspended (its
+# internal/reporter/metrics.go). The object's namespace is
+# exported_namespace there already, so the target's labels stay as they are.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: flux-operator
+  namespace: flux-system
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: flux-operator
+  endpoints:
+    - port: http

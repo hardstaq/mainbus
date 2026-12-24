@@ -1,0 +1,68 @@
+---
+# MainBus's own image in the installation's own Forgejo registry (ADR-0029,
+# platform/mainbus-ui/README.md "Image"), pushed by `mainbus up` once Forgejo
+# has the registry account.
+
+# How the role reaches Forgejo: `kubectl port-forward` to its Service through
+# the Kubernetes API (the API VIP), with the workstation's pinned kubectl and
+# the environment's kubeconfig, as vpn_operator_peer reaches wg-portal.
+# Never through git.<domain>, which is VPN-only.
+mainbus_image_kubectl: "{{ mainbus_bin_dir }}/kubectl"
+mainbus_image_namespace: mainbus-forgejo
+mainbus_image_service: forgejo-http
+mainbus_image_service_port: 3000
+# What must be Ready first: the Job that creates the organisation
+# mainbus-operator, the registry account mainbus-images and its team
+# (platform/forgejo/customer-objects). On a first install the platform database, authentik and
+# Forgejo come up before it, and the secrets must have been pushed; if it is
+# not Ready in time, the role says so and `mainbus up` goes on (a later run
+# pushes the image).
+mainbus_image_ready_kustomization: forgejo-customer-objects
+# Seconds.
+mainbus_image_ready_timeout: 1800
+# Seconds between two checks; each one prints a retry line in `mainbus up`.
+mainbus_image_poll_delay: 20
+
+# The registry account (user name and password), from its generated secret,
+# decrypted in memory with the environment's age key. A command that prints
+# the Secret's YAML; tests replace it.
+mainbus_image_account_cmd: >-
+  env SOPS_AGE_KEY_FILE={{ mainbus_age_key | quote }}
+  {{ mainbus_bin_dir }}/sops decrypt {{ mainbus_registry_secret_file | quote }}
+# The build: the code's bin/mainbus image-oci, the same build as mainbus
+# image, into an OCI layout tar; {dest} is replaced by the tar's path. Tests
+# replace it.
+mainbus_image_build_cmd: >-
+  {{ (mainbus_code_dir ~ '/bin/mainbus') | quote }} image-oci --output {dest}
+
+# The image: the release file's repository, version and digest.
+mainbus_image_repository: "{{ release.mainbus.repository }}"
+mainbus_image_tag: "{{ release.mainbus.version }}"
+mainbus_image_digest: "{{ release.mainbus.digest }}"
+# The other images of the release file pushed beside it, each built the same
+# way (tasks/push.yml): the CI job image
+# (platform/ci-runners/job-image). Flux reads it as ci_job_image (flux_key),
+# which, as mainbus_image, the flux role keeps as it is and this role sets to
+# reference once every image is in the registry.
+mainbus_image_others:
+  - what: the CI job image
+    repository: "{{ release.ci_runners.job_image.repository }}"
+    tag: "{{ release.ci_runners.job_image.version }}"
+    digest: "{{ release.ci_runners.job_image.digest }}"
+    pin: ci_runners.job_image.digest
+    build_cmd: >-
+      {{ (mainbus_code_dir ~ '/bin/mainbus') | quote }} image-oci --ci-job --output {dest}
+    flux_key: ci_job_image
+    reference: "{{ mainbus_ci_job_image }}"
+# What Flux gets once the registry has it: mainbus_image in the ConfigMap
+# flux-system/mainbus-environment, the full reference by digest.
+mainbus_image_reference: "{{ mainbus_own_image }}"
+# Every value of that ConfigMap this role sets after the pushes: MainBus's
+# image, and each other image's that names a flux_key.
+mainbus_image_flux: >-
+  {{ [{'flux_key': 'mainbus_image', 'reference': mainbus_image_reference}]
+     + (mainbus_image_others | selectattr('flux_key', 'defined') | list) }}
+# The field manager of that value. Not one starting with "kubectl": Flux's
+# kustomize-controller takes over the fields of those managers (as
+# env_power_field_manager).
+mainbus_image_field_manager: mainbus-image

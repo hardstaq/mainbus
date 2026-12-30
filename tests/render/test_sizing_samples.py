@@ -364,7 +364,7 @@ for env, (out, provider) in SAMPLES.items():
           f"{env}: what Flux applies gains a CPU limit for each of them ({added}) and nothing else, no list reordered, no string "
           f"reverted {bad[:5] or ''}")
     # helm-controller runs Forgejo's post-renderers in order on the chart's
-    # Deployment: its init containers (chart 17.3.3), then login-source.
+    # Deployment: its init containers (chart 17.3.5), then login-source.
     chart = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "forgejo"},
              "spec": {"template": {"spec": {"initContainers": [{"name": n} for n in (
                  "init-directories", "init-app-ini", "configure-gitea")], "containers": [{"name": "forgejo"}]}}}}

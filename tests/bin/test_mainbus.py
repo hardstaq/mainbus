@@ -451,7 +451,7 @@ class Scratch:
 
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items()
-               if k not in ("MAINBUS_LOCK_PID", "MAINBUS_LOCK_ENV", "MAINBUS_FLUX_REF", "MAINBUS_CODE_REF", "BREAK_LOCK",
+               if k not in ("MAINBUS_LOCK_PID", "MAINBUS_LOCK_ENV", "MAINBUS_CODE_REF", "BREAK_LOCK",
                             "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")}
         env.update(PATH=f"{self.stub_dir}:{os.environ['PATH']}", XDG_RUNTIME_DIR=str(self.run_dir),
                    MAINBUS_LOCK_DIR=str(self.run_dir), XDG_STATE_HOME=str(self.state_dir),
@@ -1347,8 +1347,7 @@ def prod_cases(s):
 def code_ref_cases(s):
     """MAINBUS_CODE_REF (ADR-0040): the code's ref for one run, on stage lab
     and pre only, a branch or a tag, as mainbus_code; an environment
-    without a code section is refused (the single-source mode is gone), and
-    so is the old name MAINBUS_FLUX_REF."""
+    without a code section is refused (the single-source mode is gone)."""
     two = s.repo / "environments/twosrc/inventory"
     two.mkdir(parents=True)
     (two / "environment.yml").write_text(LAB_ENVIRONMENT.replace("libvirt:", "code:\n        url: ssh://git@github.com/"
@@ -1378,7 +1377,6 @@ def code_ref_cases(s):
             ("local", {"MAINBUS_CODE_REF": "refs/heads/feature/x"}, "MAINBUS_CODE_REF needs the code section"),
             ("twosrc", {"MAINBUS_CODE_REF": "master"}, "must be refs/heads/<branch> or refs/tags/<tag>"),
             ("twosrc", {"MAINBUS_CODE_REF": "refs/heads/a..b"}, "must be refs/heads/<branch> or refs/tags/<tag>"),
-            ("twosrc", {"MAINBUS_FLUX_REF": "refs/heads/x"}, "MAINBUS_FLUX_REF is gone: set MAINBUS_CODE_REF"),
             ("prodenv", {"MAINBUS_CODE_REF": "refs/tags/v0.1.0"}, "is for stage lab and pre only")):
         r = s.mainbus("maintain", env, **extra)
         check(r.returncode != 0 and not sent() and says in r.stderr,
@@ -1582,28 +1580,9 @@ def locate_cases(s):
     s.virsh_log.unlink(missing_ok=True)
 
 
-def make_cases(s):
-    """MainBus has no make targets: the Makefile only says which mainbus command to run,
-    for every target, and runs nothing; mainbus itself still ignores an ENV
-    exported in the shell."""
-    def make(*args, **extra):
-        s.log.unlink(missing_ok=True)
-        env = s.env(**extra)
-        env.pop("MAKEFLAGS", None)
-        return subprocess.run(["make", "--no-print-directory", "-f", str(ROOT / "Makefile"), "-C", str(s.repo), *args],
-                              capture_output=True, text=True, env=env, check=False, timeout=120)
-
-    # Only where make is installed: a workstation needs it no more
-    # (https://docs.hardstaq.com/mainbus/new-workstation.html).
-    have_make = shutil.which("make") is not None
-    if not have_make:
-        print("SKIP the Makefile stub's checks: no make on PATH (a workstation needs it no more)")
-    for target in ("up", "down", "purge", "rebuild", "drill", "reserve", "trust-ca", "trust-ca-remove",
-                   "secret-set") if have_make else ():
-        r = make(target, "ENV=lab", "FORCE=yes")
-        check(r.returncode == 2 and "MainBus has no make targets" in r.stderr and f"run bin/mainbus {target} -e lab instead" in r.stderr
-              and "Nothing ran." in r.stderr and not s.calls(),
-              f"make {target} ENV=lab says the mainbus command and runs nothing {r.stderr[-200:]}")
+def shell_env_cases(s):
+    """mainbus ignores an ENV exported in the shell, and mainbus test renders
+    the samples' inventory, never the environment's."""
     r = s.mainbus("down", "--force", ENV="lab")
     check(r.returncode == 2 and "(ENV=lab from the shell is ignored:" in r.stderr and not s.calls(),
           f"mainbus ignores an ENV exported in the shell, and says so {r.stderr[-200:]}")
@@ -1904,7 +1883,7 @@ def main():
         prod_cases(s)
         code_ref_cases(s)
         locate_cases(s)
-        make_cases(s)
+        shell_env_cases(s)
 
         r = s.mainbus("down", "local", "--force")
         check(r.returncode == 0 and "mainbus down: environment local, provider libvirt." in r.stderr,

@@ -77,13 +77,8 @@ impl Run {
         Ok(())
     }
 
-    /// MAINBUS_CODE_REF, or none. Its old name MAINBUS_FLUX_REF is refused.
+    /// MAINBUS_CODE_REF, or none.
     fn code_ref_given(&self) -> Step<Option<String>> {
-        if super::var("MAINBUS_FLUX_REF").is_some() {
-            return fail(
-                "MAINBUS_FLUX_REF is gone: set MAINBUS_CODE_REF (the code's ref, refs/heads/<branch> or refs/tags/<tag>).",
-            );
-        }
         Ok(super::var("MAINBUS_CODE_REF"))
     }
 

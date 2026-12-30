@@ -593,7 +593,7 @@ spec:
         # exists only while a pod is being deleted, and its value is the
         # delete time PLUS the grace period (1800 s here, stopDelay), so
         # never compare it with time(). A normal deletion takes 18 to 20 s.
-        # CloudNativePG 1.30.1 and 1.30.2 can keep a deleted former primary for its whole stopDelay although
+        # CloudNativePG 1.30.1 to 1.30.3 can keep a deleted former primary for its whole stopDelay although
         # PostgreSQL has stopped (cloudnative-pg#11982): the
         # cluster runs with one instance fewer for 30 minutes.
         - alert: MainBusDatabasePodStuckTerminating
@@ -1520,7 +1520,7 @@ spec:
 
     # >>> The VPN's own metrics (platform/wg-portal/monitoring, PodMonitor
     # mainbus-vpn/wg-portal, scraped by Alloy as job="mainbus-vpn/wg-portal").
-    # wg-portal v2.3.1 exports six gauges and nothing else of its own (no Go
+    # wg-portal v2.4.0 exports six gauges and nothing else of its own (no Go
     # or process metrics; platform/wg-portal/README.md, "Metrics"):
     # wireguard_interface_{received,sent}_bytes_total{interface} and
     # wireguard_peer_{up,last_handshake_seconds,received_bytes_total,
@@ -1528,8 +1528,8 @@ spec:
     # drops name, user and addresses, so only id (the peer's public key)
     # tells peers apart. last_handshake_seconds is a Unix timestamp (despite
     # its name), set only once the peer has had a handshake since the pod
-    # started. The series of a peer that is disabled or deleted stay at their
-    # last value until the pod restarts, so these rules look at the peers as
+    # started. The series of a peer that is disabled stay at their last value
+    # until the pod restarts (a deleted peer's go, since v2.4.0), so these rules look at the peers as
     # a set (the newest handshake of all, the existence of any), never at one
     # peer. >>>
     - name: mainbus.vpn
@@ -1562,7 +1562,7 @@ spec:
         # collector exports when the kernel interface has no peers. Every
         # finished installation has the operator's peer (mainbus up), so
         # this is a wg0 that is missing or down in a pod that is ready, and
-        # the source of v2.3.1 says how it lasts: RestoreInterfaceState
+        # the source of v2.4.0 says how it lasts: RestoreInterfaceState
         # (internal/app/wireguard/wireguard_interfaces.go) saves the
         # interface as disabled in the database BEFORE creating wg0, and
         # the next start loads it as disabled, sets its link down and

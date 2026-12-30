@@ -305,8 +305,8 @@ Pyroscope's); they ask `/api/ds/query` and `/api/datasources/uid/<uid>/resources
 where the Loki plugin passes only its own list of paths (everything else is a
 404).
 
-**The filter.** `datasource-filter/`: nginx 1.31.10
-(`nginx/nginx-unprivileged:1.31.10-alpine3.24` by digest, the release file's
+**The filter.** `datasource-filter/`: nginx 1.31.11
+(`nginx/nginx-unprivileged:1.31.11-alpine3.24` by digest, the release file's
 `monitoring.datasource_filter.image`; the image the Loki chart's own gateway
 names; its former repository, `nginxinc/nginx-unprivileged`, gets no
 more releases), two pods, in front of Loki (port 3100) and Prometheus (port 9090), for
@@ -775,7 +775,7 @@ after the namespace, `grafana_folder` naming a subfolder inside it.
 
 | | |
 |---|---|
-| Container | The chart's sidecar image (k8s-sidecar 2.14.1, 29.2 MB, already on the node for the other two sidecars: no new pull), resources and security context, rendered by Helm from the same values |
+| Container | The chart's sidecar image (k8s-sidecar 2.18.1, 27.0 MB, already on the node for the other two sidecars: no new pull), resources and security context, rendered by Helm from the same values |
 | Requests | 10m CPU, 64 MiB, limit 128 MiB (the chart's sidecar values). Its working set is about 80 MB, as each of the other two sidecars'; above the request, within the limit |
 | Volume | An `emptyDir` of its own at `/tmp/customer-dashboards`, mounted read-only in Grafana; the platform's `/tmp/dashboards` is not mounted in this container |
 | Provider | `customer` (`dashboardProviders`), folders from the files, `allowUiUpdates: false`, reread every 30 s: the sidecar makes no reload call and holds no admin password |
@@ -873,7 +873,7 @@ API, "Component dashboards" above).
 | Barman Cloud `ObjectStore` | `kube_barman_objectstore_`: `first_recoverability_point_timestamp_seconds`, `last_successful_backup_timestamp_seconds` (label `server`) | the map `status.serverRecoveryWindow` |
 | `VolumeSnapshot` | `kube_volumesnapshot_`: `ready`, `restore_size_bytes`, `error_timestamp_seconds`, `created_timestamp_seconds` (labels `pvc`, `class`) | `status.readyToUse`, `status.restoreSize`, `status.error.time`, `metadata.creationTimestamp` |
 
-How a value is parsed (kube-state-metrics v2.20.0, the version
+How a value is parsed (kube-state-metrics v2.21.0, the version
 the pinned chart ships, `pkg/customresourcestate/registry_factory.go`,
 `toFloat64`): RFC 3339 strings become Unix time, quantities
 their number, `True` and `False` 1 and 0. Longhorn leaves `lastBackupAt`,
@@ -899,12 +899,99 @@ objects do.
 
 **How it is checked.** Offline: the metric names against the custom resource
 state, by tests/customer_data/test_visibility.py, and the alerts by promtool.
-The objects' fields are those of the pinned sources (Longhorn 1.12.2
-`volume.go` and `backup.go`, CloudNativePG 1.30.2 `backup_types.go`,
+The objects' fields are those of the pinned sources (Longhorn 1.13.1
+`volume.go` and `backup.go`, CloudNativePG 1.30.3 `backup_types.go`,
 plugin-barman-cloud 0.16.0 `objectstore_types.go`). After an upgrade of one of
 the three, open the dashboard and check that no column went empty.
 
+## Grafana's version
+
+Grafana runs the release file's `monitoring.grafana.image`, set in
+[helmrelease.yaml](helmrelease.yaml) (`grafana.image`), not the image the chart
+brings (13.4.1 in 96.9.5): a security fix does not wait for a chart, and a
+chart does not move Grafana to a new minor version by itself. The tag is the `-distroless` variant,
+the one the chart runs by default; the plain tag is another image, with a shell
+and another entry point.
+
+**13.3.2 to 13.3.4** is security fixes. Two reach MainBus as it is configured:
+CVE-2026-142621 (a Viewer can crash Grafana, and possibly run code, through SQL
+expressions, which are on by default) and CVE-2026-130389 (a crafted Explore
+link, which its author needs no account for, runs script in the session of the
+signed-in user who opens it). SQL expressions and Explore stay on. 13.3.4 also removes the plugin
+frontend sandbox, which MainBus does not set. `viewers_can_edit` is read as
+before (`pkg/setting/setting.go` and `pkg/api/accesscontrol.go` at `v13.3.4`),
+so "Explore for Viewers" is unchanged: started locally with these settings (on
+SQLite, 24 December 2026), 13.3.4 gives a Viewer `datasources:explore`.
+13.3.4 brings no database migration. Tried on PostgreSQL 17 with two replicas,
+replaced one at a time (24 December 2026, containers, not a cluster): the
+schema stays the same, a session holds on both versions, and 13.3.2 started
+again reads what 13.3.4 wrote, so Helm's rollback is safe for the database.
+
+The image brings newer data source plugins too: Loki's 13.2.5 to 13.2.6 and
+Prometheus's 13.2.7 to 13.3.2. The API paths named in their code are on the
+data source filter's lists, but for Prometheus's `/api/v1/search/*`, which the
+plugin asks for only with `enableSearchApi` in the data source, off by default
+and not set here. A log query without a line limit in an SQL expression, an
+alert rule or an API call now returns the data source's `maxLines` (1000), not
+100.
+
 ## Upgrading the chart
+
+**94.4.2 to 96.9.5:** Prometheus Operator v0.96.0, Prometheus v3.17.0,
+kube-state-metrics v2.21.0, the grafana chart 15.5.4 (Grafana itself stays at
+the release's 13.3.4, "Grafana's version"); Alertmanager stays v0.35.1.
+Rendered with `helm template` and these values, both versions give the same
+objects but one, the ConfigMap `grafana-sidecar-reload`. The chart's
+`UPGRADE.md` (95.x and 96.x) and the release notes in between, as they apply
+here:
+
+- **CRDs.** The operator's CRDs move to v0.96, and Flux replaces them before
+  the upgrade as below. No field is removed.
+- **95.0.0: how the Grafana sidecars reload Grafana.** They get no
+  `REQ_USERNAME` and `REQ_PASSWORD` any more, which k8s-sidecar also sent with
+  the download of a ConfigMap's `*.url` key. After a change they run
+  `sidecar-reload.py` of the new ConfigMap, the one user of the admin password,
+  still in their environment (`GRAFANA_API_USERNAME`, `GRAFANA_API_PASSWORD`).
+  k8s-sidecar goes from 2.14.3 to 2.18.1. The script was run
+  in that image against Grafana 13.3.4 and reloaded dashboards and data
+  sources (24 December 2026, containers, not a cluster). It is a second Python
+  process for the moment of a reload: with this chart's and our dashboards,
+  all changed at once, the container's memory peaked at 113 MiB of its 128,
+  as the old image did when it started. `UPGRADE.md` asks to rotate the admin
+  password if others could create labelled ConfigMaps where the sidecars
+  look. Here they look in `mainbus-monitoring` only, where customers cannot,
+  and the customers' own sidecar never had the password: no rotation needed.
+- **96.0.0: Alertmanager's image is distroless.** It has `alertmanager` and
+  `amtool`, no shell and no `wget`: a `kubectl exec` into it can only run
+  `amtool`. `mainbus smoke` reads the alerts with it.
+- **The operator's ClusterRole** has the same rules, so the post-renderer's
+  indexes 4 and 5 ("Who reads Secrets") hold.
+- **Operator 0.96** writes a status on the configuration resources that a
+  Prometheus or an Alertmanager selects (`StatusForConfigurationResources`,
+  now on by default); the ClusterRole already allowed it. Here those are the
+  PrometheusRules: our Prometheus selects no ServiceMonitor, Alloy reads them.
+- **One new alert, `PrometheusOperatorResourceError`** (warning): the operator
+  reports a Prometheus or Alertmanager with a condition that is not `True`. No
+  alert is removed. Three have another expression: `KubeHpaMaxedOut` now also
+  asks that the autoscaler wants more than its maximum (`ScalingLimited`),
+  `KubeHpaReplicasMismatch` compares the wanted replicas with the bounds, and
+  `PrometheusRemoteStorageFailures` corrects its total. Only the summary of
+  `KubeNodePressure` changes.
+- **kube-state-metrics 2.21.** `kube_pod_init_container_resource_requests` and
+  `_limits` lose the label `node`, the webhook and admission policy metrics
+  lose `namespace`, and only `kube_serviceaccount_info` keeps `uid` among the
+  ServiceAccount metrics; no rule or dashboard here or in the chart uses them.
+  The custom resource metrics (databases, customer backups) are the same: both
+  versions, run with our configuration on sample objects of the six kinds,
+  gave the same series (24 December 2026).
+- **Prometheus 3.17.** Its changes concern OTLP, the experimental `info()`,
+  `__type__` relabeling and a load balancer label of service discovery, none
+  used here. 3.17.0 opened a data directory of 3.16.0, and 3.16.0 the same
+  directory after it, with all samples (24 December 2026, a few seconds of
+  data).
+- **Watch during the upgrade:** the pods of the operator, Prometheus,
+  Alertmanager, kube-state-metrics and Grafana roll once; then that the
+  dashboards are in Grafana and the new alert stays silent.
 
 **92.3.1 to 94.4.2:** Prometheus
 Operator v0.95.2, Prometheus v3.16.0, Alertmanager v0.35.1, Grafana 13.3.2

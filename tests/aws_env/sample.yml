@@ -109,7 +109,7 @@
         quiet: true
       vars:
         mainbus_env: >-
-          {{ sample_env | combine({'stage': item, 'code': {'ref': 'refs/tags/v0.2.0'},
+          {{ sample_env | combine({'stage': item, 'code': {'ref': 'refs/tags/' ~ sample_env.release},
                                    'metrics': {'retention': '14d'}, 'firewall': {'open_accepted': true}},
                                   recursive=true) }}
         mainbus_release_status: certified

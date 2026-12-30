@@ -745,9 +745,9 @@ fn fields(f: &Form, errors: &[FieldError], ov: &Overview, now: i64) -> (String, 
                     esc(&source_image(ov, a).describe())
                 ),
                 _ => " A deleted database's archive is restored with CloudNativePG's default PostgreSQL major \
-                      version, the one every database these pages create runs. An archive written by another \
-                      major version does not start with it: take the preview's YAML, add that version's imageName, \
-                      and apply it with kubectl."
+                      version: 19, and 18 before MainBus v0.2.1. An archive written by another major version \
+                      does not start with it: take the preview's YAML, add that version's imageName, and apply \
+                      it with kubectl."
                     .to_string(),
             };
             let fields = format!(

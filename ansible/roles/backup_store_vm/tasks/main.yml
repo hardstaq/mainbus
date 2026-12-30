@@ -31,9 +31,7 @@
       {{ backup_store_vm_others | join(', ') }} is a backup store too (the MAC
       {{ mainbus_backup_store_vm.mac }} or a store's metadata), and this role
       would define {{ backup_store_vm_name }} next to it with the same MAC and
-      address and an empty data disk. If it is the store before ADR-0037's
-      cut, rename it by hand first: the domain, its pool, its disks and their
-      names in its definition. This role changed nothing.
+      address and an empty data disk. This role changed nothing.
     quiet: true
 
 # A domain of the store's name that is not this environment's store (another

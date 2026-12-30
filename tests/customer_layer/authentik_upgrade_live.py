@@ -1,5 +1,5 @@
 """Proves in local Docker that MainBus moves from authentik 2026.8.7 to the image the
-release file pins (2026.11.0), with every blueprint of the
+release file pins (2026.11.1), with every blueprint of the
 repository, on a database upgraded from 2026.8.7 and on a fresh one. No cluster,
 no installation, no lab is touched.
 
@@ -18,8 +18,8 @@ removed at the end unless --keep; the users it makes exist only inside the
 scratch database, never in an installation; the secrets are scratch values and
 are never printed):
 
-  upgrade  2026.8.7 (the image of --from-ref's releases/v0.2.0.yaml, default
-           8d4f3b88, the release before this change) with that ref's fifteen
+  upgrade  2026.8.7 (the image of --from-ref's newest release file, default
+           8d4f3b88, before the move to 2026.11) with that ref's fifteen
            blueprints and its support Job script, applied on an empty database:
            a customer admin, three people for the Vaultwarden email claim (one
            with a password), the support Job's run. What is read there: the
@@ -118,9 +118,7 @@ def all_text(name, ref):
 
 
 def release_image(ref):
-    text = (ROOT / "releases/v0.2.0.yaml").read_text() if ref is None else \
-        sh("git", "-C", str(ROOT), "show", f"{ref}:releases/v0.2.0.yaml").stdout
-    return yaml.safe_load(text)["identity"]["authentik"]["image"]
+    return yaml.safe_load(g.newest_release.text(ref))["identity"]["authentik"]["image"]
 
 
 def stack(tag, image, pg, ref, base_url=True):
@@ -457,7 +455,7 @@ def upgrade(ref, pg, new_image):
     st.start_worker()
     st.wait_blueprints(after=swapped, changed=("MainBus - Vaultwarden",))
     status = st.ak_shell(g.BP_STATUS)
-    check(len(status) == 15 and all(v["status"] == "successful" for v in status.values()),
+    check(len(status) == len(st.names) and all(v["status"] == "successful" for v in status.values()),
           f"[upgraded] every one of the {len(status)} MainBus blueprints applies on 2026.11")
     new_map = st.ak_shell(mapping_code())
     check(new_map.get("value", {}).get("email_verified") is True
@@ -508,7 +506,7 @@ def fresh(ref, pg, image):
     st.wait_group("authentik Read-only")
     st.wait_group("authentik Agent-Users")
     status = st.ak_shell(g.BP_STATUS)
-    check(len(status) == 15 and all(v["status"] == "successful" for v in status.values()),
+    check(len(status) == len(st.names) and all(v["status"] == "successful" for v in status.values()),
           f"[fresh] every one of the {len(status)} MainBus blueprints applies")
     print("     people:", st.ak_shell(PEOPLE))
     check(settings(st)["base_url"] == BASE_URL, "[fresh] the base URL is seeded from AUTHENTIK_WEB__BASE_URL")

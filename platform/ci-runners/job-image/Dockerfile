@@ -33,7 +33,7 @@ FROM docker.io/library/node:24-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb0665
 FROM docker.io/library/php:8.4-cli-alpine3.24@sha256:d64c04fbee7a93c48226fe40380b5e121856d90739dadb7c74574f9995338700 AS gnutar
 # buildctl of the BuildKit the job pod runs as its sidecar (the release's
 # toolchain.buildkit, its rootless image): a static binary.
-FROM docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be AS buildkit
+FROM docker.io/moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585 AS buildkit
 
 FROM runner
 COPY --from=node /usr/local/bin/node /usr/local/bin/node

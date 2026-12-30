@@ -23,7 +23,7 @@
 [render]
 seconds = 100
 what = "every template rendered offline and validated, for the libvirt, the hcloud and the aws sample, the repository-wide checks of validate.py (docs prose, pins, registers, Secrets, Flux variables), the kustomize snapshots, an environment without the VM component, the Flux layouts' sources"
-paths = "ansible/ platform/ layouts/ examples/ releases/ rust/ pyproject.toml scripts/release.py scripts/mainbus_check.py scripts/flux_subst.py scripts/credentials.sh scripts/smoke.sh scripts/authentik_customer_rights.py Dockerfile .dockerignore .github/ Makefile LICENSE LICENSES/ NOTICE *.md tests/README.md bin/mainbus cli/src/run/vpn.rs cli/src/targets/ cli/src/commands.rs scripts/tools-bin.sh scripts/mainbus_locate.py scripts/dashboard-authentik-load.py scripts/dashboard-components.py scripts/dashboard-application-logs.py"
+paths = "ansible/ platform/ layouts/ examples/ releases/ rust/ pyproject.toml scripts/release.py scripts/mainbus_check.py scripts/flux_subst.py scripts/credentials.sh scripts/smoke.sh scripts/authentik_customer_rights.py Dockerfile .dockerignore .github/ LICENSE LICENSES/ NOTICE *.md tests/README.md bin/mainbus cli/src/run/vpn.rs cli/src/targets/ cli/src/commands.rs scripts/tools-bin.sh scripts/mainbus_locate.py scripts/dashboard-authentik-load.py scripts/dashboard-components.py scripts/dashboard-application-logs.py"
 run = [
   "rm -rf tests/render/out",
   "uv run ansible-playbook $TEST_INVENTORY tests/render/render.yml -e mainbus_ssh_public_key='ssh-ed25519 AAAATEST mainbus-test' -e mainbus_rke2_token=TESTTOKEN",
@@ -38,7 +38,7 @@ run = [
 
 [playbooks]
 seconds = 1
-what = "ansible-playbook --syntax-check of the playbooks make runs, and of the roles they include"
+what = "ansible-playbook --syntax-check of the playbooks mainbus runs, and of the roles they include"
 paths = "ansible/playbooks/ ansible/roles/"
 run = [
   "uv run ansible-playbook $TEST_INVENTORY --syntax-check ansible/playbooks/preflight.yml ansible/playbooks/up.yml ansible/playbooks/47-mainbus-image.yml ansible/playbooks/50-maintain.yml ansible/playbooks/stop.yml ansible/playbooks/start.yml ansible/playbooks/rebuild.yml ansible/playbooks/drill.yml ansible/playbooks/05-reserve.yml ansible/playbooks/07-node-image.yml ansible/playbooks/10-hcloud-nodes.yml ansible/playbooks/down.yml ansible/playbooks/logs-bucket.yml ansible/playbooks/05-aws-reserve.yml ansible/playbooks/07-aws-node-image.yml ansible/playbooks/10-aws-nodes.yml ansible/playbooks/16-aws-buckets.yml ansible/playbooks/aws-bootstrap.yml ansible/playbooks/aws-down.yml ansible/playbooks/aws-status.yml ansible/playbooks/aws-drift.yml ansible/playbooks/aws-failover.yml ansible/playbooks/aws-smoke.yml",
@@ -55,7 +55,7 @@ run = [
 [secrets]
 seconds = 1
 what = "mainbus secret-new, secret-edit and secret-set"
-paths = "scripts/secret.py Makefile scripts/tools-bin.sh bin/mainbus cli/"
+paths = "scripts/secret.py scripts/tools-bin.sh bin/mainbus cli/"
 run = [
   "uv run python tests/secrets/test_secrets.py",
 ]
@@ -63,7 +63,7 @@ run = [
 [hcloud_smoke]
 seconds = 35
 what = "mainbus hcloud-token-set, hcloud-smoke and hcloud-sweep on a stub Hetzner API and a stub ssh"
-paths = "scripts/hcloud-token.py ansible/roles/hcloud_smoke/ ansible/library/ ansible/playbooks/hcloud-smoke.yml bin/mainbus examples/.sops.yaml examples/environments/ Makefile tests/hcloud_stub/ scripts/tools-bin.sh cli/ tests/bin/under_test.py"
+paths = "scripts/hcloud-token.py ansible/roles/hcloud_smoke/ ansible/library/ ansible/playbooks/hcloud-smoke.yml bin/mainbus examples/.sops.yaml examples/environments/ tests/hcloud_stub/ scripts/tools-bin.sh cli/ tests/bin/under_test.py"
 run = [
   "uv run python tests/hcloud_smoke/test_hcloud_smoke.py",
 ]
@@ -117,6 +117,14 @@ what = "the two buckets on a stub Hetzner Object Storage that checks the signatu
 paths = "ansible/roles/object_store/ ansible/playbooks/16-object-store.yml ansible/playbooks/logs-bucket.yml platform/backup/object-lock/ examples/environments/hcloud-sample/ ansible/inventory/ scripts/tools-bin.sh tests/object_store/"
 run = [
   "uv run python tests/object_store/test_object_store.py",
+]
+
+[collections]
+seconds = 2
+what = "the Ansible collections: each pinned to a commit of its Git repository with every dependency named, the installed ones at those releases, and scripts/collections.sh on a stub uv"
+paths = "requirements.yml scripts/collections.sh bin/mainbus cli/src/targets/mod.rs .ansible-lint"
+run = [
+  "uv run python tests/collections/test_collections.py",
 ]
 
 [hcloud_stub]
@@ -226,16 +234,24 @@ run = [
 
 [cli_test]
 seconds = 2
-what = "how mainbus test picks its suites (--suite, --jobs, list), release-tag's full run, and that the Makefile, a stub, runs nothing whatever its command line"
-paths = "cli/src/targets/ cli/src/commands.rs tests/suites.toml Makefile"
+what = "how mainbus test picks its suites (--suite, --jobs, list), release-tag's full run"
+paths = "cli/src/targets/ cli/src/commands.rs tests/suites.toml"
 run = [
   "uv run python tests/cli_test/test_cli_test.py",
+]
+
+[pins]
+seconds = 3
+what = "mainbus pins on a copy of the tree: with every version and digest of the release file changed it writes them all, a second run changes nothing, --check changes nothing, a place or a pin that is gone is refused"
+paths = "scripts/ releases/ platform/ Dockerfile cli/src/targets/image.rs examples/environments/"
+run = [
+  "uv run python tests/pins/test_pins.py",
 ]
 
 [bin]
 seconds = 30
 what = "bin/mainbus and the CLI's run frame it starts (arguments, host lock, Lease, a SIGKILLed run's lock), mainbus test-full, mainbus backup and mainbus restore (lock, stage prod, the typed name and code, the preview's choice handed on, a refusal's exit 2, the dry run, the real scripts finding their lock held), scripts/rerun-cronjobs.sh, mainbus credentials and mainbus smoke on both providers, and mainbus image-check's choice of release, all on stubs"
-paths = "bin/mainbus scripts/mainbus_locate.py scripts/mainbus-backup.py scripts/mainbus-restore.py scripts/backup-restore.py scripts/flux_subst.py scripts/test-full.sh scripts/smoke.sh ansible/roles/vpn_operator_peer/files/api.sh scripts/credentials.sh scripts/rerun-cronjobs.sh platform/ .github/workflows/ci.yml Makefile ansible/inventory/group_vars/all.yml ansible/roles/env_teardown/tasks/main.yml scripts/image-check.sh scripts/tools-bin.sh cli/ tests/bin/under_test.py"
+paths = "bin/mainbus scripts/mainbus_locate.py scripts/mainbus-backup.py scripts/mainbus-restore.py scripts/backup-restore.py scripts/flux_subst.py scripts/test-full.sh scripts/smoke.sh ansible/roles/vpn_operator_peer/files/api.sh scripts/credentials.sh scripts/rerun-cronjobs.sh platform/ .github/workflows/ci.yml ansible/inventory/group_vars/all.yml ansible/roles/env_teardown/tasks/main.yml scripts/image-check.sh scripts/tools-bin.sh cli/ tests/bin/under_test.py"
 run = [
   "uv run python tests/bin/test_mainbus.py",
   "uv run python tests/bin/test_full_cycle.py",
@@ -268,7 +284,7 @@ run = [
 [alerts]
 seconds = 9
 what = "the alert catalog, promtool rule tests, both alert receivers (webhook and Discord) as Flux builds them, Cloudflare's ranges check offline, authentik's invariant alert, every runbook URL at the anchor mdBook makes for the alert on the docs site's alerts page"
-paths = "platform/monitoring-alerts/ platform/monitoring-metrics/ scripts/cloudflare_ips.py tests/render/flux_build.py platform/authentik/blueprints/authentik-alerts.yaml platform/authentik/blueprints/claims.yaml releases/v0.2.0.yaml ansible/inventory/group_vars/hypervisor/generated_secrets.yml examples/environments/ examples/clusters/ layouts/base/ scripts/tools-bin.sh scripts/mainbus_docs.py"
+paths = "platform/monitoring-alerts/ platform/monitoring-metrics/ scripts/cloudflare_ips.py tests/render/flux_build.py platform/authentik/blueprints/authentik-alerts.yaml platform/authentik/blueprints/claims.yaml releases/ ansible/inventory/group_vars/hypervisor/generated_secrets.yml examples/environments/ examples/clusters/ layouts/base/ scripts/tools-bin.sh scripts/mainbus_docs.py"
 run = [
   "uv run python tests/alerts/test_alerts.py",
   "uv run python tests/alerts/test_cloudflare_ips.py",
@@ -278,7 +294,7 @@ run = [
 [collector]
 seconds = 13
 what = "credentials in logs: the collector's redaction rules (loki.process redact) run on the pinned Alloy against fake lines, every line kept and only the value replaced, the journal included, a refused expression, a mutation caught; the certificate expiry probes (RKE2's ports, every Ingress host by its TLS name) run on the pinned Alloy against TLS servers of the test"
-paths = "platform/monitoring-collector/ platform/monitoring-alerts/rules.yaml tests/collector/ releases/v0.2.0.yaml scripts/tools-bin.sh"
+paths = "platform/monitoring-collector/ platform/monitoring-alerts/rules.yaml tests/collector/ releases/ scripts/tools-bin.sh"
 run = [
   "uv run python tests/collector/test_redaction.py",
   "uv run python tests/collector/test_certificates.py",
@@ -508,8 +524,8 @@ run = [
 
 [rust]
 seconds = 1
-what = "cargo test of rust/ (built already; a first build takes minutes) and of the CLI, with its drift test: every command the docs show exists, the Makefile is a stub"
-paths = "rust/ cli/ Makefile bin/mainbus README.md CONTRIBUTING.md examples/README.md layouts/README.md tests/README.md platform/"
+what = "cargo test of rust/ (built already; a first build takes minutes) and of the CLI, with its drift test: every command the docs show exists"
+paths = "rust/ cli/ bin/mainbus README.md CONTRIBUTING.md examples/README.md layouts/README.md tests/README.md platform/"
 run = [
   "\"$MAINBUS\" rust-test",
 ]
@@ -570,7 +586,7 @@ run = [
 [fresh_clone]
 seconds = 235
 what = "a new workstation: fresh clones of the code (never an untracked file) and an environment repository, a clean HOME and environment, offline; mainbus deps, tools, repo add, check, secrets-init, tier 1 restored, the token ceremony, reserve, node-image and mainbus up on the stubs to the first SSH to a node, ssh -G against a hostile ssh_config, and on libvirt preflight.yml run directly (not bin/mainbus), each missing manual input refused with its fix"
-paths = "bin/mainbus cli/ Makefile .python-version pyproject.toml uv.lock requirements.yml scripts/ ansible/ examples/ releases/ layouts/ platform/ tests/hcloud_stub/ tests/hcloud_image/stub-ssh tests/hcloud_nodes/stub_ssh.py tests/render/"
+paths = "bin/mainbus cli/ .python-version pyproject.toml uv.lock requirements.yml scripts/ ansible/ examples/ releases/ layouts/ platform/ tests/hcloud_stub/ tests/hcloud_image/stub-ssh tests/hcloud_nodes/stub_ssh.py tests/render/"
 run = [
   "uv run python tests/fresh_clone/test_fresh_clone.py",
 ]

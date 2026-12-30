@@ -115,7 +115,7 @@ def main():
         print(f"Host key verification failed for {host}.", file=sys.stderr)
         return 255
     if command == MARKER:
-        print("mainbus v0.2.0 combustion done")
+        print("mainbus v0.1.0 combustion done")
         return 0
     if command == "bash -s":
         fs_file = ssh_dir / "filesystems.json"

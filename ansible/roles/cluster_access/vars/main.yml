@@ -50,6 +50,8 @@ cluster_access_dropin_dir: /etc/rancher/rke2/config.yaml.d
 cluster_access_dropin: "{{ cluster_access_dropin_dir }}/50-cluster-access.yaml"
 # SELinux type the API server (rke2_service_t) may read and watch.
 cluster_access_selinux_type: container_var_lib_t
+# Has every start of RKE2 set that type again (tasks/selinux.yml).
+cluster_access_unit_dropin_dir: /etc/systemd/system/rke2-server.service.d
 
 # The node's own answer for the platform names (ADR-0026): group_vars
 # mainbus_node_hosts_block, which says why.

@@ -2,8 +2,7 @@
 //! every `mainbus <command>` the
 //! docs show in code (a `code span` or a fenced block) is a command of the
 //! CLI, and every --flag it is shown with is one of that command's flags.
-//! The Makefile is only a stub that says MainBus has no make targets and runs nothing; the
-//! verbs of the frame are its commands. Part of mainbus test (rust-test).
+//! The verbs of the frame are its commands. Part of mainbus test (rust-test).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -107,7 +106,9 @@ fn invocations(code: &str) -> Vec<(String, Vec<String>)> {
         let Some(cmd) = words.get(i + 1) else { continue };
         let cmd = cmd.trim_end_matches([',', '.', ';', ')', ':', '"', '\'']);
         let cmd = cmd.strip_suffix("'s").unwrap_or(cmd);
-        if cmd.is_empty() || !cmd.chars().next().unwrap().is_ascii_lowercase() || cmd.contains('=') {
+        // An option of mainbus itself (`mainbus --version`) stands as the command.
+        let option = cmd.starts_with("--") && cmd.len() > 2;
+        if !option && !cmd.starts_with(|c: char| c.is_ascii_lowercase()) || cmd.contains('=') {
             continue;
         }
         let args: Vec<String> = words[i + 2..]
@@ -136,6 +137,12 @@ fn every_documented_command_exists_with_its_flags() {
             for (cmd, args) in invocations(&piece) {
                 // `mainbus run <verb>` is the frame's own entry, a verb of
                 // it there; conf takes its own arguments.
+                if cmd.starts_with("--") {
+                    if !["--env", "--dry-run", "--help", "--version"].contains(&cmd.as_str()) {
+                        wrong.push(format!("{shown}: mainbus has no option {cmd}"));
+                    }
+                    continue;
+                }
                 let Some(c) = commands::find(&cmd) else {
                     if cmd != "run" && !frame.contains(cmd.as_str()) {
                         wrong.push(format!("{shown}: `mainbus {cmd}` is no command of the CLI"));
@@ -198,21 +205,6 @@ fn every_documented_command_exists_with_its_flags() {
 }
 
 #[test]
-fn the_makefile_is_a_stub_that_runs_nothing() {
-    let text = read("Makefile");
-    let rules: Vec<&str> =
-        text.lines().filter(|l| !l.starts_with('#') && !l.starts_with('\t') && l.contains(':')).collect();
-    assert!(text.contains("MainBus has no make targets"), "the Makefile says MainBus has no make targets");
-    assert!(!text.contains("$(MAINBUS)") && !text.contains("bin/mainbus' "), "the Makefile runs nothing: {rules:?}");
-    for l in text.lines().filter(|l| l.starts_with('\t')) {
-        assert!(
-            l.trim_start().starts_with("@echo ") || l.trim() == "@exit 2",
-            "a recipe line that does more than say so: {l}"
-        );
-    }
-}
-
-#[test]
 fn the_frame_s_verbs_are_its_commands() {
     let frame: BTreeSet<&str> = COMMANDS.iter().filter(|c| c.runs == Runs::Frame).map(|c| c.name).collect();
     let verbs: BTreeSet<&str> = run::CHANGING.iter().chain(run::READING).copied().collect();
@@ -259,6 +251,7 @@ fn the_scan_finds_what_it_must() {
             ("test".to_string(), vec!["--suite".to_string(), "render".to_string()])
         ]
     );
+    assert_eq!(invocations("(mainbus --version)."), [("--version".to_string(), vec![])]);
     assert_eq!(
         code("a `mainbus up\n-e x` b\n```sh\nmainbus down -e x  # c\n```\n"),
         ["mainbus down -e x ", "mainbus up -e x"]

@@ -86,9 +86,7 @@ CRT="$SECRETS/mainbus-ca.crt"
 KEY="$SECRETS/mainbus-ca.key.age"
 RENEW_DAYS="${MAINBUS_CA_RENEW_DAYS:-90}"
 DOMAIN="${MAINBUS_DOMAIN:-}"
-# Marks a root made here; env_secrets' records check tells it from the copy
-# of the old in-cluster CA that `mainbus trust-ca` used to write to the same
-# file (ADR-0030, "Migration").
+# Marks a root made here: check_root refuses any other certificate.
 ROOT_OU="Root CA outside the cluster"
 
 die() { echo "mainbus-ca: $*" >&2; exit 1; }

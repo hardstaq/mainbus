@@ -51,7 +51,7 @@ spec:
           # git.forgejo.image): bash and curl, no extra image to pin.
           # mainbus test checks it.
           # yamllint disable-line rule:line-length
-          image: code.forgejo.org/forgejo/forgejo:15.0.12-rootless@sha256:b670d7724274e1d5c7801b76017b7267e6e5432aa4fe8bed49f781d09476b9dd
+          image: code.forgejo.org/forgejo/forgejo:15.0.15-rootless@sha256:976f532ed1953db0464b45f7efacaf5a28da77b57cd2ce56fb5c00a4bc2d8507
           command: [bash, /etc/support/script/bootstrap.sh]
           env:
             # The chart's HTTP Service in this namespace, without TLS:

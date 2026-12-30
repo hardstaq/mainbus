@@ -1,7 +1,7 @@
 ---
 # The cluster UI (ADR-0017): Headlamp, in the cluster, signed in through authentik
-# over OIDC. Keys are those of the headlamp chart 0.46.0 (Headlamp 0.46.0),
-# checked with helm template; flags against Headlamp 0.46.0's backend
+# over OIDC. Keys are those of the headlamp chart 0.47.0 (Headlamp 0.47.0),
+# checked with helm template; flags against Headlamp 0.47.0's backend
 # (backend/pkg/config/config.go).
 #
 # Headlamp holds no rights of its own: it sends the signed-in user's ID token
@@ -23,7 +23,7 @@ spec:
     spec:
       chart: headlamp
       # Must match releases/<version>.yaml (cluster_ui.headlamp).
-      version: 0.46.0
+      version: 0.47.0
       sourceRef:
         kind: HelmRepository
         name: headlamp
@@ -37,13 +37,14 @@ spec:
     fullnameOverride: headlamp
 
     # >>> Two replicas (ADR-0032, https://docs.hardstaq.com/mainbus/replication.html) >>>
-    # Stateless once signed in (the token is a cookie), but the pending OIDC
-    # login (state and PKCE verifier) is an in-memory map in each pod,
-    # filled by /oidc and read by /oidc-callback: the callback must reach the
-    # pod that started the login. Traefik's sticky cookie on the Service
-    # (service.annotations below) pins a browser to one pod. A PDB keeps one
-    # up; spreading one per node, of the same revision, cordoned and failed
-    # nodes left out (as authentik's, platform/authentik/helmrelease.yaml).
+    # The ID token is a cookie any pod accepts, but the refresh token that
+    # renews it is only in the memory of the pod that handled the sign-in, and
+    # so is the pending OIDC login (state and PKCE verifier), filled by /oidc
+    # and read by /oidc-callback: the callback must reach the pod that started
+    # the login. Traefik's sticky cookie on the Service (service.annotations
+    # below) pins a browser to one pod. A PDB keeps one up; spreading one per
+    # node, of the same revision, cordoned and failed nodes left out (as
+    # authentik's, platform/authentik/helmrelease.yaml).
     replicaCount: 2
     podDisruptionBudget:
       enabled: true
@@ -74,25 +75,26 @@ spec:
     # changes the pod template and restarts the pods (mainbus test checks the
     # value and prints the one it expects).
     podAnnotations:
-      checksum/branding: 4ffa6ff42d515aa36373b578739b694ca73b1070ac6e2694b6a08416c473ed3c
+      checksum/branding: ec5ef85fafbe6d04f797d8d2439171547d11464a8c005edf2d1eb1181fa22667
 
-    # Headlamp 0.46.0, the chart's appVersion, pinned by digest as well
+    # Headlamp 0.47.0, the chart's appVersion, pinned by digest as well
     # (multi-arch index). The chart writes registry/repository:tag, so the
     # digest rides on the tag. Must match releases/<version>.yaml
     # (cluster_ui.headlamp.image).
     image:
       registry: ghcr.io
       repository: headlamp-k8s/headlamp
-      tag: v0.46.0@sha256:8a0ef97527544baa2b35825940ddf4db6e2d09c30cd5aa31fd269ff604cc8b75
+      tag: v0.47.0@sha256:184b32c5df4ee137cd250dc9a8a70749bc4849b772f2842a56f44480500c43da
 
     # >>> No rights of its own >>>
-    # The chart's default binds its service account to cluster-admin
-    # (clusterRoleBinding.create: true, clusterRoleName: cluster-admin). Off:
-    # the service account exists, bound to nothing. Its token stays mounted
+    # The chart up to 0.46 bound its service account to cluster-admin by
+    # default, and from 0.47 keeps a binding it finds
+    # (clusterRoleBinding.create: null). Off explicitly: the service account
+    # exists, bound to nothing. Its token stays mounted
     # because Headlamp's in-cluster mode reads the API address and CA through
     # client-go's InClusterConfig, which requires the token file; Headlamp
     # never sends it (the in-cluster context has no credentials unless
-    # unsafeUseServiceAccountToken is set, kubeconfig.go in 0.46.0).
+    # unsafeUseServiceAccountToken is set, kubeconfig.go in 0.47.0).
     serviceAccount:
       create: true
     clusterRoleBinding:
@@ -267,7 +269,8 @@ spec:
         readOnly: true
 
     # Hardened: the image's user (100:101), nothing else. With a read-only
-    # root file system the chart adds an emptyDir at /tmp.
+    # root file system the chart adds an emptyDir at /tmp, and points
+    # Headlamp's configuration, cache and data directories there.
     podSecurityContext:
       seccompProfile:
         type: RuntimeDefault

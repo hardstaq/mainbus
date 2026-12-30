@@ -60,7 +60,7 @@ entries:
         - matching_mode: strict
           url: https://${headlamp_host}/oidc-callback
           redirect_uri_type: authorization
-        # Where Headlamp 0.46 returns after signing out at authentik (RP-initiated
+        # Where Headlamp 0.47 returns after signing out at authentik (RP-initiated
         # logout): /encoded-clusters/<base64url of the in-cluster context
         # name, the environment's>/login under the callback's origin.
         - matching_mode: strict

@@ -24,7 +24,7 @@
     return React.createElement('img', { src: src, alt: 'MainBus', height: 32 });
   });
 
-  // Headlamp 0.46.0's web build sets the tab title itself on every page,
+  // Headlamp 0.47.0's web build sets the tab title itself on every page,
   // "<cluster> - <page> - Headlamp", the product name being a constant of the
   // bundle: the flag -app-name=MainBus names only the first paint. So the
   // trailing product name is replaced here, whenever the title changes. The

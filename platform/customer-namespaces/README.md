@@ -596,7 +596,7 @@ too, and an egress policy that allows `kube-system` or a platform namespace
 does not open the platform.
 
 **How Calico runs it.** Canal's policy engine is Calico's Felix (v3.33.1 in
-rke2-canal 3.33.108-build20261130, RKE2 v1.36.7). Calico Open Source has
+rke2-canal 3.33.112-build20261209, RKE2 v1.36.8). Calico Open Source has
 policy tiers since 3.28: `kube-admin` (order 1000, default action Pass),
 `default` (order 1,000,000, Deny: Kubernetes NetworkPolicies) and
 `kube-baseline` (order 10,000,000, Pass). A ClusterNetworkPolicy of tier
@@ -982,7 +982,7 @@ default store (`pkg/provider/kubernetes/ingress/kubernetes.go`,
 `getCertificates`), and for a TLS connection it serves the stored
 certificate whose names match the SNI, trying them in reverse order of
 their sorted, comma-joined names (`pkg/tls/certificate_store.go`,
-`GetBestCertificate` and `appendCertificate`; Traefik v3.7). The Ingress's
+`GetBestCertificate` and `appendCertificate`; Traefik v3.8). The Ingress's
 `tls.hosts` play no part. So a customer
 Secret holding a certificate for `auth.<domain>,zz.<domain>` sorts before
 the platform's `auth.<domain>` and is served for authentik's name, on both
@@ -1339,7 +1339,7 @@ plan's ceiling (4); ask the operator.`
   Cloud plugin's CRDs (from the
   pinned charts, checked against `chart_digest`; no operator or plugin
   runs) and the VolumeSnapshot CRDs of external-snapshotter v8.7.0, which
-  RKE2 v1.36.7 installs (vendored in
+  RKE2 v1.36.8 installs (vendored in
   `tests/customer_layer/fixtures/volumesnapshot-crds.yaml`, each part
   checked against its sha256; no snapshot-controller runs); the
   customer's examples admitted as a customer admin; what the

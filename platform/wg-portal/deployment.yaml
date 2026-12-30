@@ -23,7 +23,7 @@ metadata:
     app.kubernetes.io/name: wg-portal
     app.kubernetes.io/part-of: vpn
 spec:
-  # One instance, because wg-portal v2.3.1 cannot run two: a change to a
+  # One instance, because wg-portal v2.4.0 cannot run two: a change to a
   # peer reaches only the kernel of the process that served it (and a
   # starting process writes every peer row back from its own snapshot), so
   # with two live pods a peer disabled through one would keep a working
@@ -111,7 +111,7 @@ spec:
         # database is not there at start. The same image; bash's /dev/tcp.
         - name: wait-for-database
           # yamllint disable-line rule:line-length
-          image: ghcr.io/h44z/wg-portal:v2.3.1@sha256:6f9d929c326caba36a3b483c410cb8c3fb633a6bb32499e816829ac0596fc274
+          image: ghcr.io/h44z/wg-portal:v2.4.0@sha256:b5f636d4eb8c4fb5e5d37f53ac5d582fdc8cb100fa714758b16062a7b1708f5a
           command:
             - bash
             - -c
@@ -158,7 +158,7 @@ spec:
         #   Other ports of the pod are as before.
         - name: firewall
           # yamllint disable-line rule:line-length
-          image: ghcr.io/h44z/wg-portal:v2.3.1@sha256:6f9d929c326caba36a3b483c410cb8c3fb633a6bb32499e816829ac0596fc274
+          image: ghcr.io/h44z/wg-portal:v2.4.0@sha256:b5f636d4eb8c4fb5e5d37f53ac5d582fdc8cb100fa714758b16062a7b1708f5a
           command:
             - bash
             - -euo
@@ -190,10 +190,10 @@ spec:
               memory: ${sizing_wg_portal_firewall_limits_memory:=32Mi}
       containers:
         - name: wg-portal
-          # wg-portal v2.3.1, multi-arch index pinned by digest. Must match
+          # wg-portal v2.4.0, multi-arch index pinned by digest. Must match
           # releases/<version>.yaml (vpn.wg_portal.image); mainbus test checks it.
           # yamllint disable-line rule:line-length
-          image: ghcr.io/h44z/wg-portal:v2.3.1@sha256:6f9d929c326caba36a3b483c410cb8c3fb633a6bb32499e816829ac0596fc274
+          image: ghcr.io/h44z/wg-portal:v2.4.0@sha256:b5f636d4eb8c4fb5e5d37f53ac5d582fdc8cb100fa714758b16062a7b1708f5a
           ports:
             - name: http
               containerPort: 8888

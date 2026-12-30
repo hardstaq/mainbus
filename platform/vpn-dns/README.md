@@ -7,7 +7,7 @@ RKE2's chart.
 
 | | |
 |---|---|
-| Image | RKE2's own CoreDNS, `rancher/hardened-coredns` (releases/v0.2.0.yaml, `networking.vpn_dns`, by digest; `mainbus test` holds its tag to `networking.coredns`): no new image |
+| Image | RKE2's own CoreDNS, `rancher/hardened-coredns` (the release file, `networking.vpn_dns`, by digest; `mainbus test` holds its tag to `networking.coredns`): no new image |
 | Deployed as | plain manifests here: Namespace, Deployment, PDB, Service, NetworkPolicy, ConfigMap from `Corefile`; the ServiceMonitor in `monitoring/` |
 | Namespace | `mainbus-vpn-dns`, Pod Security `restricted` enforced. Not `mainbus-vpn`: Pod Security is per namespace, and wg-portal needs `NET_ADMIN`, root and an unsafe sysctl |
 | Address | `${vpn_dns_ip}`: offset 53 of the service range (`mainbus_service_ip_offsets.vpn_dns` in group_vars; 10.43.0.53 on the default range), inside the AllowedIPs every peer routes |
@@ -66,7 +66,7 @@ reaches:
   peer loads the cluster DNS until it is moved.
 
 To move them, when convenient: in wg-portal as an admin, the interface
-`wg0`, button "Apply Peer Defaults" (wg-portal v2.3.1's own action,
+`wg0`, button "Apply Peer Defaults" (wg-portal v2.4.0's own action,
 `ApplyPeerDefaults`: it rewrites every overridable field of every peer of
 the interface from its defaults, which `mainbus up` keeps to the role's
 values; wg-portal creates peers with those fields overridable), then each

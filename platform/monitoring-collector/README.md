@@ -8,7 +8,7 @@ are in its `loki.process "redact"`.
 
 | | |
 |---|---|
-| What | Alloy v1.22.0 (the release file's `monitoring.alloy`), chart `alloy` 1.16.0, one pod per node |
+| What | Alloy v1.22.1 (the release file's `monitoring.alloy`), chart `alloy` 1.16.1, one pod per node |
 | Where | `DaemonSet/alloy` in `mainbus-monitoring`; the configuration is the ConfigMap `alloy-config`, generated from `config.alloy` by `kustomization.yaml`, and Alloy's config reloader picks a change up without a restart |
 | Pod logs | `loki.source.file` reads the node's `/var/log/pods`, `loki.process "pod_logs"` parses the CRI format and moves the pod name into structured metadata |
 | The journal | `loki.source.journal` reads `/var/log/journal` (rke2-server, containerd, the kernel, sshd) with the labels `job="node/journal"`, `node`, `unit` and `level` |
@@ -288,7 +288,7 @@ The collector protects Loki only. What it cannot do:
    what looks the same (a commit's 40 or 64 hexadecimal SHA, an LFS object's
    id, an avatar's hash, a package blob), and an operator needs those.
    Forgejo's registry upload UUIDs and Vaultwarden's attachment ids stay.
-7. **Very long lines.** On the pinned Alloy (v1.22.0) `stage.cri` joins all the
+7. **Very long lines.** On the pinned Alloy (v1.22.1) `stage.cri` joins all the
    partial lines of one line into one before the redaction, however many: the
    suite joins 131 of 16 KiB (2.1 MB) and redacts a token across the 100th
    boundary, a token across a P and an F partial, and one at the end of a 65 KB

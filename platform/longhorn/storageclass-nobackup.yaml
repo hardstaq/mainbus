@@ -4,7 +4,7 @@
 # which Barman archives, CDI's scratch space) and for customers who opt out.
 # The parameters of the chart's default class longhorn as Longhorn 1.12.1's
 # chart renders it with helmrelease.yaml's values (helm template; 1.12.2's
-# renders the same), without its
+# and 1.13.1's render the same), without its
 # recurringJobSelector and numberOfReplicas: a volume of this class joins
 # no recurring job group, so neither backup job ever backs it up.
 #

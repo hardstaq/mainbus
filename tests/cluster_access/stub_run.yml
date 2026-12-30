@@ -4,7 +4,8 @@
 # a node:
 # - first_start.yml (called by rke2_server before RKE2's first start) writes
 #   the directory, an authentication configuration without authenticators
-#   and the drop-in, and labels the directory for the API server;
+#   and the drop-in, labels the directory for the API server, and has every
+#   start of RKE2 label it again (an OS update can relabel the node);
 # - a second first_start.yml never overwrites a configuration that is there
 #   (on a running server it is the real one), and changes nothing;
 # - the drop-in it wrote is the one cluster_access writes, unchanged, so
@@ -23,11 +24,13 @@
     role_vars: &role_vars
       cluster_access_host_dir: "{{ stub_dir }}/cluster-access"
       cluster_access_dropin_dir: "{{ stub_dir }}/config.yaml.d"
+      cluster_access_unit_dropin_dir: "{{ stub_dir }}/rke2-server.service.d"
       cluster_access_apply_poll_delay: 1
       cluster_access_apply_timeout_first: 2
       cluster_access_apply_timeout: 1
     config: "{{ stub_dir }}/cluster-access/authentication-config.yaml"
     dropin: "{{ stub_dir }}/config.yaml.d/50-cluster-access.yaml"
+    label_dropin: "{{ stub_dir }}/rke2-server.service.d/60-mainbus-cluster-access.conf"
     metric: apiserver_authentication_config_controller_last_config_info
     # The node's kubectl (inventory group_vars), here the stub.
     mainbus_rke2_kubectl: "{{ stub_dir }}/kubectl"
@@ -52,6 +55,7 @@
 
     # stat -c '%C' <paths>: one context per path, from the file selinux.
     # chcon: records the call and relabels (writes the new type there).
+    # systemctl: records the call.
     # kubectl: prints the file metrics, whatever it is asked.
     - name: Install the stub commands
       ansible.builtin.copy:
@@ -69,6 +73,9 @@
             #!/bin/sh
             echo "chcon $*" >> "{{ calls }}"
             echo "system_u:object_r:$3:s0" > "{{ stub_dir }}/selinux"
+          systemctl: |
+            #!/bin/sh
+            echo "systemctl $*" >> "{{ calls }}"
           kubectl: |
             #!/bin/sh
             cat "{{ stub_dir }}/metrics"
@@ -112,7 +119,10 @@
           - (lookup('ansible.builtin.file', dropin) | from_yaml)['kube-apiserver-extra-mount+']
             == [stub_dir ~ '/cluster-access:/etc/mainbus/cluster-access:ro']
           - (calls_first.content | b64decode).splitlines()
-            == ['chcon -R -t container_var_lib_t ' ~ stub_dir ~ '/cluster-access']
+            == ['chcon -R -t container_var_lib_t ' ~ stub_dir ~ '/cluster-access', 'systemctl daemon-reload']
+          - >-
+            ('ExecStartPre=-+/usr/bin/chcon -R -t container_var_lib_t ' ~ stub_dir ~ '/cluster-access')
+            in lookup('ansible.builtin.file', label_dropin).splitlines()
         fail_msg: "{{ first.results | map(attribute='stat') | list }} {{ calls_first.content | b64decode }}"
         quiet: true
 
@@ -223,6 +233,7 @@
         mainbus_provider: "{{ provider }}"  # noqa: var-naming[no-role-prefix]
         cluster_access_host_dir: "{{ stub_dir }}/{{ provider }}/cluster-access"
         cluster_access_dropin_dir: "{{ stub_dir }}/{{ provider }}/config.yaml.d"
+        cluster_access_unit_dropin_dir: "{{ stub_dir }}/{{ provider }}/rke2-server.service.d"
       loop: [hcloud, aws]
       loop_control:
         loop_var: provider

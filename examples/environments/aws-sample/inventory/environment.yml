@@ -14,7 +14,7 @@
 all:
   vars:
     mainbus_env:
-      release: v0.2.0
+      release: v0.2.1
       stage: lab
 
       operator:

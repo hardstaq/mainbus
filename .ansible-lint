@@ -1,5 +1,9 @@
 ---
 profile: production
+# It would install requirements.yml itself, dependencies resolved at
+# galaxy.ansible.com. mainbus lint has them in .collections already
+# (scripts/collections.sh).
+offline: true
 exclude_paths:
   - .venv/
   - .collections/

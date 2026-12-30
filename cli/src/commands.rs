@@ -138,7 +138,7 @@ pub struct Command {
     pub env: Env,
     pub flags: &'static [Flag],
     pub help: &'static str,
-    /// A step of other commands (deps-lint, rust-ready...): not in --help,
+    /// A step of other commands (deps-lint, rust-lint...): not in --help,
     /// still a command of its own.
     pub hidden: bool,
 }
@@ -428,6 +428,12 @@ pub const COMMANDS: &[Command] = &[
         ],
         "the same image as an OCI layout tar",
     ),
+    cli(
+        "pins",
+        NoEnv,
+        &[flag("check", "CHECK", Kind::Yes, "name the places that differ, change nothing")],
+        "write the newest release file's versions where Flux, Ansible and the builds read them",
+    ),
     cli("image-check", NoEnv, &[], "build the image and check its digest is the release file's"),
     cli(
         "release-tag",
@@ -440,11 +446,8 @@ pub const COMMANDS: &[Command] = &[
     ),
     // The steps other commands run first: no help line of their own.
     step("deps-lint", NoEnv, "uv sync --inexact and the pinned collections, before lint and test"),
-    step("rust-ready", NoEnv, "the pinned Rust is there"),
     step("rust-lint", NoEnv, "cargo fmt --check and clippy of rust/ and cli/"),
     step("rust-test", NoEnv, "cargo test of rust/ and cli/"),
-    step("secrets-ready", Required, "the pinned sops, the age key and the recipient are there"),
-    step("image-builder", NoEnv, "the pinned BuildKit builder, set up under the image builder lock"),
     // The verbs of the frame and the resolver: their arguments as they are.
     verb("env", "print the KUBECONFIG and PATH export lines"),
     verb("use", "this shell's environment for the read verbs: eval \"$(mainbus use <env>)\""),

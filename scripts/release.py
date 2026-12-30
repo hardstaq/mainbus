@@ -232,7 +232,7 @@ def preflight(version, force_branch):
     branch = git("symbolic-ref", "--short", "--quiet", "HEAD", check=False).stdout.strip()
     if branch != "master" and not force_branch:
         where = f"on {branch}" if branch else "detached"
-        raise Refused(f"HEAD is {where}, not on master (FORCE_BRANCH=yes to tag it anyway)")
+        raise Refused(f"HEAD is {where}, not on master (--force-branch tags it anyway)")
     check_release_file(version, None)
     check_changelog(version, None)
     errors = order_errors(version, tags())

@@ -200,6 +200,12 @@ for _ in range(500):
     time.sleep(0.01)
 
 
+# The waits, scaled down. A Snapshot's 300 s become 3 s: each poll starts a
+# process, and at 0.3 s a loaded machine ran out of time (CI, 24 December
+# 2026). The cases that must run out of time wait less.
+RUNS_OUT = {"MAINBUS_WAIT_SCALE": "0.001"}
+
+
 def run(*args, volumes=VOLUMES, pvcs=PVCS, backups=None, pgbackups=PGBACKUPS, env=None, **state):
     """The script against a fresh fake; returns (rc, stdout, stderr, log, state)."""
     st = {"volumes": volumes, "pvcs": pvcs, "pgbackups": pgbackups, "snapshots": {}, "backups": dict(backups or {}),
@@ -210,7 +216,7 @@ def run(*args, volumes=VOLUMES, pvcs=PVCS, backups=None, pgbackups=PGBACKUPS, en
     e = {k: v for k, v in os.environ.items() if not k.startswith("MAINBUS_") and k != "KUBECONFIG"}
     e.update(MAINBUS_KUBECTL=str(KUBECTL), KUBECONFIG=str(KUBECONFIG), MAINBUS_LOCK_ENV=LOCK_ENV_NAME,
              MAINBUS_LOCK_PID=str(HOLDER.pid), MAINBUS_LOCK_DIR=str(LOCK_DIR),
-             MAINBUS_WAIT_SCALE="0.001", FAKE_STATE=str(TMP / "state.json"), FAKE_LOG=str(TMP / "log.jsonl"))
+             MAINBUS_WAIT_SCALE="0.01", FAKE_STATE=str(TMP / "state.json"), FAKE_LOG=str(TMP / "log.jsonl"))
     for k, v in (env or {}).items():
         if v is None:
             e.pop(k, None)
@@ -328,7 +334,7 @@ try:
     # <<< 4 <<<
 
     # >>> 5. the WAL: never archived, no primary, a failed or odd switch, odd archived names >>>
-    rc, out, err, log, st = run(wal_after=-1)
+    rc, out, err, log, st = run(wal_after=-1, env=RUNS_OUT)
     check(rc == 1 and f"WAL {SEG} NOT archived" in out and "failed_count 3, last_failed_wal 000000010000000000000005"
           in out and "the WAL" in last(out), f"a WAL never archived exits 1 and shows the archiver's failures ({rc})")
     for what, kw, words in (("no current primary", {"primary": None}, "no current primary"),
@@ -449,7 +455,7 @@ try:
     check(rc == 0 and all(len(n) <= 63 for n in lnames) and any(n.startswith("before-") and longname[:20] in n
                                                                   and re.search(r"-[0-9a-f]{8}$", n) for n in lnames),
           f"a long volume name is cut to 63 characters with a hash ({lnames})")
-    rc, out, err, log, st = run(never_ready=["pvc-acme"])
+    rc, out, err, log, st = run(never_ready=["pvc-acme"], env=RUNS_OUT)
     check(rc == 1 and row(out, "c-acme/data")[2:5] == ["snapshot", "not", "ready"]
           and not any(o["kind"] == "Backup" and o["metadata"]["labels"]["backup-volume"] == "pvc-acme"
                       for o in applies(log)), f"a Snapshot never ready: no Backup of it, exit 1 ({rc})")

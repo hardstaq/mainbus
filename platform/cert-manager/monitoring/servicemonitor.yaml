@@ -5,7 +5,7 @@
 # Those carry the Certificate's own namespace label, so honorLabels keeps it
 # instead of renaming it exported_namespace under the target's
 # (cert-manager). No NetworkPolicy selects cert-manager's pods (chart
-# v1.21.3 renders none), so Alloy reaches them from the nodes' host network.
+# v1.21.4 renders none), so Alloy reaches them from the nodes' host network.
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:

@@ -17,11 +17,11 @@ ok   [2026.8.7] the email claim with the 2026.8 mapping: verified for the person
 ok   [2026.8.7] authentik Read-only cannot open the admin interface; customer-admin got Django's auth.view_group twin row
 ok   [2026.8.7] the rights check passes
 ok   [2026.8.7] this checkout's email mapping is right on 2026.8.7 too: it falls back to the tenant's setting (off: verified; on: not verified, the address still sent; 200/200), so it can be applied before the image moves
-== Upgrade: ghcr.io/goauthentik/server:2026.11.0 with this checkout's blueprints, on that database
+== Upgrade: ghcr.io/goauthentik/server:2026.11.1 with this checkout's blueprints, on that database
 ok   [upgraded] the 2026.11 server migrates the 2026.8.7 database and becomes ready
 ok   [upgraded] before the worker applies the new blueprint, the 2026.8 email mapping fails on 2026.11: ModuleNotFoundError: No module named 'authentik.tenants.utils' (authentik then sends no email claim, and Vaultwarden refuses every SSO sign-in without one)
 ok   [upgraded] this checkout's mapping, had it been in the database already, evaluates on 2026.11 before the new worker has run: no window ({'email': 'ak2611-person@scratch.test', 'email_verified': True})
-ok   [upgraded] every one of the 15 MainBus blueprints applies on 2026.11
+ok   [upgraded] every one of the 17 MainBus blueprints applies on 2026.11
 ok   [upgraded] the new email mapping evaluates ({'value': {'email': 'ak2611-person@scratch.test', 'email_verified': True}, 'imports': ['from authentik.admin.utils import get_system_settings', 'from authentik.tenants.utils import get_current_tenant as get_system_settings']})
 ok   [upgraded] the system settings came over from the tenant unchanged ({'footer_links': [{'href': 'https://git.scratch.test/user/oauth2/MainBus?redirect_to=%2Fmainbus-support%2Fsupport', 'name': 'Support: open a ticket in Forgejo'}, {'href': 'mailto:support@scratch.test', 'name': 'No account, or Forgejo down: support@scratch.test'}], 'impersonation': False, 'base_url': 'https://auth.scratch.test', 'default_user_change_email': False, 'avatars': 'gravatar,initials'})
      job: footer_links: unchanged
@@ -36,8 +36,8 @@ ok   [upgraded] the support Job of this checkout, in the 2026.11 image, finds no
      job: done: 1 change(s)
 ok   the support Job's output never carries its token
 ok   [upgraded] impersonation switched on by an administrator: the Job sets it back, alone
-ok   [upgraded] authentik answers version 2026.11.0
-ok   [upgraded] the Vaultwarden email claim: verified for the person nobody lets change its address, not for the one whose attribute lets it nor for an external user ({'ak2611-person': {'sub': 'f78203a0304068ec775d63cd0c6efed71aa4cec90557356c354443aae8020ab3', 'email': 'ak2611-person@scratch.test', 'email_verified': True, 'groups': ['mainbus-vpn-users']}, 'ak2611-may-change': {'sub': '93a1e87af2ab08ed301b5636c29b7d309e10b6de04387aa0d2b01e43f987d3de', 'email': 'ak2611-may-change@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}, 'ak2611-external': {'sub': '120d31e759ad59e8d8c08a29352df405fca721fdd36dba5f8ac753bc594edd78', 'email': 'ak2611-external@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}})
+ok   [upgraded] authentik answers version 2026.11.1
+ok   [upgraded] the Vaultwarden email claim: verified for the person nobody lets change its address, not for the one whose attribute lets it nor for an external user ({'ak2611-person': {'sub': '0055ae2a6ee487bdf434b6d3bb66a75b7e20fa0ad45c3e4648fce8c397deb8f7', 'email': 'ak2611-person@scratch.test', 'email_verified': True, 'groups': ['mainbus-vpn-users']}, 'ak2611-may-change': {'sub': '3bfde8c13fd9ececce17e47d30a990e0ce2a7f72db83a1ec610a42e99d5403b0', 'email': 'ak2611-may-change@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}, 'ak2611-external': {'sub': 'bfdddeb2fec6feb62f282ac467a65a8b8afc260927a13a7fab234835bb8145c6', 'email': 'ak2611-external@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}})
 ok   [upgraded] with the system setting default_user_change_email on, the person's claim turns false, the address still sent (read through get_system_settings; 200/200)
 ok   [upgraded] user.set_password() raises (passwords live on password devices); akadmin's bootstrap password still checks; the two service accounts have no usable password ({'person_password_checks': True, 'akadmin_password_checks': True, 'set_password': 'NotImplementedError: Use PasswordDevice.set_password()', 'mainbus-tenant-settings': {'type': 'service_account', 'usable_password': False}, 'mainbus-vpn-leavers': {'type': 'service_account', 'usable_password': False}})
 ok   [upgraded] the role authentik Read-only now holds access_admin_interface (['auth.view_group', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_events.view_event', 'authentik_rbac.access_admin_interface'])
@@ -45,9 +45,9 @@ ok   [upgraded] the VPN leavers' two calls answer with its own token (200, 200),
 ok   [upgraded] no authentik_* metric carries a tenant label (of the four that lost it, exported now: ['authentik_flows_cached', 'authentik_outposts_connected', 'authentik_outposts_last_update', 'authentik_policies_cached'])
 ok   [upgraded] authentik turned PostgreSQL's JIT off for its own role ('jit=off')
 ok   [upgraded] an empty base URL is refused by the API (400 {'base_url': ['This field may not be blank.']})
-ok   [upgraded] ak2611-person: the sub Vaultwarden links its account to is unchanged (f78203a03040...), and so is the claim (True)
-ok   [upgraded] ak2611-may-change: the sub Vaultwarden links its account to is unchanged (93a1e87af2ab...), and so is the claim (False)
-ok   [upgraded] ak2611-external: the sub Vaultwarden links its account to is unchanged (120d31e759ad...), and so is the claim (False)
+ok   [upgraded] ak2611-person: the sub Vaultwarden links its account to is unchanged (0055ae2a6ee4...), and so is the claim (True)
+ok   [upgraded] ak2611-may-change: the sub Vaultwarden links its account to is unchanged (3bfde8c13fd9...), and so is the claim (False)
+ok   [upgraded] ak2611-external: the sub Vaultwarden links its account to is unchanged (bfdddeb2fec6...), and so is the claim (False)
 ok   [upgraded] a password set on 2026.8.7 still checks after its move to a password device
 ok   [upgraded] customer-admin keeps the auth.view_group row 2026.8 gave it (['auth.view_group', 'authentik_core.add_user', 'authentik_core.view_group', 'authentik_core.view_user', 'authentik_rbac.access_admin_interface'])
 ok   [upgraded] the rights check passes, the leftover auth.view_group tolerated (RIGHTS done check ok)
@@ -118,12 +118,12 @@ ok   [upgraded] PATCH a user it made into type service_account (harmless: no rig
      event model_created user 'A person' POST /api/v3/core/users/: FIRES
      event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
      event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
-     event model_updated group 'customer-developers' POST /api/v3/core/groups/0347a61e-d2a4-4eb5-ab72-a74b97669629/add_user/: quiet
-     event model_updated group 'customer-developers' POST /api/v3/core/groups/0347a61e-d2a4-4eb5-ab72-a74b97669629/remove_user/: quiet
-     event model_updated group 'customer-viewers' POST /api/v3/core/groups/6afebf64-3836-4bd5-98be-702e74889a47/add_user/: quiet
-     event model_updated group 'customer-viewers' POST /api/v3/core/groups/6afebf64-3836-4bd5-98be-702e74889a47/remove_user/: quiet
-     event model_updated group 'mainbus-vpn-users' POST /api/v3/core/groups/55b63f59-5472-4471-9d31-5311b31af20f/add_user/: quiet
-     event model_updated group 'mainbus-vpn-users' POST /api/v3/core/groups/55b63f59-5472-4471-9d31-5311b31af20f/remove_user/: quiet
+     event model_updated group 'customer-developers' POST /api/v3/core/groups/5b813469-6c13-4d91-b851-e3a55388c5bf/add_user/: quiet
+     event model_updated group 'customer-developers' POST /api/v3/core/groups/5b813469-6c13-4d91-b851-e3a55388c5bf/remove_user/: quiet
+     event model_updated group 'customer-viewers' POST /api/v3/core/groups/6fbfd399-46a7-4834-b571-662c2da78c9c/add_user/: quiet
+     event model_updated group 'customer-viewers' POST /api/v3/core/groups/6fbfd399-46a7-4834-b571-662c2da78c9c/remove_user/: quiet
+     event model_updated group 'mainbus-vpn-users' POST /api/v3/core/groups/025857c6-7859-4290-af9d-fe6ece0a1cd0/add_user/: quiet
+     event model_updated group 'mainbus-vpn-users' POST /api/v3/core/groups/025857c6-7859-4290-af9d-fe6ece0a1cd0/remove_user/: quiet
      event model_created user 'nogroup-u2' POST /api/v3/core/users/: FIRES
      event model_updated user 'nogroup-u2' POST /api/v3/core/users/: FIRES
      event model_created user 'nogroup-u3' POST /api/v3/core/users/: FIRES
@@ -137,7 +137,7 @@ ok   [upgraded] PATCH a user it made into type service_account (harmless: no rig
      event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
      event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
      event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
-     event model_created token 'nogroup-tok (expires=2026-12-05 20:40:32.276462+00:00)' POST /api/v3/core/tokens/: quiet
+     event model_created token 'nogroup-tok (expires=2026-12-25 18:10:44.696561+00:00)' POST /api/v3/core/tokens/: quiet
      event model_created role 'ak-managed-role--user-9' POST /api/v3/core/tokens/: FIRES
      event model_updated user 'scratch customer admin' None None: quiet
      event model_updated user 'A person, renamed' PATCH /api/v3/core/users/15/: FIRES
@@ -163,8 +163,8 @@ ok   [upgraded] the check mode does not name a user whose only difference is cus
 ok   [upgraded] a user a customer admin put in authentik Read-only now opens the admin interface and reads the events ({'groups': ['authentik Read-only'], 'admin_interface': True, 'view_event': True}); the check and the alert above name it
      operator repair: {'deleted': [], 'deleted_users': ['nogroup-made-user', 'nogroup-u1', 'nogroup-u2', 'nogroup-u3', 'nogroup-u4', 'nogroup-u5']}
 ok   [upgraded] the check passes once the operator has repaired (RIGHTS done check ok)
-== Fresh database, ghcr.io/goauthentik/server:2026.11.0, this checkout's blueprints
-ok   [fresh] every one of the 15 MainBus blueprints applies
+== Fresh database, ghcr.io/goauthentik/server:2026.11.1, this checkout's blueprints
+ok   [fresh] every one of the 17 MainBus blueprints applies
      people: {'made': ['ak2611-external', 'ak2611-may-change', 'ak2611-person']}
 ok   [fresh] the base URL is seeded from AUTHENTIK_WEB__BASE_URL
      job: footer_links: [] -> [{"name": "Support: open a ticket in Forgejo", "href": "https://git.scratch.test/user/oauth2/MainBus?redirect_to=%2Fmainbus-support%2Fsupport"}, {"name": "No account, or Forgejo do
@@ -180,8 +180,8 @@ ok   [fresh] the support Job sets the footer links and impersonation off; the ba
 ok   the support Job's output never carries its token
 ok   [fresh] its second run changes nothing
 ok   [fresh] the footer links read back as the Job set them
-ok   [fresh] authentik answers version 2026.11.0
-ok   [fresh] the Vaultwarden email claim: verified for the person nobody lets change its address, not for the one whose attribute lets it nor for an external user ({'ak2611-person': {'sub': 'd0fa604a157c78697bdb617ee6d24c90ce2d702292e37f938cb1be74f83fb255', 'email': 'ak2611-person@scratch.test', 'email_verified': True, 'groups': ['mainbus-vpn-users']}, 'ak2611-may-change': {'sub': '8ed11334e51e3a8c68f1421cb9c54178abe53c17ba0193eda4a963d5c5ae02a3', 'email': 'ak2611-may-change@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}, 'ak2611-external': {'sub': '86af463e6552749f4239aa8175499b79bdda19ad4c1701425e0d40eb64d231f3', 'email': 'ak2611-external@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}})
+ok   [fresh] authentik answers version 2026.11.1
+ok   [fresh] the Vaultwarden email claim: verified for the person nobody lets change its address, not for the one whose attribute lets it nor for an external user ({'ak2611-person': {'sub': 'eb5f62ab4dc344c90b54aebabdcb756e584063803b7900c530e8e3b0124a77f8', 'email': 'ak2611-person@scratch.test', 'email_verified': True, 'groups': ['mainbus-vpn-users']}, 'ak2611-may-change': {'sub': '8d65ca043b0ec224ac0aacf562efd42149617f5c76593f237100ec8d05fe37e3', 'email': 'ak2611-may-change@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}, 'ak2611-external': {'sub': '43ac95954d15eb4017326dff080f5820f77cd777247963a268616539a71de95a', 'email': 'ak2611-external@scratch.test', 'email_verified': False, 'groups': ['mainbus-vpn-users']}})
 ok   [fresh] with the system setting default_user_change_email on, the person's claim turns false, the address still sent (read through get_system_settings; 200/200)
 ok   [fresh] user.set_password() raises (passwords live on password devices); akadmin's bootstrap password still checks; the two service accounts have no usable password ({'person_password_checks': True, 'akadmin_password_checks': True, 'set_password': 'NotImplementedError: Use PasswordDevice.set_password()', 'mainbus-tenant-settings': {'type': 'service_account', 'usable_password': False}, 'mainbus-vpn-leavers': {'type': 'service_account', 'usable_password': False}})
 ok   [fresh] the role authentik Read-only now holds access_admin_interface (['authentik_core.view_group', 'authentik_core.view_user', 'authentik_events.view_event', 'authentik_rbac.access_admin_interface'])

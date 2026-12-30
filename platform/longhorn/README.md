@@ -1,6 +1,6 @@
 # Longhorn
 
-Longhorn 1.12.2 (ADR-0015), its
+Longhorn 1.13.1 (ADR-0015), its
 backups to the backup store
 (ADR-0031,
 [Backups and restore](https://docs.hardstaq.com/mainbus/backups.html)).
@@ -173,7 +173,7 @@ the cluster is the one that helps after a deleted claim or a lost cluster.
 **The cleanup setting.** `defaultSettings.autoCleanupSnapshotAfterOnDemandBackupCompleted: true`
 ([helmrelease.yaml](helmrelease.yaml); Longhorn's default false): once an
 on-demand backup completes, Longhorn deletes the snapshot it was made from
-(longhorn-manager v1.12.2, `controller/backup_controller.go`,
+(longhorn-manager v1.13.1, `controller/backup_controller.go`,
 `deleteSnapshotAfterBackupCompleted`, which skips a backup carrying a
 RecurringJob's label). So a customer's VolumeSnapshot costs store space and
 no node disk. It also removes the snapshots of the operator's on-demand
@@ -188,7 +188,7 @@ snapshot"): after each customer snapshot, the following nightly backup of that
 volume reads all of it.
 
 **CDI's clone strategy.** CDI picks the `snapshot` clone strategy for a
-class whose driver has a VolumeSnapshotClass (CDI 1.66.1,
+class whose driver has a VolumeSnapshotClass (CDI 1.67.0,
 `pkg/controller/clone/planner.go`: snapshot unless the StorageProfile says
 otherwise, host-assisted when no VolumeSnapshotClass is found). With `bak`
 every DataVolume clone into `longhorn` or `longhorn-nobackup` would become a
@@ -255,12 +255,13 @@ measured on a three node installation:
 | Pods | Measured | Requests | Set by |
 |---|---|---|---|
 | longhorn-manager (DaemonSet) | about 200 MiB; 40m at rest and 47m under load (p95) | 50m, 224Mi | `longhornManager.resources` |
+| longhorn-global-manager (Deployment, 2 replicas, one leader) | an estimate | 10m, 96Mi | `longhornGlobalManager.resources` |
 | longhorn-csi-plugin (DaemonSet: `longhorn-csi-plugin`, `node-driver-registrar`, `longhorn-liveness-probe`) | about 48 MiB, under 2m, the whole pod | 10m and 48Mi, 5m and 16Mi, 5m and 16Mi | `defaultSettings.systemManagedCSIComponentsResourceLimits` |
 | csi-attacher, csi-provisioner, csi-resizer, csi-snapshotter (Deployments, 3 replicas each) | an estimate | 5m, 32Mi each | the same setting |
 | instance-manager (one per node: the engines and replicas, the iSCSI target of the v1 engine) | about 700 MiB; 36m idle, up to 510m under load | CPU only: 12% of the node's allocatable CPU, 720m on a 6 vCPU node, 684m once the kubelet section reserves 300m (Allocatable 5700m; https://docs.hardstaq.com/mainbus/environments.html#the-kubelet-section) | `defaultSettings.guaranteedInstanceManagerCPU`, left at its default |
 
-The requests of longhorn-manager and of the seven CSI containers are the
-code's defaults. An environment overrides one in its environment.yml as
+The requests of longhorn-manager, of longhorn-global-manager and of the
+seven CSI containers are the code's defaults. An environment overrides one in its environment.yml as
 `sizing.longhorn.<container>`, for example
 `sizing.longhorn.longhorn-manager.requests.memory` or
 `sizing.longhorn.csi-provisioner.requests.cpu`; the variable sits inside the
@@ -273,13 +274,21 @@ key: its CPU share is a setting of Longhorn's, not a request of the code.
 **The CSI pods.** longhorn-manager creates them, so the chart has no
 `resources` key for them; the setting
 `system-managed-csi-components-resource-limits` takes a JSON object of
-ResourceRequirements by container name (Longhorn 1.12.1, `types/setting.go`,
+ResourceRequirements by container name (Longhorn 1.13.1, `types/setting.go`,
 `ComponentResourceLimits`: exactly the seven names in the table). An unknown
 name is ignored without an error, so `mainbus test` checks the seven are there,
 each with CPU and memory requests and no limits. The split of the plugin
 pod's 48 MiB between its containers is an estimate, and so are the sidecars'
 values: compare them with your installation's
 `max by (pod, container) (container_memory_working_set_bytes{namespace="longhorn-system", container=~"csi-.*|node-driver-registrar|longhorn-liveness-probe|longhorn-csi-plugin"})`.
+
+**longhorn-global-manager.** New in 1.13: the two controllers that watch
+every pod and PersistentVolume of the cluster, which each longhorn-manager
+ran before. One replica leads and the others stand by with a warm cache.
+MainBus runs two instead of the chart's three, one per node, with a
+PodDisruptionBudget (ADR-0032). Its memory grows with the cluster's pods;
+compare the estimate with your installation's
+`max by (pod) (container_memory_working_set_bytes{namespace="longhorn-system", container="longhorn-global-manager"})`.
 
 **instance-manager.** Upstream reserves CPU for it and nothing else: the
 setting "helps maintain engine and replica stability during periods of high
@@ -314,7 +323,7 @@ usable. Check afterwards:
 
 Each node's data disk (`/var/lib/longhorn`, a Volume of its own) is one
 Longhorn disk. Longhorn places a replica on a disk only when two
-conditions hold (longhorn-manager 1.12.2, `scheduler/replica_scheduler.go`,
+conditions hold (longhorn-manager 1.13.1, `scheduler/replica_scheduler.go`,
 `IsSchedulableToDisk`):
 
 | Condition | Counts | Setting | Value |
@@ -387,12 +396,12 @@ port 9500, the same port as Longhorn's API, which has no authentication: it
 creates, deletes and detaches volumes. The chart renders a NetworkPolicy
 `longhorn-manager` that admits that port from Longhorn's own pods only
 (`networkPolicies.restrictInternalTraffic`, true by default and independent
-of `networkPolicies.enabled: false`; chart 1.12.1 and 1.12.2,
+of `networkPolicies.enabled: false`; chart 1.13.1,
 `templates/network-policies/manager-network-policy.yaml`). Alloy scrapes
 from the nodes' host network and splits targets between its instances, so
 most managers would be scraped from another node, whose tunnel address is
 no pod: dropped (only a pod's own node always reaches it). Admitting it would open the storage API to every
-pod, the customers' included. Chart 1.12.2 adds a value for exactly that,
+pod, the customers' included. The chart has a value for exactly that,
 `networkPolicies.metricsScrapeSources` (peers admitted to 9500), which
 does not change this: a peer that covers the scraping nodes covers the
 API too. It stays empty. So the managers stay unscraped, and the
@@ -409,7 +418,7 @@ A new version is one commit: the chart version in
 [helmrelease.yaml](helmrelease.yaml) and `storage.longhorn` in the
 release file (version, chart version, the archive's sha256), which
 `mainbus test` checks agree. Flux then upgrades the chart. What follows holds
-for every upgrade (Longhorn 1.12.2's documentation, "Upgrade").
+for every upgrade (Longhorn's documentation, "Upgrade").
 
 **The path.** One minor version at a time (1.12.x to 1.13.x), any patch
 within a minor. **No downgrade**: once a new manager has upgraded the
@@ -502,8 +511,8 @@ kubectl -n longhorn-system get volumes.longhorn.io \
 # V1 only (MainBus does not use V2), and no failed backing image:
 kubectl -n longhorn-system get volumes.longhorn.io -o jsonpath='{.items[*].spec.dataEngine}' | tr ' ' '\n' | sort | uniq -c
 kubectl -n longhorn-system get backingimages.longhorn.io
-# A fresh backup of every volume of the class longhorn (both RecurringJobs
-# ran in the last day, every Backup completed):
+# A backup of the last day of every volume of the class longhorn, every Backup
+# completed (backup-daily; backup-weekly runs on Sundays only):
 kubectl -n longhorn-system get backups.longhorn.io \
   -o custom-columns=NAME:.metadata.name,VOLUME:.status.volumeName,STATE:.status.state,CREATED:.status.backupCreatedAt
 ```
@@ -544,144 +553,114 @@ stops half way on that node.
 Longhorn also recommends a system backup (`systembackups.longhorn.io`);
 MainBus restores from Git and the volume backups instead.
 
-### 1.12.1 to 1.12.2
+### 1.12.2 to 1.13.1
 
-Upstream: [release notes](https://github.com/longhorn/longhorn/releases/tag/v1.12.2),
-[important notes](https://longhorn.io/docs/1.12.2/important-notes/).
-The reason for this version is its V1 data fixes, the engine's above all:
-concurrent writes smaller than 4 KiB to the same 4 KiB sector lost
-acknowledged data while a replica rebuilt
-([#14447](https://github.com/longhorn/longhorn/issues/14447)), and a fast
-rebuild could skip a snapshot changed by a purge, leaving the rebuilt
-replica without that data
-([#14335](https://github.com/longhorn/longhorn/issues/14335)). ADR-0015 takes
-1.13 once Longhorn labels one of its patches stable.
+Upstream: the release notes of [1.13.0](https://github.com/longhorn/longhorn/releases/tag/v1.13.0)
+and [1.13.1](https://github.com/longhorn/longhorn/releases/tag/v1.13.1),
+[important notes](https://longhorn.io/docs/1.13.1/important-notes/).
+Longhorn labels 1.13.1 stable. The main reasons for it here: the iSCSI port
+of the instance-managers is closed again ("Port 3260" below), and fixes for
+V1 volumes.
 
-**Known in 1.12.2:**
-
-- [#14562](https://github.com/longhorn/longhorn/issues/14562):
-  the validation webhook denies deleting a Snapshot whose name is longer
-  than 63 characters, so longhorn-manager retries that delete forever
-  (no data lost, a workaround on the issue). The
-  snapshots MainBus makes are 45 characters, a RecurringJob's being 8
-  characters of the job's name, a dash and a UUID (longhorn-manager
-  v1.12.2, `app/recurringjob/volume.go`) and a CSI snapshot's
-  `snapshot-<UUID>`; `mainbus backup`'s `before-<minute>-<volume>` are
-  cut to 63 characters with a hash (scripts/mainbus-backup.py, a restored
-  volume's name is up to 63 characters). Give a Snapshot you make by hand a
-  short name: `before-<volume>` is too long for a volume name over 56
-  characters.
-- [#14042](https://github.com/longhorn/longhorn/issues/14042):
-  NodeStageVolume can run mkfs on an existing volume during I/O errors. The
-  release notes list its twin, [#14060](https://github.com/longhorn/longhorn/issues/14060),
-  as fixed, but the fix (longhorn-manager pull request 5243) is not in
-  v1.12.2, which changes only the logging of `csi/node_server.go`'s
-  NodeStageVolume.
+**Before, for this step.** 1.13 takes over from 1.12.x only and needs
+Kubernetes 1.34 or later (the CSI provisioner's new major version). There is
+no way back to 1.12 ("The path" above). If you added a StorageClass
+of your own that names a Secret
+(`csi.storage.k8s.io/provisioner-secret-*`, for encrypted volumes), read
+"Secrets" below first.
 
 What changes with MainBus's values (the two charts rendered with
 helmrelease.yaml):
 
-- **Images**: the six Longhorn images v1.12.1 to v1.12.2;
-  support-bundle-kit v0.0.92 to v1.0.5; the CSI sidecars csi-attacher
-  v4.12.0 to v4.13.0-20261028, csi-provisioner v5.3.0 to
-  v5.3.0-20261028, csi-node-driver-registrar v2.17.0 to v2.18.0-20261028,
-  csi-resizer v2.2.1 to v2.3.0-20261028, csi-snapshotter v8.6.0 to
-  v8.7.0-20261028, livenessprobe v2.19.0 to v2.20.0-20261028. All from
-  `docker.io/longhornio`: the chart's new registry precedence
-  (global, then `systemDefaultRegistry`, then each image's) renders the
-  same names with no registry set.
-- **CRDs**: none added or removed, the same storage version (`v1beta2`);
-  one optional field, `nvmeTcpNrIoQueues`, on Volume and EngineFrontend
-  (V2 only).
-- **Settings**: one new, `default-nvme-tcp-nr-io-queues` (V2 only, not
-  set). None renamed or removed.
-- **NetworkPolicy `instance-manager`**: a new rule admits TCP 3260 (V1
-  iSCSI) from any source, for CNIs that apply policies to traffic from
-  the node itself ([#13804](https://github.com/longhorn/longhorn/issues/13804)).
-  Canal already lets each node's initiator reach its own instance-manager
-  without it. The rule also opens 3260 to every pod
-  of a platform namespace; customer pods stay closed out by the customer
-  network boundary, which denies them every namespace that is not a
-  customer's ([../customer-namespaces/README.md](../customer-namespaces/README.md)).
-  What it exposes: Longhorn's V1 iSCSI target accepts any initiator (it binds
-  `ALL`, go-iscsi-helper's `iscsidev/iscsi.go`), so a platform pod, on
-  any node, that reaches an instance-manager's 3260 can log in to the
-  target of every volume attached on that node and read or write its
-  blocks, past every application's own authentication. On 1.12.1 only
-  Longhorn's own pods can. Treat every platform pod as able to reach the
-  volumes.
-  `networkPolicies.v1DataEngineInitiatorSourceCIDRs` can narrow the rule to
-  the nodes' addresses. MainBus leaves it empty: if Canal shows an
-  initiator's source as the node's tunnel address and not its own, a list of
-  the nodes' addresses would cut the volumes off. This is Canal's
-  NetworkPolicy on pod addresses, not the node
-  firewall: the initiator connects out to the instance-manager's pod
-  address, which ADR-0028 and https://docs.hardstaq.com/mainbus/node-firewall.html leave alone.
-- **New chart values**, all left at their defaults:
-  `networkPolicies.v1DataEngineInitiatorSourceCIDRs`,
-  `networkPolicies.recoveryBackendAdditionalIngressPorts` (Istio
-  Ambient only), `networkPolicies.metricsScrapeSources` ("Monitoring"
-  above), `defaultSettings.defaultNvmeTcpNrIoQueues`.
-- **Nothing deprecated** that MainBus uses (the deprecation of legacy V2
-  linked clones is V2 only). Kubernetes 1.25 or later (RKE2 v1.36.5).
-- **Fixes in what MainBus runs** (V1, RKE2 v1.36.5, recurring backups,
-  node loss): V1 volumes left degraded after a whole-cluster shutdown
-  ([#13571](https://github.com/longhorn/longhorn/issues/13571)); a
-  transient status failure marking a healthy replica failed
-  ([#13943](https://github.com/longhorn/longhorn/issues/13943)); a lost
-  TCP keepalive failing rebuilds
-  ([#13768](https://github.com/longhorn/longhorn/issues/13768)); a V1
-  engine never starting from a stale process record
-  ([#13850](https://github.com/longhorn/longhorn/issues/13850)); on
-  Kubernetes v1.36.4 and later, a force-deleted pod's VolumeAttachment
-  kept, so that after a node loss the replacement pod waited for
-  Kubernetes' force detach after 6 minutes
-  ([#14182](https://github.com/longhorn/longhorn/issues/14182)); recurring
-  job pods reporting success after errors
-  ([#13587](https://github.com/longhorn/longhorn/issues/13587)) and the
-  snapshot cleanup run stopping when one volume rebuilds
-  ([#13781](https://github.com/longhorn/longhorn/issues/13781)); live
-  migration and a rebuild waiting on each other after an uncordon
-  ([#14154](https://github.com/longhorn/longhorn/issues/14154)); CSI
-  request logs that did not strip secrets
-  ([#13727](https://github.com/longhorn/longhorn/issues/13727)). Two
-  V1 instance-manager crashes, each taking down every V1 engine and
-  replica on its node: a nil pointer in the snapshot hash poll right
-  after a rebuild
-  ([#14251](https://github.com/longhorn/longhorn/issues/14251), reached
-  because `snapshot-data-integrity` defaults to `fast-check` for V1, which
-  is also what makes the fast rebuild of #14335 run here), and "concurrent
-  map iteration and map write" in the process list
-  ([#14113](https://github.com/longhorn/longhorn/issues/14113)). A
-  rebuilding replica dropping out of the engine's replica mode map, which
-  during node by node upgrades stalled rebuilds and removed a healthy
-  replica ([#13914](https://github.com/longhorn/longhorn/issues/13914)).
-  Failed or Succeeded pods still recorded for a claim (a finished Job's,
-  the virt-launcher a live migration leaves) making NodePublishVolume
-  abort on every retry while no pod of the claim is Pending
-  ([#13723](https://github.com/longhorn/longhorn/issues/13723)). For
-  KubeVirt's `longhorn-migratable` class, which CDI fills with CSI
-  clones: a clone stuck "not ready for workloads" after the copy
-  ([#13335](https://github.com/longhorn/longhorn/issues/13335)), a resize
-  idling after a clone or a restore
-  ([#14108](https://github.com/longhorn/longhorn/issues/14108)), and an
-  expansion not refused during a clone
-  ([#14065](https://github.com/longhorn/longhorn/issues/14065)). Expansion
-  snapshot names colliding across volumes
-  ([#13824](https://github.com/longhorn/longhorn/issues/13824)). The
-  admission webhook failing every `backups.longhorn.io` create with EOF,
-  seen on Canal too
-  ([#14287](https://github.com/longhorn/longhorn/issues/14287)).
-- **Fixes that do not apply here**: the webhook CA regenerated on
-  upgrade from a dynamiclistener ECDSA CA
-  ([#14120](https://github.com/longhorn/longhorn/issues/14120); only
-  installs that began at 1.11.2 or earlier have one); disk health not collected when the data path is not itself a
-  mount point (#14311; node_base mounts the data disk at
-  `/var/lib/longhorn`); I/O stalls on Rocky Linux 9.7 (#13927; the nodes
-  run Leap Micro 6.2); the webhook refusing to disable scheduling on, and
-  so to delete, a Longhorn node whose Kubernetes Node is gone (#14029;
-  `mainbus rebuild` disables scheduling while the Node still exists); and
-  the V2, sharding, backing image, system backup, DR volume, RWX share manager and Talos fixes.
+- **Images**: the six Longhorn images v1.12.2 to v1.13.1;
+  support-bundle-kit v1.0.5 to v1.1.5; the CSI sidecars csi-attacher
+  v4.13.0 to v4.13.1, csi-provisioner v5.3.0 to v6.4.1,
+  csi-node-driver-registrar v2.18.0 to v2.18.1, csi-resizer v2.3.0 to
+  v2.3.1, csi-snapshotter v8.7.0 to v8.7.1, livenessprobe v2.20.0 to
+  v2.20.1, all rebuilt (`-20261210`).
+- **A new Deployment, `longhorn-global-manager`** ("Resources" above): two
+  replicas here. At least one must run, or nothing deletes the pods of a
+  lost node (`nodeDownPodDeletionPolicy`), which is its work now.
+- **CRDs**: three new ones (`snapshotgroups`, `instancemanagerupgrades`,
+  `instancemanagerupgradecontrols`), none removed, the same storage version
+  (`v1beta2`). RecurringJobs gain `retentionPolicy`, whose default
+  `count-based` is what `retain` did, and `kubectl get recurringjobs` names
+  the column RetainCount.
+- **Settings**: three new (`allow-instance-manager-automatic-upgrade`,
+  `instance-manager-upgrade-start-time`, `instance-manager-upgrade-timeout`;
+  V2 only, not set). None renamed or removed, and the chart's ConfigMaps for
+  the settings and for the class `longhorn` render the same, so the class is
+  not recreated.
+- **Secrets**: the CSI sidecars leave `longhorn-service-account` for
+  `longhorn-csi-service-account`, whose roles hold no Secret. The chart would
+  add a ClusterRole that reads every Secret in the cluster
+  (`csi.allowControllerSecretAccess`, default true) for StorageClasses that
+  name a provisioner or controller Secret. MainBus sets it to false: no
+  class of the platform names one, and it would be one more reader of the
+  platform CA's key
+  ([../mainbus-ca/key-readers.yaml](../mainbus-ca/key-readers.yaml)).
+  Volumes that exist keep working, encrypted ones too: they read their
+  Secret on the node. New claims of a class with
+  `csi.storage.k8s.io/provisioner-secret-*` can fail: recreate that class
+  without those two parameters first
+  ([Longhorn's guide](https://longhorn.io/kb/how-to-migrate-encrypted-volumes-to-node-only-secrets/)).
+- **Other new values**, all left at their defaults: volume group snapshots
+  (`csi.volumeGroupSnapshotEnabled`, off), `trafficDistribution` of the
+  Services, `longhornUI.topologySpreadConstraints`, the V2 upgrade settings.
+- **Fixes in what MainBus runs** (V1) that 1.12.2 did not have: a volume
+  that kept detaching and attaching because the kernel read from the device
+  during the iSCSI login
+  ([#13606](https://github.com/longhorn/longhorn/issues/13606)); a disk
+  whose filesystem is not mounted after a reboot stays not Ready instead of
+  getting a new identity on the root filesystem
+  ([#14102](https://github.com/longhorn/longhorn/issues/14102)); a
+  filesystem trim that could punch a hole in a live snapshot
+  ([#14726](https://github.com/longhorn/longhorn/issues/14726)); a Snapshot
+  whose name is longer than 63 characters can be deleted
+  ([#14563](https://github.com/longhorn/longhorn/issues/14563)). The data
+  loss fixes for replica rebuilds that 1.12.2 brought are in 1.13.1 too.
+- **Known in 1.13.1**:
+  [#14042](https://github.com/longhorn/longhorn/issues/14042),
+  NodeStageVolume can run mkfs on an existing volume during I/O errors, is
+  still open. 1.13.1 only adds a check after the mount
+  (longhorn-manager v1.13.1, `csi/node_server.go`, `checkStagedMount`).
+  Two more are open, and both are in 1.12.2 too:
+  - [#14798](https://github.com/longhorn/longhorn/issues/14798): the live
+    engine upgrade of a VM's disk (a migratable volume) and its migration can
+    wait for each other for ever, when a cancelled migration left a second,
+    stopped Engine. So no VM migrates while the engines upgrade (step 3
+    below).
+  - [#14838](https://github.com/longhorn/longhorn/issues/14838): when a pod is
+    deleted and its replacement waits on another node, Longhorn can detach the
+    volume before the first node has unmounted it, and writes not yet flushed
+    are lost.
+
+**Port 3260 (V1 iSCSI).** Each instance-manager serves the volumes attached
+on its node over iSCSI, and the target accepts any initiator: who reaches
+the port can read and write the blocks of those volumes, past every
+application's own authentication.
+
+- Chart 1.12.2 admitted TCP 3260 from any source in the NetworkPolicy
+  `instance-manager`, so any pod of a platform namespace could reach it
+  (customer pods never could: the customer network boundary,
+  [../customer-namespaces/README.md](../customer-namespaces/README.md)).
+- Chart 1.13.1 has no such rule
+  ([#14416](https://github.com/longhorn/longhorn/issues/14416)): only
+  Longhorn's own pods are admitted, as in 1.12.1. A volume's initiator is
+  its node itself, which connects to the instance-manager on the same node,
+  and a NetworkPolicy never blocks a pod's own node.
+- `networkPolicies.v1DataEngineInitiatorSourceCIDRs` would add a rule for
+  the addresses it lists, for networks that rewrite the source of the node's
+  own traffic. MainBus leaves it empty. This is Canal's NetworkPolicy on pod
+  addresses, not the node firewall (ADR-0028).
+
+The chart changes the policy at once, while the old instance-managers still
+run. So after the upgrade check that a volume attaches on every node, with
+the port closed. A claim of `longhorn-nobackup` and a pod that mounts it,
+pinned to each node in turn (`nodeName`), is enough; on a failure the events
+of the pod show `AttachVolume` or `MountVolume` errors and the engine
+stays without a frontend. Then list the node's own source address as Canal
+sees it in `v1DataEngineInitiatorSourceCIDRs`, and go forward, never back.
 
 ### The upgrade, step by step
 
@@ -704,6 +683,7 @@ kubectl -n longhorn-system get volumes.longhorn.io \
 kubectl -n longhorn-system get settings.longhorn.io current-longhorn-version \
   concurrent-automatic-engine-upgrade-per-node-limit
 kubectl -n longhorn-system get helmrelease longhorn
+kubectl get pods -A -o wide > pods-before.txt      # AGE and RESTARTS, for step 3
 ```
 
 **Stop** if any volume is `faulted` or `degraded`, a Backup of the last
@@ -760,7 +740,7 @@ kubectl -n longhorn-system get volumes.longhorn.io -o jsonpath='{range .items[*]
 What to watch, per volume:
 
 - an attached volume is **live** upgraded: it stays attached, its pod is
-  not restarted (`kubectl get pods -A` restart counts against step 0), and
+  not restarted (AGE and RESTARTS of `kubectl get pods -A` against step 0), and
   it may show extra Replica objects for a while (the live upgrade's), then
   back to the environment's `storage.replicas` (Flux variable
   `storage_replicas`);
@@ -776,7 +756,13 @@ What to watch, per volume:
 - old `instance-manager` pods stay only on nodes where a volume attached
   before the upgrade still runs, and go when it detaches (expected);
 - `MainBusLonghornVolumeDegraded` and `MainBusLonghornVolumeFaulted` stay
-  quiet (Alertmanager; `mainbus smoke` lists what fires).
+  quiet (Alertmanager; `mainbus smoke` lists what fires);
+- **no VM migrates and no node is drained** until every volume is on the new
+  engine: a drain (`mainbus maintain`, `mainbus rebuild`) live migrates the
+  VMs. If the disk of a VM stays on the old engine and
+  `kubectl -n longhorn-system get engines.longhorn.io -l longhornvolume=<name>`
+  shows two Engines, it is #14798 above: its workaround is to delete only the
+  Engine that is stopped, inactive and on no node.
 
 **Stop** on any `faulted` volume: nothing more moves until it is
 understood (https://docs.hardstaq.com/mainbus/backups.html#restore, is the way back for its data).
@@ -786,7 +772,7 @@ understood (https://docs.hardstaq.com/mainbus/backups.html#restore, is the way b
 ```sh
 mainbus smoke -e <env>                         # the platform as a whole, read only
 mainbus drill -e <env> --drill pitr              # a new Cluster on new Longhorn volumes, restored from the backup store
-mainbus test-customer-network -e <env>         # the customer boundary with the new chart's NetworkPolicies
+mainbus test-customer-network -e <env>         # stage lab or pre only: the customer boundary with the new chart's NetworkPolicies
 ```
 
 The PITR drill restores the database's backups onto volumes the

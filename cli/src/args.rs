@@ -9,6 +9,8 @@ use crate::config;
 pub enum Plan {
     /// Text for stdout, exit 0.
     Help(String),
+    /// `mainbus --version` (src/version.rs).
+    Version,
     /// A command of the frame or the CLI's own (src/targets/), with its
     /// environment and its flags by their make variable (FORCE, NODE).
     Target { name: String, env: Option<String>, values: Vec<(String, String)>, dry_run: bool },
@@ -49,7 +51,8 @@ pub fn overview() -> String {
          -n, --dry-run      print the command that would run, run nothing (backup, restore:\n\
          \x20                  read the cluster, print what they would change, change nothing)\n\
          -e, --env <name>   the environment, for a command that takes one; also --env=<name>\n\
-         -h, --help         this help, or a command's\n\n\
+         -h, --help         this help, or a command's\n\
+         --version          the MainBus release of the checkout; alone, with no command\n\n\
          Each goes before the command or after it; -e twice must name the same environment.\n\
          Short options bundle, getopt's way: -ne <name> and -ne<name> are -n -e <name>, -hn is help.\n\n\
          commands:\n",
@@ -98,13 +101,9 @@ fn command_help(c: &Command) -> String {
     for f in c.flags {
         let arg = match f.kind {
             Kind::Yes => format!("--{}", f.long),
-            Kind::Value | Kind::List => format!("--{} <{}>", f.long, f.var.to_lowercase()),
+            Kind::Value | Kind::List => format!("--{} <{}>", f.long, f.long),
         };
-        let var = match f.kind {
-            Kind::Yes => format!("{}=yes", f.var),
-            _ => f.var.to_string(),
-        };
-        s.push_str(&format!("  {arg:<21} {} ({var})\n", f.help));
+        s.push_str(&format!("  {arg:<21} {}\n", f.help));
     }
     s.push_str(if c.env == Env::None {
         "  -n, --dry-run         print what would run, run nothing\n\n\
@@ -327,6 +326,9 @@ fn help_of(name: Option<&String>) -> Result<Plan, Usage> {
 
 /// The arguments after the program name.
 pub fn parse(args: &[String]) -> Result<Plan, Usage> {
+    if args == ["--version"] {
+        return Ok(Plan::Version);
+    }
     let mut it = args.iter();
     let mut dry_run = false;
     let mut env: Option<String> = None;
@@ -627,8 +629,8 @@ mod tests {
             Plan::Help(h) => h,
             other => panic!("{other:?}"),
         };
-        assert!(help.contains("--logs-bucket ") && help.contains("(LOGS_BUCKET=yes)"), "{help}");
-        assert!(help.contains("--logs-bucket-pre") && help.contains("(LOGS_BUCKET_PRE=yes)"), "{help}");
+        assert!(help.contains("--logs-bucket ") && !help.contains("LOGS_BUCKET"), "{help}");
+        assert!(help.contains("--logs-bucket-pre"), "{help}");
         assert!(help.contains("Hetzner Cloud") && help.contains("stage pre"), "{help}");
     }
 

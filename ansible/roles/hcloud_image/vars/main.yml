@@ -29,7 +29,7 @@ hcloud_image_env_problems: >-
          ~ ' (releases/<release>.yaml, nodes.os.raw). Add release: like examples/environments/hcloud-sample.']
         if mainbus_env.release is not defined else [])
      + (['The release file ' ~ mainbus_release_file ~ ' has no nodes.os.raw with arch, image, url and sha256'
-         ~ ' (the raw.xz mainbus node-image writes; releases/v0.2.0.yaml has them).']
+         ~ ' (the raw.xz mainbus node-image writes).']
         if mainbus_env.release is defined and not hcloud_image_raw_complete | bool else [])
      + (['hcloud.location and hcloud.server_type must be set in ' ~ mainbus_env_file
          ~ ' (https://docs.hardstaq.com/mainbus/hcloud.html).']

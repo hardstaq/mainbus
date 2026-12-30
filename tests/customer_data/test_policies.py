@@ -255,13 +255,13 @@ srcs = re.findall(r"^#   (https://\S+)$", fx.split("\n---\n", 1)[0], re.M)
 check(srcs == [f"https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/v8.7.0/client/config/crd/"
                f"snapshot.storage.k8s.io_{k}.yaml" for k in ("volumesnapshotclasses", "volumesnapshotcontents",
                                                             "volumesnapshots")]
-      and "rke2-snapshot-controller-crd 5.4.4" in fx and "v1.36.7+rke2r1" in fx,
-      "the fixture names its upstream files (external-snapshotter v8.7.0, RKE2 v1.36.7's chart 5.4.4)")
+      and "rke2-snapshot-controller-crd 5.4.5" in fx and "v1.36.8+rke2r1" in fx,
+      "the fixture names its upstream files (external-snapshotter v8.7.0, RKE2 v1.36.8's chart 5.4.5)")
 # The release the libvirt sample runs (as tests/render/validate.py picks it).
 SAMPLE = ROOT / "examples/environments/libvirt-sample/inventory/environment.yml"
 rel = yaml.safe_load(SAMPLE.read_text())["all"]["vars"]["mainbus_env"]["release"]
 rke2 = yaml.safe_load((ROOT / "releases" / f"{rel}.yaml").read_text())["kubernetes"]["rke2"]["version"]
-check(rke2 == "v1.36.7+rke2r1", f"the RKE2 the fixture was read for is release {rel}'s ({rke2}); on a bump, check "
+check(rke2 == "v1.36.8+rke2r1", f"the RKE2 the fixture was read for is release {rel}'s ({rke2}); on a bump, check "
                                 "rke2-snapshot-controller-crd's appVersion and fetch the fixture again")
 check([d["metadata"]["name"] for p in parts for d in yaml.safe_load_all(p) if d]
       == ["volumesnapshotclasses.snapshot.storage.k8s.io", "volumesnapshotcontents.snapshot.storage.k8s.io",

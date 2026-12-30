@@ -44,9 +44,7 @@
 #                (flux_access read), and every secret is in what Flux reads
 #   image        docker can build MainBus's image
 #   kubeconfig   the environment's kubeconfig exists
-#   cluster      when the API answers: the old in-cluster root's Certificate
-#                (mainbus_ca old_certificate); with preflight_cluster_required
-#                the API must answer
+#   cluster      with preflight_cluster_required the API must answer
 # Always first, on its own: the code root holds ansible.cfg. A judgement of
 # another role counts only when that role ran here (preflight_ran_*), never a
 # fact left by an earlier run. Writes nothing but the pinned GitHub host keys
@@ -249,14 +247,6 @@
   when: >-
     'cluster' in preflight_checks and preflight_kubeconfig.stat.exists
     and (mainbus_bin_dir ~ '/kubectl') is file
-
-- name: Check for the old in-cluster root Certificate
-  ansible.builtin.include_role:
-    name: mainbus_ca
-    tasks_from: old_certificate
-  vars:
-    mainbus_ca_kubectl: "{{ preflight_kubectl }}"
-  when: preflight_cluster_answers | bool
 
 # flannel's backend as the running cluster has it (rke2-canal's ConfigMap):
 # changing it live partitions the pod network

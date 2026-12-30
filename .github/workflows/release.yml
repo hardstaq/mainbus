@@ -46,8 +46,9 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Lint
         run: bin/mainbus lint
+      # As many at a time as the runner has CPUs, as in ci.yml.
       - name: Every suite of mainbus test
-        run: bin/mainbus test
+        run: 'bin/mainbus test --jobs $(nproc)'
       - name: Release notes and asset
         env:
           TAG: ${{ github.ref_name }}

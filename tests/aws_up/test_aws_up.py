@@ -63,6 +63,8 @@ sys.path.insert(0, str(HERE.parent / "aws_reserve"))
 sys.path.insert(0, str(HERE.parent / "aws_stub"))
 from driver import DECOYS, ENV, FAST, NODES, REPO, Lab, Run, check, finish, tags  # noqa: E402
 import keys  # noqa: E402
+sys.path.append(str(HERE.parent))
+import newest_release  # noqa: E402
 
 KINDS = ["cluster_read", "cluster_write", "cluster_failover", "backup_write"]
 # The verb table (cli/src/run/aws.rs,
@@ -158,7 +160,7 @@ class UpLab(Lab):
 def release_file(lab):
     """A copy of the release file whose node image is a tiny raw.xz served
     on 127.0.0.1: 8 blocks of 512 KiB, 3 of them not zeros."""
-    doc = yaml.safe_load((REPO / "releases/v0.2.0.yaml").read_text())
+    doc = yaml.safe_load(newest_release.PATH.read_text())
     raw_name = doc["nodes"]["os"]["raw"]["image"]
     raw = bytearray(7 * BLOCK + 4096)
     raw[0:8] = b"LEAPMICR"
@@ -170,7 +172,7 @@ def release_file(lab):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Files)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     doc["nodes"]["os"]["raw"].update(url=f"http://127.0.0.1:{server.server_address[1]}/{raw_name}", sha256=sha)
-    path = lab.tmp / "release-v0.2.0.yaml"
+    path = lab.tmp / "release.yaml"
     path.write_text(yaml.safe_dump(doc, sort_keys=False))
     return str(path), sha, server
 

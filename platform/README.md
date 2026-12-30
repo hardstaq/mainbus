@@ -5,10 +5,10 @@ Kustomize directory: most hold a Helm source and a HelmRelease; `vaultwarden`, `
 `mainbus-ui`, `vpn-leavers`, `ci-runners`, `vpn-dns`, `backup`, `monitoring-alerts`,
 `vms`, `db`, `cluster-access`, `customer-namespaces`, `mainbus-ca` and `namespaces` are
 plain manifests, and `traefik` configures RKE2's bundled chart through a
-HelmChartConfig. Environments pick
-the components they run in `clusters/<environment>/`, through a Flux
+HelmChartConfig. The layouts in `layouts/` wire them, one Flux
 Kustomization per component, which is where ordering (`dependsOn`) and
-health checks live.
+health checks live; an environment's `clusters/<environment>/` picks its
+layout.
 
 Versions here must match the release file in `releases/`; `mainbus test` fails
 if they drift.

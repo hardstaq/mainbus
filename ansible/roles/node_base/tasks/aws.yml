@@ -74,6 +74,25 @@
         | reject('search', ':keepalived_unconfined_script_exec_t:') | list | length > 0
       changed_when: true
 
+    # chcon lasts until an OS update relabels the node; the drop-in puts the
+    # type back at every start of keepalived.
+    - name: Create the directory of keepalived's drop-in
+      ansible.builtin.file:
+        path: "{{ node_base_keepalived_dropin | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Have every start of keepalived label its scripts
+      ansible.builtin.template:
+        src: keepalived-selinux.conf.j2
+        dest: "{{ node_base_keepalived_dropin }}"
+        owner: root
+        group: root
+        mode: "0644"
+      register: node_base_keepalived_dropin_result
+
     # Where hcloud's script is: the unit, the timer and keepalived's notify
     # name only this path.
     - name: Install the reconcile
@@ -127,7 +146,7 @@
         name: keepalived.service
         enabled: true
         state: started
-        daemon_reload: "{{ node_base_vpn_address_units is changed }}"
+        daemon_reload: "{{ node_base_vpn_address_units is changed or node_base_keepalived_dropin_result is changed }}"
       register: node_base_keepalived_started
 
     # A reload, not a restart: a restart would hand MASTER to another node

@@ -524,7 +524,7 @@ if LV:
     spec = fi["spec"]
     check(fi["metadata"] == {**fi["metadata"], "name": "flux", "namespace": "flux-system"},
           "FluxInstance is flux/flux-system, as the operator requires")
-    # Required fields as declared by the CRD of the pinned operator (v0.64.0).
+    # Required fields as declared by the CRD of the pinned operator (v0.65.0).
     check({"registry", "version"} <= spec["distribution"].keys(), "FluxInstance distribution has registry and version")
     check({"kind", "path", "ref", "url"} <= spec["sync"].keys(), "FluxInstance sync has kind, path, ref, url")
     check(not spec["distribution"]["version"].startswith("v"), "Flux version is bare semver")
@@ -1053,7 +1053,7 @@ check(all(_pol_make.search(t) for t in _POL_MUST_CATCH),
       f"the outside-git policy check catches each of its known forms "
       f"{[t for t in _POL_MUST_CATCH if not _pol_make.search(t)] or ''}")
 _pol_scope = [f for f in tracked if (f.startswith(("ansible/", "scripts/", "bin/", "cli/", "rust/", "tests/"))
-                                     or f in ("Makefile", "Dockerfile"))
+                                     or f == "Dockerfile")
               and not f.startswith("tests/render/") and not Path(f).name.startswith("test_")
               and "/target/" not in f and (ROOT / f).is_file()]
 _pol_found = sorted({f"{f}: {m.group(0)[:80]}" for f in _pol_scope if f not in POLICY_OUTSIDE_GIT_OK
@@ -1681,13 +1681,21 @@ for d in sorted(p for p in (ROOT / "platform").iterdir() if p.is_dir()):
         check(digests == {f"sha256:{entry.get('chart_digest')}"},
               f"platform/{d.name} OCI chart digest matches the release file (chart_digest)")
     # An image pinned by digest in the values must be the release file's
-    # (image.digest, or global.image.digest for charts such as authentik's).
+    # (image.digest, or global.image.digest for charts such as authentik's;
+    # a chart without a digest value takes it in the tag, tag@sha256:...). So
+    # must a tag: an image newer than the chart's own names it.
     for r in releases:
         values = r["spec"].get("values") or {}
-        digest = (values.get("image") or (values.get("global") or {}).get("image") or {}).get("digest")
+        img = values.get("image") or (values.get("global") or {}).get("image") or {}
+        img = img if isinstance(img, dict) else {}
+        tag, _, in_tag = str(img.get("tag") or "").partition("@")
+        digest = img.get("digest") or in_tag
         if digest:
             check(str(entry.get("image", "")).endswith("@" + digest),
                   f"platform/{d.name} image digest matches the release file (image)")
+        if digest and tag:
+            pinned = str(entry.get("image", "")).partition("@")[0].rpartition(":")[2]
+            check(pinned in (tag, tag + "-rootless"), f"platform/{d.name} image tag matches the release file (image)")
 
 # PostgreSQL operand images are pinned in the release file too (ADR-0009):
 # every CloudNativePG Cluster under platform/ runs exactly that image.
@@ -1972,7 +1980,7 @@ check(prov.get("kubernetesCRD", {}).get("allowCrossNamespace") is False
 # Customers' admin role must never get Traefik's CRDs: an IngressRoute could
 # name a platform host past the Ingress policy, and a TLSStore or TLSOption
 # named default, in any namespace, replaces the default certificate or the
-# TLS options of every router (Traefik v3.7, pkg/provider/kubernetes/crd,
+# TLS options of every router (Traefik v3.8, pkg/provider/kubernetes/crd,
 # DefaultTLSResourcesNamespace unset). The chart aggregates its ClusterRole
 # only into what rbac.aggregateTo lists (default none), and no Gateway API.
 check(not (tv.get("rbac") or {}).get("aggregateTo")
@@ -2089,7 +2097,7 @@ if LV:
 # Which volumes are backed up is the StorageClass's choice
 # (platform/longhorn/README.md): the default class longhorn puts every
 # new volume in the recurring job group backup, longhorn-nobackup does
-# not. Longhorn's chart (1.12.1, and 1.12.2 unchanged) writes
+# not. Longhorn's chart (1.12.1, and up to 1.13.1 unchanged) writes
 # persistence.recurringJobSelector.jobList verbatim between single quotes
 # (templates/storageclass.yaml), so it must be the JSON text itself: a YAML
 # list would arrive as Go's "[map[...]]".
@@ -2123,6 +2131,13 @@ _lh_up = (next(d for d in yaml.safe_load_all((ROOT / "platform/longhorn/helmrele
                if d and d.get("kind") == "HelmRelease")["spec"].get("upgrade") or {}).get("remediation") or {}
 check(_lh_up.get("retries") == 0 and _lh_up.get("remediateLastFailure") is False,
       "a failed Longhorn upgrade is never rolled back by Flux (upgrade retries 0, remediateLastFailure false)")
+# Chart 1.13 would let the CSI sidecars read every Secret (the platform CA's
+# key included), and opens TCP 3260, every V1 volume's blocks, to the
+# addresses it is given (platform/longhorn/README.md, "1.12.2 to 1.13.1").
+check((_lh_rel.get("csi") or {}).get("allowControllerSecretAccess") is False
+      and "v1DataEngineInitiatorSourceCIDRs" not in (_lh_rel.get("networkPolicies") or {})
+      and (_lh_rel.get("networkPolicies") or {}).get("restrictInternalTraffic", True) is True,
+      "Longhorn's CSI sidecars read no Secret of the cluster, and its iSCSI port is open to no address")
 # The class for what is not backed up. Applied with the chart (platform/longhorn),
 # so every Kustomization with state, all after longhorn, finds it. Its
 # parameters are the chart's default class's without the selector and
@@ -2989,7 +3004,7 @@ if LV:
           "Headlamp's client secret is generated from the same value as authentik-client-headlamp")
 
 # The cluster health probe (platform/headlamp/README.md, "The health probe on
-# hcloud"). Headlamp 0.46.0 polls GET /clusters/<context>/healthz every 5 s
+# hcloud"). Headlamp 0.47.0 polls GET /clusters/<context>/healthz every 5 s
 # (frontend/src/lib/k8s/api/v1/clusterApi.ts, testClusterHealth), also before a
 # token exists. The hcloud API server answers anonymous requests on /readyz
 # alone (cluster_access, ADR-0038), so that poll gets 401 while someone is on
@@ -3032,7 +3047,7 @@ check(len(hl_hp_paths) == 1 and hl_hp_paths[0].get("pathType") == "Exact"
       and hl_hp_paths[0].get("path") == f"/clusters/{hl_hp_ctx}/healthz"
       and hl_hp_paths[0]["backend"]["service"] == {"name": hl_hp_hr["fullnameOverride"], "port": {"name": "http"}},
       "Headlamp: the Ingress headlamp-health takes exactly /clusters/<context>/healthz (Exact, the one path Headlamp "
-      "0.46.0 polls), for Headlamp's own Service, and nothing else")
+      "0.47.0 polls), for Headlamp's own Service, and nothing else")
 # The fix must not widen what an anonymous caller may ask the API server.
 ca_anon_stanza = [
     (ROOT / f"ansible/roles/cluster_access/templates/{n}").read_text().split("\nanonymous:\n", 1)[1].split("{% endif %}")[0]
@@ -3242,7 +3257,7 @@ check(sc["kind"] == "StorageClass" and sc["metadata"]["name"] == "longhorn-migra
       "storage.replicas")
 # CDI rates a class degraded unless it has RWX and a smart clone, and its
 # alert CDIDefaultStorageClassDegraded fires unless the default or the
-# virt-default class is not degraded (CDI 1.66.1,
+# virt-default class is not degraded (CDI 1.67.0,
 # pkg/controller/storageprofile-controller.go computeMetrics,
 # pkg/monitoring/rules/alerts/operator.go). longhorn-migratable is the
 # virt-default class and clones with Longhorn's CSI clone; longhorn stays the
@@ -3301,7 +3316,7 @@ check(cdi_cr["spec"]["config"].get("scratchSpaceStorageClass") == "longhorn-noba
 # component on and off"). Neither operator defaults uninstallStrategy, and an empty
 # one lets the resource go with VMs and DataVolumes still there, which the
 # uninstall then deletes with their disks (KubeVirt release-1.10
-# pkg/virt-operator/webhooks/webhook.go, CDI release-v1.66
+# pkg/virt-operator/webhooks/webhook.go, CDI release-v1.67
 # pkg/apiserver/webhooks/cdi-validate.go). Flux runs the two Kustomizations'
 # deletions at once, with no order, so it would remove the operators while
 # they still uninstall: each leaves what it has installed (Orphan), and
@@ -5126,7 +5141,8 @@ for _env in ENVS:
 # A certified release file is frozen: once vX.Y.Z is tagged, its file never
 # changes. Only checks tags present in this clone (CI's checkout has none).
 _tags = subprocess.run(["git", "-C", str(ROOT), "tag", "--list", "v*"], capture_output=True, text=True).stdout.split()
-for _t in [t for t in _tags if rel.parse(t) and not rel.is_prerelease(t)]:
+# The 0.1 line was never published: its files are at its tags alone.
+for _t in [t for t in _tags if rel.parse(t) and not rel.is_prerelease(t) and rel.parse(t)[:2] != rel.parse("v0.1.0")[:2]]:
     _at = subprocess.run(["git", "-C", str(ROOT), "show", f"{_t}:releases/{_t}.yaml"],
                          capture_output=True, text=True).stdout
     _f = ROOT / "releases" / f"{_t}.yaml"
@@ -5415,6 +5431,14 @@ if _wgp_dep:
 _gf_vals = next(d for d in yaml.safe_load_all(
     (ROOT / "platform/monitoring-metrics/helmrelease.yaml").read_text())
     if d and d.get("kind") == "HelmRelease")["spec"]["values"]["grafana"]
+# Grafana's image is the release file's, not the chart's: the distroless
+# variant, by digest (platform/monitoring-metrics/README.md, "Grafana's version").
+_gf_img = _gf_vals.get("image") or {}
+_gf_rel = (release.get("monitoring") or {}).get("grafana") or {}
+check(_gf_rel.get("image") == f"{_gf_img.get('registry')}/{_gf_img.get('repository')}:{_gf_img.get('tag')}"
+                              f"@sha256:{_gf_img.get('sha')}"
+      and _gf_img.get("tag") == f"{_gf_rel.get('version')}-distroless",
+      f"Grafana runs the release file's image, distroless and by digest (monitoring.grafana.image, {_gf_img})")
 _gf_init = _gf_vals.get("extraInitContainers") or []
 _gf_wait = " ".join(_gf_init[0].get("command", [])) if _gf_init else ""
 _gf_res = (_gf_init[0].get("resources") or {}) if _gf_init else {}
@@ -5589,7 +5613,7 @@ _pools = {
     "authentik": (AK_POOLED + AK_DIRECT + AK_SURGE, AK_NEED),
     "forgejo": (int(_fj_db.get("MAX_OPEN_CONNS", 0)), int(_fj_db.get("MAX_OPEN_CONNS", 0)) + 2),
     "vaultwarden": (_vw_max, _vw_max + 1),
-    # wg-portal 2.3.1 has no pool setting for PostgreSQL: its role's limit
+    # wg-portal 2.4.0 has no pool setting for PostgreSQL: its role's limit
     # is its bound, and must leave room for the 2 it uses, plus one.
     "wgportal": (_role_limit.get("wgportal", 0), 3),
     # Grafana (platform/db/README.md, "Grafana's bound"): two pools per pod
@@ -5964,8 +5988,7 @@ code_wide(False)
 #    values (listed with helm template at the pinned versions). It is only as
 #    complete as this table: a workload a chart upgrade
 #    adds is not seen until it is added here. Workloads a chart renders with
-#    no resources key at all cannot be listed: in longhorn 1.12.1 (and
-#    1.12.2, the same workloads),
+#    no resources key at all cannot be listed: in longhorn 1.13.1,
 #    pre-pull-share-manager-image (in the manager DaemonSet),
 #    longhorn-driver-deployer, longhorn-ui and the post-upgrade and uninstall
 #    Jobs. What longhorn-manager creates takes them through Longhorn's
@@ -6009,7 +6032,7 @@ CHART_REQUESTS = {
     "forgejo": ("HelmRelease", ["resources"]),
     "headlamp": ("HelmRelease", ["resources", "initContainers.0.resources", "initContainers.1.resources",
                                  "initContainers.2.resources"]),
-    "longhorn": ("HelmRelease", ["longhornManager.resources"]),
+    "longhorn": ("HelmRelease", ["longhornManager.resources", "longhornGlobalManager.resources"]),
     "mail-relay": ("HelmRelease", ["resources"]),
     "monitoring-collector": ("HelmRelease", ["alloy.resources", "configReloader.resources"]),
     "monitoring-logs": ("HelmRelease", ["singleBinary.resources"]),
@@ -6050,7 +6073,7 @@ for d, (kind, keys) in sorted(CHART_REQUESTS.items()):
 
 # Longhorn's CSI pods: the setting is a JSON object by container name, and
 # longhorn-manager ignores a name it does not know without an error
-# (types/setting.go, ComponentResourceLimits in 1.12.1), so every one of the
+# (types/setting.go, ComponentResourceLimits in 1.13.1), so every one of the
 # seven it knows is there, with requests and no limits.
 LONGHORN_CSI = {"csi-attacher", "csi-provisioner", "csi-resizer", "csi-snapshotter", "longhorn-csi-plugin",
                 "node-driver-registrar", "longhorn-liveness-probe"}
@@ -7241,7 +7264,7 @@ check(isinstance(_ids, int) and _ids > 65536 and _ids % 65536 == 0
       "installed server's drop-in is written")
 # >>> The CI seccomp profile (rke2_server tasks/seccomp.yml; ADR-0042, "The
 # CI seccomp profile") >>>
-# containerd v2.3.7's RuntimeDefault for amd64 and its default capabilities,
+# containerd v2.3.8's RuntimeDefault for amd64 and its default capabilities,
 # unchanged (its syscalls hashed as compact JSON with sorted keys; the ADR
 # says how it was generated), then the additions for rootless BuildKit, each
 # with its reason, and nothing that RuntimeDefault keeps from the kernel
@@ -7273,7 +7296,7 @@ check(set(ci_prof) == {"defaultAction", "architectures", "syscalls"} and ci_prof
       and ci_prof.get("architectures") == ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32"],
       "the CI seccomp profile refuses every syscall it does not name (SCMP_ACT_ERRNO), for x86_64 and its 32-bit ABIs")
 check(ci_base_sha == CI_SECCOMP_RUNTIME_DEFAULT,
-      f"the CI seccomp profile starts with containerd v2.3.7's RuntimeDefault, unchanged ({ci_base_sha})")
+      f"the CI seccomp profile starts with containerd v2.3.8's RuntimeDefault, unchanged ({ci_base_sha})")
 check([(r.get("names"), r.get("action"), r.get("errnoRet")) for r in ci_added] == CI_SECCOMP_ADDED
       and all(set(r) <= {"names", "action", "errnoRet", "comment"} and not r.get("args")
               and str(r.get("comment", "")).startswith("mainbus-ci: ") for r in ci_added),
@@ -7937,9 +7960,9 @@ code_wide(True)
 # Checked in the pinned tarballs (helm pull): of the charts
 # here only kube-prometheus-stack installs one, in its crds subchart
 # (charts/crds/crds/). alloy's crds subchart is off (crds.create: false) and
-# loki's sits under the disabled rollout-operator. longhorn 1.12.1 and 1.12.2
+# loki's sits under the disabled rollout-operator. longhorn 1.12.1 to 1.13.1
 # (templates/crds.yaml), cloudnative-pg 0.29.1 and 0.29.2 (templates/crds/) and
-# cert-manager v1.21.2 and v1.21.3 (templates/crd-*.yaml) have no crds/ at all.
+# cert-manager v1.21.2 to v1.21.4 (templates/crd-*.yaml) have no crds/ at all.
 CRDS_DIR = {"monitoring-metrics"}
 with_policy = sorted({f.parent.name for f in (ROOT / "platform").glob("*/*.yaml")
                       for doc in yaml.safe_load_all(f.read_text())
@@ -8363,24 +8386,19 @@ check(not wf_syntax_bad, f"every run step of .github/workflows and examples/.git
       f"(failing: {wf_syntax_bad})")
 # The commands are the CLI's (ADR-0043): every workflow runs bin/mainbus,
 # never make.
-OLD_CODE_TOOLS = "then make -C code tools;"
 wf_make = sorted({wf.name for wf in [*(ROOT / ".github/workflows").glob("*.yml"),
                                      *(ROOT / "examples/.github/workflows").glob("*.yml")]
                   for job in (yaml.safe_load(wf.read_text()).get("jobs") or {}).values()
                   for st in job.get("steps") or []
-                  if re.search(r"(^|[\s;&|(])make\s", (st.get("run") or "").replace(OLD_CODE_TOOLS, ""))})
+                  if re.search(r"(^|[\s;&|(])make\s", st.get("run") or "")})
 check(not wf_make, f"no workflow runs make: each runs bin/mainbus (running make: {wf_make})")
-# The one exception: an environment repository's CI installs the tools of
-# the code at its code.ref, which may be older than the CLI.
-check(any(st.get("run") == f"if grep -qs '^tools:' code/Makefile; {OLD_CODE_TOOLS} else code/bin/mainbus tools; fi\n"
+check(any(st.get("run") == "code/bin/mainbus tools"
           for job in (yaml.safe_load((ROOT / "examples/.github/workflows/check.yml").read_text()).get("jobs")
                       or {}).values() for st in job.get("steps") or []),
-      "the environment repository's CI runs the code's mainbus tools, its Makefile's target only for a code.ref"
-      " whose Makefile still has it (older code: cli/ there has no tools command)")
+      "the environment repository's CI installs the tools with the code's own mainbus tools")
 # Nor does any file tell the operator to run make: every `make <command>`
 # became `mainbus <command>`. Not checked: what records the past (the
-# records under docs/, releases/, the CHANGELOG), the stub itself, the test of
-# the stub, and the comments inside files the render pins byte for byte
+# records under docs/, releases/, the CHANGELOG), and the comments inside files the render pins byte for byte
 # (tests/render/snapshots.sha256), which would change a ConfigMap, and
 # examples/.sops.yaml, which no automated edit touches.
 MAKE_GONE_KEPT = {
@@ -8390,9 +8408,9 @@ MAKE_GONE_KEPT = {
     "platform/authentik/blueprints/kubernetes.yaml", "platform/authentik/blueprints/mainbus-ui.yaml",
     "platform/authentik/blueprints/wg-portal.yaml", "platform/forgejo/customer-objects/bootstrap.sh",
     "platform/forgejo/support/bootstrap.sh", "platform/traefik/helmchartconfig.yaml",
-    "platform/wg-portal/config.yaml", "tests/cli_test/test_cli_test.py",
+    "platform/wg-portal/config.yaml",
 }
-MAKE_GONE_HISTORY = (RECORDS, "releases/", "CHANGELOG.md", "Makefile")
+MAKE_GONE_HISTORY = (RECORDS, "releases/", "CHANGELOG.md")
 _cli_names = set(re.findall(r'(?:cli|frame|step)\(\s*"([a-z0-9-]+)"', (ROOT / "cli/src/commands.rs").read_text()))
 _make_cmd = re.compile(r"(?<![\w/$.-])make\s+(?:(?:" + "|".join(sorted(map(re.escape, _cli_names | {"check"}), key=len,
                                                                      reverse=True)) + r")(?![\w-])|test\.[a-z])")
@@ -8432,10 +8450,10 @@ check(all(_dp_cases), f"docs_pages skips without MAINBUS_DOCS_DIR, fails with MA
       f"directory that is not the documentation's checkout (cases as expected: {_dp_cases})")
 release_ci_runs = [st.get("run") for st in yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
                    ["jobs"]["release"]["steps"]]
-check([r for r in release_ci_runs if r in ("bin/mainbus tools", "bin/mainbus lint", "bin/mainbus test")]
-      == ["bin/mainbus tools", "bin/mainbus lint", "bin/mainbus test"]
+check([r for r in release_ci_runs if r and r.startswith(("bin/mainbus tools", "bin/mainbus lint", "bin/mainbus test"))]
+      == ["bin/mainbus tools", "bin/mainbus lint", "bin/mainbus test --jobs $(nproc)"]
       and not [r for r in release_ci_runs if r and re.search(r"\bmake\b", r)],
-      "release.yml installs the pinned tools (Rust) before mainbus lint, then runs mainbus test, no make")
+      "release.yml installs the pinned tools (Rust) before mainbus lint, then runs every suite of mainbus test, no make")
 # The workflows ci.yml and release.yml run in this repository only, on
 # GitHub's hosted runners: every job carries its guard, so a fork or a copy
 # of the file runs nothing.
@@ -11008,7 +11026,7 @@ check(len(pf_files) >= 8 and all(f.is_file() for f in pf_files) and not pf_bad,
 pf_vars = yaml.safe_load((ROOT / "ansible/roles/preflight/vars/main.yml").read_text())
 for fact in ("hypervisor_check_problem", "env_power_up_problem", "env_secrets_records_problem",
              "env_secrets_age_problem", "generated_secrets_problem", "flux_access_problem",
-             "mainbus_ca_old_certificate_problem", "hcloud_nodes_check_problems"):
+             "hcloud_nodes_check_problems"):
     check(fact in pf_vars["preflight_problems"],
           f"the preflight reports {fact}")
 check(not [p for p in pf_files + [PLAYBOOKS / "preflight.yml", ROOT / "ansible/roles/preflight/vars/main.yml",
@@ -11693,7 +11711,7 @@ _gn_pod = _gn_dep["spec"]["template"]["spec"]
 _gn_ctr = _gn_pod["containers"][0]
 _gn_svc = _gn_docs.get(("Service", "datasource-filter"), {"spec": {}})
 _gn_np = _gn_docs.get(("NetworkPolicy", "mainbus-datasource-filter"), {"spec": {}})
-_gn_release = yaml.safe_load((ROOT / "releases/v0.2.0.yaml").read_text())
+_gn_release = release
 _gn_image = ((_gn_release.get("monitoring") or {}).get("datasource_filter") or {}).get("image")
 check(_gn_image and _gn_ctr.get("image") == _gn_image and "@sha256:" in _gn_image and len(_gn_pod["containers"]) == 1
       and not _gn_pod.get("initContainers"),
@@ -12345,6 +12363,7 @@ _cm = _hr_values("platform/cert-manager/helmrelease.yaml")
 _am = _hr_values("platform/monitoring-metrics/helmrelease.yaml")["alertmanager"]
 _pm = _hr_values("platform/monitoring-metrics/helmrelease.yaml")["prometheus"]
 _gfr = _hr_values("platform/monitoring-metrics/helmrelease.yaml")["grafana"]
+_lgm = _hr_values("platform/longhorn/helmrelease.yaml")["longhornGlobalManager"]
 # The grafana chart passes topologySpreadConstraints as written: the
 # selector must be its pods' own labels.
 _gf_sel = {"app.kubernetes.io/name": "grafana", "app.kubernetes.io/instance": "kube-prometheus-stack"}
@@ -12360,6 +12379,12 @@ _repl = {
                                 _spread(_cm["cainjector"].get("topologySpreadConstraints"))),
     "cert-manager webhook": (_cm["webhook"]["replicaCount"], _cm["webhook"]["podDisruptionBudget"],
                              _spread(_cm["webhook"].get("topologySpreadConstraints"))),
+    # Longhorn's chart writes the constraints as they are, so the selector
+    # must be its pods' own label.
+    "Longhorn global manager": (_lgm["replicas"], _lgm["podDisruptionBudget"],
+                                _spread(_lgm.get("topologySpreadConstraints"))
+                                and all(c.get("labelSelector", {}).get("matchLabels") == {"app": "longhorn-global-manager"}
+                                        for c in _lgm["topologySpreadConstraints"])),
     "Alertmanager": (_am["alertmanagerSpec"]["replicas"], _am["podDisruptionBudget"],
                      _am["alertmanagerSpec"].get("podAntiAffinity") == "hard"),
     "Prometheus": (_pm["prometheusSpec"]["replicas"], _pm["podDisruptionBudget"],

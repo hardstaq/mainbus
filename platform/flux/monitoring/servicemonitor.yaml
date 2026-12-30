@@ -1,6 +1,6 @@
 ---
 # The Flux Operator's metrics (Service flux-operator, port http, 8080; the
-# manifest of the operator v0.64.0 the release file pins). Besides its own,
+# manifest of the operator v0.65.0 the release file pins). Besides its own,
 # it serves flux_resource_info for every Flux object in the cluster, with the
 # Ready condition's status and reason, and whether it is suspended (its
 # internal/reporter/metrics.go). The object's namespace is

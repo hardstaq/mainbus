@@ -10,6 +10,9 @@
     stdin: "{{ (vpn_operator_peer_request | to_json) if vpn_operator_peer_method != 'GET' else omit }}"
     stdin_add_newline: false
   register: vpn_operator_peer_api
+  until: vpn_operator_peer_api.rc == 0
+  retries: "{{ 0 if vpn_operator_peer_method == 'POST' else vpn_operator_peer_api_retries }}"
+  delay: "{{ vpn_operator_peer_api_delay }}"
   changed_when: vpn_operator_peer_method != 'GET'
   # Judged by the caller on the HTTP status; a failed exec has none.
   failed_when: vpn_operator_peer_api.rc != 0

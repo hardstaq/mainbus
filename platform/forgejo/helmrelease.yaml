@@ -1,7 +1,7 @@
 ---
 # Git hosting, Forgejo Actions and the registry (the built-in
 # package and container registry): one Forgejo, ADR-0006. Keys are those of
-# the forgejo chart 17.3.3 (Forgejo 15.0.12 LTS), checked with helm template.
+# the forgejo chart 17.3.5 (Forgejo 15 LTS), checked with helm template.
 #
 # ${mainbus_domain}, ${forgejo_host} and the other variables are substituted
 # by Flux from the ConfigMap mainbus-environment (the environment's
@@ -34,7 +34,7 @@ spec:
     - kustomize:
         patches:
           # No Git over SSH (DISABLE_SSH below), so no ssh Service: chart
-          # 17.3.3 renders forgejo-ssh whatever the values say (no switch in
+          # 17.3.5 renders forgejo-ssh whatever the values say (no switch in
           # templates/gitea/ssh-svc.yaml), so it is deleted here.
           - target:
               kind: Service
@@ -49,7 +49,7 @@ spec:
           # The login source "MainBus" is registered by this native sidecar (an
           # init container with restartPolicy Always, Kubernetes 1.33 and
           # later), not by the chart's configure-gitea, so a pod that starts
-          # while authentik is down starts all the same. Chart 17.3.3 has
+          # while authentik is down starts all the same. Chart 17.3.5 has
           # extraContainers (plain containers) and no extra init
           # containers, hence the patch: appended after configure-gitea, so
           # the database is migrated before it runs.
@@ -84,7 +84,7 @@ spec:
                 value:
                   name: login-source
                   # Forgejo's own image, the chart's (image.digest below).
-                  image: code.forgejo.org/forgejo/forgejo:15.0.12-rootless@sha256:b670d7724274e1d5c7801b76017b7267e6e5432aa4fe8bed49f781d09476b9dd
+                  image: code.forgejo.org/forgejo/forgejo:15.0.15-rootless@sha256:976f532ed1953db0464b45f7efacaf5a28da77b57cd2ce56fb5c00a4bc2d8507
                   imagePullPolicy: IfNotPresent
                   restartPolicy: Always
                   command: [bash, -c]
@@ -283,14 +283,15 @@ spec:
           # yamllint enable rule:line-length
           # <<< Forgejo sign-in: the login source <<<
   values:
-    # Forgejo 15.0.12, rootless (runs as UID 1000; its built-in SSH server
-    # stays off, DISABLE_SSH below). The chart's appVersion; pinned by
-    # digest as well. Must match
+    # Forgejo 15.0.15, rootless (runs as UID 1000; its built-in SSH server
+    # stays off, DISABLE_SSH below). Newer than the chart, whose appVersion is
+    # 15.0.14, hence the tag; pinned by digest as well. Must match
     # releases/<version>.yaml (git.forgejo.image), and so must the
     # login-source sidecar's image (postRenderers above); mainbus test checks both.
     image:
       rootless: true
-      digest: sha256:b670d7724274e1d5c7801b76017b7267e6e5432aa4fe8bed49f781d09476b9dd
+      tag: 15.0.15
+      digest: sha256:976f532ed1953db0464b45f7efacaf5a28da77b57cd2ce56fb5c00a4bc2d8507
 
     # One replica, by design: more would need shared (RWX) storage
     # for repositories and a shared cache, session and queue
@@ -402,7 +403,7 @@ spec:
     # (platform-rw.mainbus-db.svc:5432 has endpoints only then) before anything
     # else runs, so after a cold start configure-gitea's `gitea migrate` does
     # not fail and restart until the database is up
-    # (platform/db/README.md, "Start order"). Chart 17.3.3 has no extra init containers: initPreScript is
+    # (platform/db/README.md, "Start order"). Chart 17.3.5 has no extra init containers: initPreScript is
     # copied to the start of its first init container, init-directories,
     # which runs Forgejo's own image with the chart's init resources. bash's
     # /dev/tcp; mainbus test checks it.

@@ -1,6 +1,6 @@
 ---
 # Runs the vpn_operator_peer role itself against a stub kubectl
-# (stub_kubectl.py), which answers like wg-portal v2.3.1's REST API: the
+# (stub_kubectl.py), which answers like wg-portal v2.4.0's REST API: the
 # first run creates the interface, the peer and the client file; a second run
 # changes nothing; a lost client file is fetched again without a new peer; an
 # interface changed by hand is put back; and with Flux not Ready yet the role
@@ -17,6 +17,7 @@
       vpn_operator_peer_conf: "{{ conf }}"
       vpn_operator_peer_ready_timeout: 2
       vpn_operator_peer_poll_delay: 1
+      vpn_operator_peer_api_delay: 0
   tasks:
     - name: Create the stub directory
       ansible.builtin.tempfile:
@@ -61,6 +62,14 @@
         dest: "{{ stub_dir }}/{{ item }}"
         mode: "0644"
       loop: [ready, vpn-dns-available]
+
+    # An upgrade restarts wg-portal while the role runs: the first run has to
+    # get through two refused calls.
+    - name: The pod of wg-portal is restarting
+      ansible.builtin.copy:
+        content: "2"
+        dest: "{{ stub_dir }}/restarting"
+        mode: "0644"
 
     - name: First run
       ansible.builtin.include_role:

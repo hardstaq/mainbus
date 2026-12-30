@@ -323,9 +323,9 @@ rke2_server_ci_seccomp_profile: mainbus-ci-buildkit.json
 # syscalls the additions. mainbus test fails when the release's RKE2 or
 # BuildKit is another, until the profile is generated and run again.
 rke2_server_ci_seccomp_made_for:
-  rke2: v1.36.7+rke2r1
-  containerd: v2.3.7
-  buildkit: v0.35.1
+  rke2: v1.36.8+rke2r1
+  containerd: v2.3.8
+  buildkit: v0.35.2
 # The profile is for x86_64 nodes only (its architectures, and syscall
 # names such as arch_prctl): tasks/seccomp.yml refuses another node.
 rke2_server_ci_seccomp_arch: x86_64

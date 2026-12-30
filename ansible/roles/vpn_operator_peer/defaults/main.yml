@@ -27,6 +27,11 @@ vpn_operator_peer_namespace: mainbus-vpn
 vpn_operator_peer_ready_timeout: 1800
 # Seconds between two checks; each one prints a retry line in `mainbus up`.
 vpn_operator_peer_poll_delay: 20
+# An upgrade restarts wg-portal's one pod while this role runs, so a call that
+# does not reach its API is repeated, this many times and seconds apart. Not a
+# POST: it may have made its peer before the connection broke.
+vpn_operator_peer_api_retries: 12
+vpn_operator_peer_api_delay: 15
 
 # The server interface, created through the API if it does not exist, and
 # put back to these values if they were changed by hand. wg-portal generates

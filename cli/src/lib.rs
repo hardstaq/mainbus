@@ -16,6 +16,7 @@ pub mod config;
 pub mod root;
 pub mod run;
 pub mod targets;
+pub mod version;
 
 /// The documentation's address, for the links a message gives: a page is
 /// `{DOCS_URL}/<page>.html` (the same constant as bin/mainbus and

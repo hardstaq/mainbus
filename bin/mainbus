@@ -85,7 +85,7 @@ if [[ -z $bin ]]; then
       # them, the way `bin/mainbus tools --release newest` installs them.
       echo "bin/mainbus: no pinned Rust in $tools to build the CLI (cli/) with: installing the newest release's pinned tools first." >&2
       (cd "$ROOT" && uv sync --inexact --quiet \
-        && uv run ansible-galaxy collection install -r requirements.yml -p .collections \
+        && scripts/collections.sh \
         && uv run ansible-playbook -i ansible/inventory -i examples/environments/libvirt-sample/inventory \
           ansible/playbooks/secrets-init.yml --tags tools -e "mainbus_release=${tools##*/}") >&2 || exit 1
     fi

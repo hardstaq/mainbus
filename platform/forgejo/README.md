@@ -6,8 +6,8 @@ registry: one Forgejo (ADR-0006). The jobs of Actions run on the runners of
 
 | | |
 |---|---|
-| Forgejo | 15.0.12, the current LTS (supported until 15 July 2027); image `code.forgejo.org/forgejo/forgejo:15.0.12-rootless`, pinned by digest |
-| Chart | `forgejo` 17.3.3 from `oci://code.forgejo.org/forgejo-helm/forgejo` (the official forgejo-helm chart), through an `OCIRepository` pinned by digest |
+| Forgejo | 15.0.15, the current LTS (supported until 15 July 2027); image `code.forgejo.org/forgejo/forgejo:15.0.15-rootless`, pinned by digest (chart 17.3.5 defaults to 15.0.14) |
+| Chart | `forgejo` 17.3.5 from `oci://code.forgejo.org/forgejo-helm/forgejo` (the official forgejo-helm chart), through an `OCIRepository` pinned by digest |
 | Web | `https://git.<domain>`, Ingress class `traefik`, certificate from `mainbus-ca` (declared in `certificate/`) |
 | Sign-in | local user name and password (break-glass `mainbus-admin`), or "Sign in with `MainBus`": login source `MainBus`, OIDC application `forgejo` ([blueprint](../authentik/blueprints/forgejo.yaml)) |
 | Git | over HTTPS only, `https://git.<domain>/<owner>/<repo>.git` with an access token; no Git over SSH ("Git over HTTPS") |
@@ -20,7 +20,7 @@ registry: one Forgejo (ADR-0006). The jobs of Actions run on the runners of
 | Support | organisation `mainbus-support`, repository `support`: tickets as issues (ADR-0025, "Support organisation" below) |
 | Customer objects | organisation `mainbus-operator` (operator only), repository `customer-objects`: the customer namespaces Flux applies (ADR-0024, "Customer objects" below) |
 
-Versions come from [releases/v0.2.0.yaml](../../releases/v0.2.0.yaml)
+Versions come from [the release file](../../releases)
 (`git.forgejo`); `mainbus test` fails if the OCIRepository's tag or digest,
 or the image digest, drift from it.
 
@@ -167,7 +167,7 @@ password) and a button **Sign in with `MainBus`**. Users choose.
   flag. That is worse than it looks: the chart's `configure_admin_user`
   looks for the account in `forgejo admin user list --admin`, does not
   find it, tries to create it, fails because the name exists, and the pod
-  does not start (chart 17.3.3, `scripts/configure_gitea.sh.tpl`). Two ways
+  does not start (chart 17.3.5, `scripts/configure_gitea.sh.tpl`). Two ways
   to link remain and both need the local password: the linking page
   Forgejo shows when authentik sends no email or user name, and a signed-in
   local user following the `MainBus` button. **Never link `mainbus-admin` to a
@@ -211,7 +211,7 @@ authentik is down. Without it that container prints `no oauth
 configuration... skipping.` and leaves login sources alone. The source is
 registered by `login-source`, a native sidecar (an init container with
 `restartPolicy: Always`, Kubernetes 1.33 and later) that the HelmRelease's
-`postRenderers` append after `configure-gitea`. Chart 17.3.3 has
+`postRenderers` append after `configure-gitea`. Chart 17.3.5 has
 `extraContainers` (plain containers) and no extra init containers, hence the
 patch.
 
@@ -264,7 +264,7 @@ patch.
   then calls `oauth2.ResetOAuth2` and tries again, so the first click
   after authentik is back works. The same path covers a source the sidecar adds
   after the server started.
-- **The other init containers** (chart 17.3.3,
+- **The other init containers** (chart 17.3.5,
   `templates/gitea/deployment.yaml`, `scripts/`): `init-directories`
   (directories, and MainBus's wait for the database, `initPreScript`),
   `init-app-ini` (writes `app.ini` from the values and Secrets) and

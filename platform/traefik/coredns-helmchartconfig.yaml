@@ -1,7 +1,7 @@
 ---
 # Cluster DNS for the VPN entrypoint (ADR-0026). CoreDNS is installed by RKE2
 # (the rke2-coredns HelmChart it ships); this overrides its values. Keys are
-# those of rke2-coredns 1.50.804, the chart v1.36.7+rke2r1 ships
+# those of rke2-coredns 1.50.805, the chart v1.36.8+rke2r1 ships
 # (releases/<version>.yaml, networking.coredns); its default server block is
 # 1.47.102's.
 #

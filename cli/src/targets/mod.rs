@@ -1,5 +1,4 @@
-//! The commands the CLI runs itself (ADR-0043): what the Makefile's recipes
-//! did before make was removed, each step a program
+//! The commands the CLI runs itself (ADR-0043): each step is a program
 //! started with its arguments, no shell between the operator's values and
 //! it. The frame's verbs (up, down, ...) are started here too: as `mainbus
 //! run <verb>`, this binary again, which holds the lock, the Lease and the
@@ -45,7 +44,7 @@ pub fn code(status: ExitStatus) -> u8 {
 }
 
 /// Where the resolver says the environment is (scripts/mainbus_locate.py,
-/// `locate <env> --live --field ...`), what the Makefile's LOCATED held.
+/// `locate <env> --live --field ...`).
 #[derive(Debug, Clone, Default)]
 pub struct Located {
     pub data_root: String,
@@ -198,7 +197,7 @@ impl Ctx {
     }
 
     /// The pinned tools of the newest release (scripts/tools-bin.sh), what
-    /// lint, test and Rust use: MAINBUS_BIN when set, as the Makefile took it.
+    /// lint, test and Rust use: MAINBUS_BIN when set.
     pub fn mainbus_bin(&mut self) -> String {
         if self.mainbus_bin.is_none() {
             let found = crate::run::var("MAINBUS_BIN").unwrap_or_else(|| {
@@ -214,7 +213,7 @@ impl Ctx {
     }
 
     /// The environment's paths, from the resolver, once: an example
-    /// environment is refused (--live), as by the Makefile.
+    /// environment is refused (--live).
     pub fn located(&mut self) -> Step<Located> {
         if let Some(l) = &self.located {
             return Ok(l.clone());
@@ -290,9 +289,10 @@ impl Ctx {
         Ok(())
     }
 
-    /// The pinned Ansible collections (requirements.yml) into .collections.
+    /// The pinned Ansible collections (requirements.yml) into .collections,
+    /// when they are not there already.
     fn collections(&self) -> Step {
-        self.run(self.uv(&["ansible-galaxy", "collection", "install", "-r", "requirements.yml", "-p", ".collections"]))
+        self.run(self.command("scripts/collections.sh"))
     }
 
     /// The step before lint, test and what runs Python of the checkout:
@@ -477,12 +477,7 @@ pub fn run(ctx: &mut Ctx) -> Step {
         // The toolchain.
         "deps" => {
             ctx.need_uv()?;
-            // The flag, else DEPS_EXTRAS exported, as the Makefile's ?= took it.
-            let extras = ctx
-                .val("DEPS_EXTRAS")
-                .map(String::from)
-                .or_else(|| crate::run::var("DEPS_EXTRAS"))
-                .unwrap_or_else(|| "libvirt hcloud".to_string());
+            let extras = ctx.val("DEPS_EXTRAS").unwrap_or("libvirt hcloud").to_string();
             let mut c = ctx.command("uv");
             c.arg("sync");
             for e in extras.split_whitespace() {
@@ -493,7 +488,6 @@ pub fn run(ctx: &mut Ctx) -> Step {
         }
         "deps-lint" => ctx.deps_lint(),
         "tools" => tools(ctx),
-        "rust-ready" => ctx.rust_ready(),
         "rust-lint" => rust_lint(ctx),
         "rust-test" => rust_test(ctx),
         "cli-install" => cli_install(ctx),
@@ -591,7 +585,6 @@ pub fn run(ctx: &mut Ctx) -> Step {
             c.arg("ansible/playbooks/secrets-init.yml");
             ctx.run(c)
         }
-        "secrets-ready" => secrets_ready(ctx).map(drop),
         "secret-new" | "secret-edit" | "secret-set" => secret(ctx),
         "secret-updatekeys" => secret_updatekeys(ctx),
         "hcloud-operator-recipients" | "hcloud-token-set" => hcloud_token(ctx),
@@ -599,9 +592,16 @@ pub fn run(ctx: &mut Ctx) -> Step {
         "aws-bootstrap" => aws_bootstrap(ctx),
 
         // MainBus's image and its releases.
-        "image-builder" | "image" | "image-oci" => image::run(ctx),
+        "image" | "image-oci" => image::run(ctx),
         "image-check" => ctx.run(ctx.command("scripts/image-check.sh")),
         "release-tag" => release_tag(ctx),
+        "pins" => {
+            let mut c = ctx.uv(&["python", "scripts/pins.py"]);
+            if ctx.yes("CHECK") {
+                c.arg("--check");
+            }
+            ctx.run(c)
+        }
 
         other => refuse(format!("mainbus {other}: not a command the CLI runs (mainbus --help)")),
     }
@@ -750,13 +750,12 @@ fn has_placeholder(text: &str, env: &str) -> bool {
 /// The pinned sops and the age key of the environment, and its recipient
 /// in .sops.yaml (secrets-init writes them): checked before every secret
 /// command. The pinned sops is the environment's release's, never one on
-/// PATH; SOPS and AGE_KEY exported name others, as the Makefile's ?= took
-/// them.
+/// PATH, unless SOPS names one; the key is always the environment's own.
 fn secrets_ready(ctx: &mut Ctx) -> Step<(Located, String, String)> {
     let l = ctx.located()?;
     let env = ctx.env_name().to_string();
     let sops = crate::run::var("SOPS").unwrap_or_else(|| format!("{}/sops", l.bin_dir));
-    let age_key = crate::run::var("AGE_KEY").unwrap_or_else(|| format!("{}/age.key", l.secrets_dir));
+    let age_key = format!("{}/age.key", l.secrets_dir);
     if !crate::run::executable(Path::new(&sops)) || !Path::new(&age_key).is_file() {
         return refuse(format!("No pinned sops or no age key for {env}: mainbus secrets-init -e {env}"));
     }

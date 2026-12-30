@@ -81,6 +81,8 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).parents[2]
+sys.path.append(str(ROOT / "tests"))
+import newest_release  # noqa: E402
 BP_DIR = ROOT / "platform/authentik/blueprints"
 BLUEPRINTS = ["groups.yaml", "customer-admins.yaml", "customer-groups.yaml", "authentik-alerts.yaml"]
 BP_NAMES = ["MainBus - Groups", "MainBus - Customer admins", "MainBus - Customer groups",
@@ -110,7 +112,7 @@ def sh(*args, input=None, timeout=300, check_rc=True):
 
 
 def releases():
-    doc = yaml.safe_load((ROOT / "releases/v0.2.0.yaml").read_text())
+    doc = yaml.safe_load(newest_release.PATH.read_text())
     return doc["identity"]["authentik"]["image"], doc["db"]["postgresql"]["image"]
 
 

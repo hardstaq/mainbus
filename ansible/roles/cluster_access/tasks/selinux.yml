@@ -4,8 +4,9 @@
 # authentication config file: permission denied" every minute and never
 # reloads a changed file. RKE2's own files the API server watches carry
 # container_var_lib_t; give this directory the same type. Checked and set on
-# every run, so a relabel of the node cannot leave it wrong for long. Used by
-# tasks/main.yml and tasks/first_start.yml.
+# every run, and at every start of RKE2 by the drop-in below: an OS update can
+# relabel the node at its next boot. Used by tasks/main.yml and
+# tasks/first_start.yml.
 - name: Read the SELinux type of the authentication configuration
   ansible.builtin.command:
     cmd: stat -c '%C' {{ cluster_access_host_dir }} {{ cluster_access_host_dir }}/{{ cluster_access_config_name }}
@@ -18,4 +19,26 @@
   when: >-
     cluster_access_selinux.stdout_lines
     | reject('search', ':' ~ cluster_access_selinux_type ~ ':') | list | length > 0
+  changed_when: true
+
+- name: Create the directory of RKE2's unit drop-ins
+  ansible.builtin.file:
+    path: "{{ cluster_access_unit_dropin_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Have every start of RKE2 label the directory
+  ansible.builtin.template:
+    src: rke2-server-selinux.conf.j2
+    dest: "{{ cluster_access_unit_dropin_dir }}/60-mainbus-cluster-access.conf"
+    mode: "0644"
+  register: cluster_access_unit_dropin
+
+# Loads the unit's new text; restarts nothing. Here and not in a handler: this
+# file runs before RKE2's restart in the same play. The command, not the
+# module, so the tests' stub answers it.
+- name: Load RKE2's changed unit  # noqa: command-instead-of-module no-handler
+  ansible.builtin.command:
+    cmd: systemctl daemon-reload
+  when: cluster_access_unit_dropin is changed
   changed_when: true

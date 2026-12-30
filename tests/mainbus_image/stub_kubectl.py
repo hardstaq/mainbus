@@ -144,6 +144,12 @@ def main(argv):
                     f.write(value)
             return 0
     if "port-forward" in args:
+        # Forgejo's pod restarting: as many refused calls as the file says.
+        down = os.path.join(HERE, "restarting")
+        left = int(open(down).read()) if os.path.exists(down) else 0
+        if left:
+            open(down, "w").write(str(left - 1))
+            sys.exit("error: unable to forward port because pod is not running. Current status=Pending")
         server = ThreadingHTTPServer(("127.0.0.1", 0), Registry)
         print(f"Forwarding from 127.0.0.1:{server.server_address[1]} -> 3000", flush=True)
         server.serve_forever()

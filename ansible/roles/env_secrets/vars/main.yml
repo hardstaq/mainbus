@@ -69,7 +69,7 @@ env_secrets_records:
       with a new RKE2 token no node can join the cluster again (while SSH works, a server still has it
       in /var/lib/rancher/rke2/server/token).
   - file: "{{ mainbus_ca_root_key }}"
-    replaceable: "{{ env_secrets_allow_new_ca | bool or env_secrets_ca_legacy | bool }}"
+    replaceable: "{{ env_secrets_allow_new_ca | bool }}"
     cost: >-
       every client trusts the environment's root CA (browsers, the nodes, the API server, the pods), and a
       new root would be a new CA: every workstation and device trusts it again (mainbus trust-ca) and every
@@ -82,13 +82,3 @@ env_secrets_records_missing_items: >-
      | rejectattr('replaceable') | rejectattr('file', 'file') | list }}
 env_secrets_records_missing: "{{ env_secrets_records_missing_items | map(attribute='file') | list }}"
 env_secrets_records_missing_cost: "{{ env_secrets_records_missing_items | map(attribute='cost') | list }}"
-
-# The migration from the in-cluster CA (ADR-0030, "Migration"): before the
-# root moved out of the cluster, `mainbus trust-ca` copied the cluster's CA to
-# mainbus-ca.crt. That copy, a certificate without the root's marker OU,
-# with no root key next to it, is today's CA and not a lost root: the first
-# mainbus up replaces it with the new root.
-env_secrets_ca_marker: Root CA outside the cluster
-env_secrets_ca_legacy: >-
-  {{ env_secrets_ca_subject.rc | default(1) == 0
-     and env_secrets_ca_subject.stdout is not search('OU *= *' ~ env_secrets_ca_marker) }}

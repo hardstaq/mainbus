@@ -1,6 +1,6 @@
 ---
 # One case of stub_run.yml. A case with ca: sets the cluster's state from
-# scratch (old: the in-cluster CA and its certificates, none: a fresh
+# scratch (old: another root's CA and its certificates, none: a fresh
 # cluster); without it, the state the previous case left goes on.
 - name: Set the cluster's state ({{ case.name }})
   ansible.builtin.copy:
@@ -26,7 +26,6 @@
     fixtures:
       old:
         ca: "mainbus-ca|{{ old_b64 }}|{{ old_b64 }}"
-        old: "{{ case.old | default('') }}"
         certs.json: "{{ cert }}"
         tls: |
           cert-manager/mainbus-ca|{{ old_b64 }}|{{ old_b64 }}
@@ -40,7 +39,6 @@
           mainbus-other|other|Running|ReplicaSet| other-tls
       none:
         ca: ""
-        old: ""
         tls: ""
         pods: ""
 
@@ -79,8 +77,7 @@
   ansible.builtin.assert:
     that:
       - lookup('ansible.builtin.file', state ~ '/calls').splitlines() | map('trim') | list == case.calls
-      - (case.refused | default('')) == '' and case_result == ''
-        or (case.refused | default('')) != '' and case_result is search(case.refused)
+      - case_result == ''
     fail_msg: >-
       {{ case.name }}: calls {{ lookup('ansible.builtin.file', state ~ '/calls').splitlines() }},
       result '{{ case_result }}'

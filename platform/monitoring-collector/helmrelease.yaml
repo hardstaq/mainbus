@@ -15,7 +15,7 @@ spec:
     spec:
       chart: alloy
       # Must match releases/<version>.yaml (monitoring.alloy).
-      version: 1.16.0
+      version: 1.16.1
       sourceRef:
         kind: HelmRepository
         name: grafana

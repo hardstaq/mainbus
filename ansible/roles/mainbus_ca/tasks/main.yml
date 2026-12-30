@@ -31,18 +31,6 @@
       and run mainbus up again.
     quiet: true
 
-# The old in-cluster root's Certificate (tasks/old_certificate.yml): the
-# preflight read it already when the cluster answered then; read again here,
-# where a fresh environment's Flux has just applied what is pushed.
-- name: Look for the old in-cluster root Certificate
-  ansible.builtin.include_tasks: old_certificate.yml
-
-- name: Stop while the old in-cluster root still exists
-  ansible.builtin.assert:
-    that: mainbus_ca_old_certificate_problem | length == 0
-    fail_msg: "{{ mainbus_ca_old_certificate_problem }}"
-    quiet: true
-
 # Public keys only: tls.crt and ca.crt, never tls.key.
 - name: Read the intermediate in the cluster
   ansible.builtin.command:

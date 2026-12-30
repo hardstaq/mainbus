@@ -1,0 +1,10 @@
+# Managed by MainBus (node_base, ADR-0038 "Addresses"). Changes here are
+# overwritten.
+#
+# keepalived may run its scripts only while they carry this SELinux type. An
+# OS update that brings a new SELinux policy relabels the node at its next
+# boot and gives them back etc_t: the etcd check then fails, keepalived stays
+# in FAULT and this server can no longer take the VPN address. So every start
+# labels them again. "+": outside the unit's sandbox, where /etc is read-only.
+[Service]
+ExecStartPre=+/usr/bin/chcon -t keepalived_unconfined_script_exec_t {{ node_base_keepalived_dir }}/etcd-health {{ node_base_keepalived_dir }}/notify

@@ -13,6 +13,9 @@
     stdin: "{{ mainbus_image_account.password }}"
   environment: "{{ mainbus_image_script_env }}"
   register: mainbus_image_check
+  until: mainbus_image_check.rc == 0 or 'answered 401' in mainbus_image_check.stderr
+  retries: "{{ mainbus_image_registry_retries }}"
+  delay: "{{ mainbus_image_registry_delay }}"
   changed_when: false
   failed_when: false
   no_log: true
@@ -88,6 +91,10 @@
         stdin: "{{ mainbus_image_account.password }}"
       environment: "{{ mainbus_image_script_env }}"
       register: mainbus_image_pushed
+      # Blobs already there are skipped, so a repeated push goes on where it broke.
+      until: mainbus_image_pushed.rc == 0 or 'answered 401' in mainbus_image_pushed.stderr
+      retries: "{{ mainbus_image_registry_retries }}"
+      delay: "{{ mainbus_image_registry_delay }}"
       changed_when: mainbus_image_pushed.rc == 0
       failed_when: false
       no_log: true

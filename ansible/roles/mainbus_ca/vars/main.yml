@@ -1,14 +1,4 @@
 ---
-# tasks/old_certificate.yml: what to do while the old in-cluster root's
-# Certificate still exists (ADR-0030, "Migration").
-mainbus_ca_old_certificate_message: >-
-  The Certificate cert-manager/mainbus-ca (the old in-cluster root)
-  still exists, so cert-manager would overwrite the intermediate. Push
-  the change that removed it from platform/mainbus-ca, wait for
-  `kubectl -n flux-system get kustomization mainbus-ca` to be Ready at
-  that revision (Flux prunes the Certificate and keeps the Secret), then
-  run mainbus up again (ADR-0030, "Migration"). Nothing was changed.
-
 # The Secret cert-manager/mainbus-ca as read from the cluster, public keys
 # only: "<name>|<tls.crt base64>|<ca.crt base64>", empty when it does not
 # exist (tasks/main.yml).

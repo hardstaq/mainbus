@@ -1,6 +1,6 @@
 ---
 # The CDI custom resource (cluster-scoped): cdi-operator installs the
-# Containerized Data Importer 1.66.1 from it, which imports VM disks into
+# Containerized Data Importer 1.67.0 from it, which imports VM disks into
 # PVCs (DataVolumes). Starts from the release's cdi-cr.yaml; keys checked
 # against the CDI CRD in ../operators/cdi/cdi-operator.yaml (kubeconform).
 apiVersion: cdi.kubevirt.io/v1beta1
@@ -25,7 +25,7 @@ spec:
   # The CDI resource cannot be deleted while DataVolumes exist: CDI's
   # webhook refuses. Unset (no default) lets it go, and the uninstall deletes
   # the DataVolume CRD, every DataVolume and the volumes they own
-  # (release-v1.66, pkg/apiserver/webhooks/cdi-validate.go). ../README.md,
+  # (release-v1.67, pkg/apiserver/webhooks/cdi-validate.go). ../README.md,
   # "Turning the VM component on and off".
   uninstallStrategy: BlockUninstallIfWorkloadsExist
   # One replica of apiserver, controller and uploadproxy each: CDI's default

@@ -1,5 +1,4 @@
-"""How mainbus test picks its suites, and that the Makefile runs nothing,
-offline. Part of mainbus test.
+"""How mainbus test picks its suites, offline. Part of mainbus test.
 
 mainbus test runs every suite of tests/suites.toml unless --suite names
 some, one at a time unless --jobs says more, and --suite list only prints
@@ -16,16 +15,11 @@ suites, and for real where the CLI stops before any:
 - for real, on a throwaway checkout whose tests/suites.toml has suites of
   `true`, `false` and `sleep`: one at a time it stops at the first failure
   with its status; with --jobs 2 it starts no new suite after a failure,
-  lets the running ones end and prints each suite's output as one block;
-- MainBus has no make targets: the Makefile, a stub, says which mainbus command to run
-  for any target and runs nothing, whatever its command line holds
-  (skipped, and said so, where make is not installed: the workstation
-  needs it no more).
+  lets the running ones end and prints each suite's output as one block.
 """
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,11 +50,6 @@ def check(cond, msg):
 def mainbus(*args, env=None):
     return subprocess.run([*MAINBUS, *args], cwd=ROOT, env={**ENV, **EXTRA, **(env or {})}, capture_output=True,
                           text=True, timeout=120)
-
-
-def make(*args, env=None):
-    return subprocess.run(["make", "--no-print-directory", *args], cwd=ROOT, env={**ENV, **EXTRA, **(env or {})},
-                          capture_output=True, text=True, timeout=120)
 
 
 def runs(out):
@@ -179,6 +168,8 @@ with tempfile.TemporaryDirectory(prefix="mainbus-cli-test-") as tmp:
         (fake / d).mkdir()
     (fake / "cli/Cargo.toml").write_text("")
     (fake / "bin/mainbus").write_text("#!/bin/sh\nexit 99\n")
+    (fake / "scripts/collections.sh").write_text("#!/bin/sh\nexit 0\n")
+    (fake / "scripts/collections.sh").chmod(0o755)
     (fake / "scripts/mainbus_locate.py").write_text("")
     (fake / "tests/suites.toml").write_text(FAKE_SUITES)
     for f in ("bin/mainbus", "stub/uv"):
@@ -213,36 +204,6 @@ with tempfile.TemporaryDirectory(prefix="mainbus-cli-test-") as tmp:
     check(r.returncode == 0 and sorted(b) == ["good", "last", "slow"] and b.get("last") == "last-ran\n"
           and "only slow good last ran" in r.stdout,
           f"--jobs 2 with passing suites: every one runs, exit 0 (exit {r.returncode}, {list(b)}) {r.stderr[-200:]}")
-
-# MainBus has no make targets: the Makefile only says which mainbus command to run, for
-# any target, and runs nothing; no value of make's command line reaches a
-# shell, not even through the environment make gives a recipe. Only where
-# make is installed: a workstation no longer needs it
-# (https://docs.hardstaq.com/mainbus/new-workstation.html).
-if shutil.which("make") is None:
-    print("SKIP the Makefile stub's checks: no make on PATH (a workstation needs it no more)")
-    sys.exit(1 if failures else 0)
-canary = ROOT / ".make-env-canary"
-canary.unlink(missing_ok=True)
-r = make("test", "SUITE=bin,render", "JOBS=8")
-check(r.returncode == 2 and "MainBus has no make targets" in r.stderr and "run bin/mainbus test instead" in r.stderr
-      and not r.stdout and not runs(r.stdout), f"make test says to run bin/mainbus test, runs no suite {r.stderr[-200:]}")
-r = make()
-check(r.returncode == 2 and "MainBus has no make targets" in r.stderr and "bin/mainbus --help" in r.stderr, "make alone says MainBus has no make targets")
-r = make("rebuild", "ENV=lab", "NODE=a'b;touch .make-env-canary", "FORCE=yes")
-check(r.returncode == 2 and "run bin/mainbus rebuild -e lab instead" in r.stderr and not canary.exists(),
-      f"make rebuild ENV=lab NODE=... runs nothing {r.stderr[-200:]}")
-for bad in ("x;touch .make-env-canary", "a b", "$(shell touch .make-env-canary)", "x'y", "HLAB", "h_lab",
-            "x`touch .make-env-canary`", "lab\\#;touch .make-env-canary", "lab\\#`touch .make-env-canary`", "lab\\#",
-            "lab#x", "lab\\", "lab,x", "lab)x"):
-    r = make("up", f"ENV={bad}", "NODE=$(shell touch .make-env-canary)")
-    check(r.returncode == 2 and "MainBus has no make targets" in r.stderr and " -e " not in r.stderr and not canary.exists(),
-          f"ENV={bad!r} is left out of the message and nothing runs")
-for target in ("$(shell touch .make-env-canary)", "x;touch .make-env-canary", "`touch .make-env-canary`"):
-    r = make(target)
-    check(r.returncode == 2 and "run bin/mainbus <command> instead" in r.stderr and not canary.exists(),
-          f"a target {target!r} is left out of the message and nothing runs")
-canary.unlink(missing_ok=True)
 
 if failures:
     print(f"\n{len(failures)} check(s) failed")

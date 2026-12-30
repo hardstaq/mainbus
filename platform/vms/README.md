@@ -15,7 +15,7 @@ start, console, node maintenance, and a restore of its disk ("A test VM", "Limit
 | | |
 |---|---|
 | KubeVirt | 1.10.0, operator manifest `kubevirt-operator.yaml` of the release, vendored unchanged; `virt-operator` pinned by digest |
-| CDI | 1.66.1, operator manifest `cdi-operator.yaml` of the release, vendored unchanged; `cdi-operator` pinned by digest |
+| CDI | 1.67.0, operator manifest `cdi-operator.yaml` of the release, vendored unchanged; `cdi-operator` pinned by digest |
 | Storage | StorageClass `longhorn-migratable` (ReadWriteMany, Block, `migratable: "true"`), ADR-0015; CDI's virt-default class, CSI clone ("CDI's storage") |
 | Command line | `virtctl` 1.10.0 in the pinned workstation tools (`~/.cache/mainbus/bin/<release>`) |
 | UI | Headlamp with the community plugin `stianfro-headlamp-kubevirt` 0.1.0 ([headlamp README](../headlamp/README.md), "KubeVirt plugin") |
@@ -23,7 +23,7 @@ start, console, node maintenance, and a restore of its disk ("A test VM", "Limit
 | Flux Kustomizations | `namespaces`, then `vms-operators` (`operators/`), then `vms` (`instance/`, also after `longhorn`) |
 | Example | [examples/cirros-vm.yaml](examples/cirros-vm.yaml), never applied by Flux |
 
-Versions come from [releases/v0.2.0.yaml](../../releases/v0.2.0.yaml)
+Versions come from [the release file](../../releases)
 (`vms`, `toolchain.workstation.virtctl`, `cluster_ui.headlamp.plugins.kubevirt`).
 `mainbus test` fails if a vendored manifest differs from the release's
 (`manifest_sha256`), if the operator images or the version the manifests
@@ -118,7 +118,7 @@ reconciles itself, and rates each class for virtualization in the metric
 ReadWriteMany and a smart clone (snapshot or CSI clone); the alert
 `CDIDefaultStorageClassDegraded` fires while neither the cluster default
 class nor the virt-default class is free of that rating. In CDI
-1.66.1's source: `pkg/controller/storageprofile-controller.go` (`computeMetrics`,
+1.67.0's source: `pkg/controller/storageprofile-controller.go` (`computeMetrics`,
 `hasSmartClone`, `reconcileCloneStrategy`) and
 `pkg/monitoring/rules/alerts/operator.go`.
 
@@ -150,7 +150,7 @@ each snapshot is a Longhorn backup to the backup store (ADR-0045;
 (VolumeSnapshots)"). CDI's own pick, when a class has no annotation and its
 profile no `cloneStrategy`, is `snapshot` as soon as a VolumeSnapshotClass of
 the class's driver exists, and `copy` (host-assisted) when none does (CDI
-1.66.1, `pkg/controller/clone/planner.go`). With `bak`, a `snapshot` clone
+1.67.0, `pkg/controller/clone/planner.go`). With `bak`, a `snapshot` clone
 would be a backup to the store and a restore, slow and through the gateway. So
 `longhorn` and `longhorn-nobackup` carry `cdi.kubevirt.io/clone-strategy:
 copy` (on `longhorn` through Longhorn's chart, `persistence.annotations`);
@@ -299,7 +299,7 @@ KubeVirt and CDI ship ClusterRoles that aggregate into Kubernetes' `admin`,
 
 From KubeVirt 1.9.1's `pkg/virt-operator/resource/generate/rbac/cluster.go`
 (1.10.0 only adds `virtualmachines/removememorydump` to admin and edit)
-and CDI 1.66.1's `pkg/operator/resources/cluster/rbac.go`. CDI also lets
+and CDI 1.67.0's `pkg/operator/resources/cluster/rbac.go`. CDI also lets
 every authenticated user read `cdiconfigs` and `storageprofiles`
 (`cdi.kubevirt.io:config-reader`). In Headlamp, viewers see the plugin's
 lists and details; its action buttons and the console fail with the API's
@@ -503,7 +503,7 @@ So:
   VMs and DataVolumes present and the uninstall deletes them, with the
   volumes the DataVolumes own (KubeVirt release-1.10,
   `pkg/virt-operator/webhooks/webhook.go`: an empty strategy passes; CDI
-  release-v1.66, `pkg/apiserver/webhooks/cdi-validate.go`: only this value
+  release-v1.67, `pkg/apiserver/webhooks/cdi-validate.go`: only this value
   checks for DataVolumes). With it, even a `kubectl delete` by hand is
   refused while VMs, VM instances, VM instance replica sets or DataVolumes
   exist.

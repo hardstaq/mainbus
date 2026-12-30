@@ -16,7 +16,7 @@
 # - whatever the issuer: no platform hostname or api.<domain>, and no
 #   wildcard covering one. Traefik picks the certificate it serves by the
 #   names in it, among every Ingress's Secret, whichever namespace
-#   (Traefik v3.7, pkg/tls/certificate_store.go, GetBestCertificate), so a
+#   (Traefik v3.8, pkg/tls/certificate_store.go, GetBestCertificate), so a
 #   customer certificate for auth.<domain> could be served for authentik and
 #   break it, even if nobody trusts it;
 # - an Issuer of the namespace itself: no further rule. Its CA key or ACME

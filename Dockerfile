@@ -29,7 +29,7 @@
 # need. No rustup call, no other target.
 FROM docker.io/library/rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
 ARG RUST_VERSION=1.100.1
-ARG VERSION=v0.2.0-dev
+ARG VERSION=v0.2.1
 WORKDIR /src
 # Refuse a base image whose Rust is not the pinned one.
 RUN test "$(rustc --version | cut -d' ' -f2)" = "${RUST_VERSION}"

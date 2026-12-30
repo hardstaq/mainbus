@@ -5,7 +5,7 @@ environment's `logs.retention`.
 
 | | |
 |---|---|
-| What | Loki 3.7.11, chart `loki` 21.6.5 of grafana-community (the release file's `monitoring.loki`), one binary (`deploymentMode: Monolithic`), one replica |
+| What | Loki 3.7.11, chart `loki` 21.6.7 of grafana-community (the release file's `monitoring.loki`), one binary (`deploymentMode: Monolithic`), one replica |
 | Where | `StatefulSet/loki` in `mainbus-monitoring`; Alloy pushes to `loki:3100`, Grafana queries it (data source uid `loki`) |
 | Chunks and index | The environment's object store: bucket `logs.bucket` at `backup_store.endpoint` in `backup_store.region` (Flux variables `logs_bucket`, `backup_store_endpoint`, `backup_store_region`) |
 | Volume | `logs.volume_gib` on `longhorn-nobackup`, never backed up: the WAL, the index being written, its cache, the compactor's working directory |
@@ -328,6 +328,11 @@ streams, what Alloy drops on the way, its pod, volume and logs. Written by
 `scripts/dashboard-components.py`.
 
 ## Upgrading the chart
+
+**Chart 21.6.5 to 21.6.7.** Loki stays 3.7.11. The two charts differ in two
+default image tags, the gateway's and memcached's, both off here. Rendered with
+`helm template` and these values, only the label `helm.sh/chart` of the objects
+changes, not the pod template: Loki does not restart.
 
 **Loki 3.7.8 to 3.7.11, chart 18.15.1 to 21.6.5.**
 Loki stays on the 3.7 line: 4.0 is a release

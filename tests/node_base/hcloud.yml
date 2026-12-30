@@ -241,6 +241,31 @@
         names: "{{ servers_block.block | map(attribute='name') | list }}"
         token_write: "{{ servers_block.block | selectattr('name', 'equalto', 'Write the failover token') | first }}"
 
+    # chcon alone does not last: an OS update with a new SELinux policy
+    # relabels the node at its next boot, and keepalived then stays in FAULT.
+    - name: Every start of keepalived labels its scripts again, before keepalived starts
+      ansible.builtin.assert:
+        that:
+          - "'[Service]' in dropin"
+          - >-
+            ('ExecStartPre=+/usr/bin/chcon -t keepalived_unconfined_script_exec_t '
+            ~ node_base_keepalived_dir ~ '/etcd-health ' ~ node_base_keepalived_dir ~ '/notify') in dropin
+          - "'node_base_keepalived_dropin' in write['ansible.builtin.template'].dest"
+          - node_base_keepalived_dropin == '/etc/systemd/system/keepalived.service.d/50-mainbus-selinux.conf'
+          - names.index("Install keepalived's scripts") < names.index(write_name)
+          - names.index(write_name) < names.index('Enable and start keepalived')
+          - "'node_base_keepalived_dropin_result is changed' in start['ansible.builtin.systemd_service'].daemon_reload"
+        fail_msg: "{{ names }} {{ dropin }}"
+        quiet: true
+      vars:
+        write_name: Have every start of keepalived label its scripts
+        dropin_src: ../../ansible/roles/node_base/templates/keepalived-selinux.conf.j2
+        dropin: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/' ~ dropin_src).splitlines() }}"
+        servers_block: "{{ hcloud_tasks | selectattr('block', 'defined') | first }}"
+        names: "{{ servers_block.block | map(attribute='name') | list }}"
+        write: "{{ servers_block.block | selectattr('name', 'equalto', write_name) | first }}"
+        start: "{{ servers_block.block | selectattr('name', 'equalto', 'Enable and start keepalived') | first }}"
+
     # >>> The images disk after the reboot >>>
     # On Hetzner the reboot into the new snapshot swapped the two Volumes'
     # names (sdb and sdc). The mount is judged by its

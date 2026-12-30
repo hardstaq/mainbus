@@ -9,7 +9,7 @@ placeholders, so no key or token is ever made for them.
 It has two jobs:
 
 - **The fixture of the code's `mainbus test`.** Every suite runs on these three
-  environments, whatever `ENV` says ([tests/README.md](../tests/README.md),
+  environments and no other ([tests/README.md](../tests/README.md),
   "The samples"): the render, `tests/render/validate.py`, the kustomize
   snapshots and the Ansible judgements read `examples/` and nothing of a
   real environment.
@@ -27,7 +27,7 @@ It has two jobs:
 | `.sops.yaml` | The samples' SOPS rules: `^clusters/<env>/` to the environment's age key (values only), `^environments/<env>/secrets/hcloud\.sops\.yaml$` (the Hetzner tokens) and `^environments/<env>/secrets/aws\.sops\.yaml$` (the AWS access keys) to the operator's own keys only; placeholders here (`PLACEHOLDER_AGE_RECIPIENT_<env>`, `PLACEHOLDER_OPERATOR_RECIPIENT_<env>`) |
 | `.gitignore` | Every environment's `.secrets/` and the key-material patterns of the code repository |
 | `.yamllint` | The code repository's yamllint rules |
-| (no `Makefile`) | Every command is the code's `mainbus` (ADR-0043): `mainbus check --repo . --all` checks this repository, `uv run --project <code> yamllint .` lints it |
+| (no scripts) | Every command is the code's `mainbus` (ADR-0043): `mainbus check --repo . --all` checks this repository, `uv run --project <code> yamllint .` lints it |
 | `.github/workflows/check.yml` | CI on every push and pull request: the code checked out at each environment's `code.ref` with the read-only deploy key in the secret `MAINBUS_CODE_KEY`, its pinned tools, yamllint, and `mainbus check --repo env --all` with `MAINBUS_REPOS` naming this checkout (one job per ref) |
 | `environments/libvirt-sample/` | A local environment on libvirt: three nodes as VMs, `libvirt-sample.mainbus.test`, nodes on `10.78.0.0/24`, a fake operator, libvirt names carrying `mbsample` (network `mbsample`, bridge `virbr-mbsample`, pools `mbsample` and `mbsample-backup-store`, VM prefix `mbsample-`), stage `lab`, the VM component |
 | `environments/hcloud-sample/` | A Hetzner Cloud environment (ADR-0038), with a hand-written `provider.yml` in the shape `mainbus reserve` writes, cluster ranges off RKE2's defaults, no VM component |

@@ -41,7 +41,7 @@
     mainbus_code: "{{ test_code }}"
     test_code:
       url: file://{{ stub_dir }}/code.git
-      ref: refs/tags/v0.2.0
+      ref: refs/tags/{{ mainbus_env.release }}
       known_hosts: [example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST]
       deploy_key_hint: gh repo deploy-key add (the code hint)
     mainbus_generated_secrets:
@@ -132,8 +132,7 @@
           esac
       loop: ["{{ env_secrets_virsh }}", "{{ stub_dir }}/path/virsh"]
 
-    # The API answers while api-up exists; the old root's Certificate is
-    # listed while old-certificate exists.
+    # The API answers while api-up exists.
     - name: Write the stub kubectl
       ansible.builtin.copy:
         dest: "{{ preflight_kubectl }}"
@@ -144,7 +143,6 @@
             "get --raw /readyz")
               [[ -f "{{ stub_dir }}/api-up" ]] || { echo "dial tcp: connection refused" >&2; exit 1; }
               echo ok ;;
-            *"get certificates.cert-manager.io mainbus-ca"*) cat "{{ stub_dir }}/old-certificate" 2>/dev/null ;;
             *"-n mainbus-db get clusters.postgresql.cnpg.io platform --ignore-not-found -o json")
               [[ -f "{{ stub_dir }}/api-up" ]] || { echo "dial tcp: connection refused" >&2; exit 1; }
               cat "{{ stub_dir }}/db.json" 2>/dev/null ;;
@@ -220,10 +218,10 @@
           set -e;
           {{ git }} init -q -b master code;
           {{ git }} -C code commit -q --allow-empty -m release;
-          {{ git }} -C code tag -a v0.2.0 -m v0.2.0;
+          {{ git }} -C code tag -a {{ mainbus_env.release }} -m {{ mainbus_env.release }};
           {{ git }} -C code commit -q --allow-empty -m later;
           git clone -q --bare code code.git;
-          git -C code rev-parse v0.2.0^{commit} > code-tag-commit
+          git -C code rev-parse {{ mainbus_env.release }}^{commit} > code-tag-commit
         chdir: "{{ stub_dir }}"
         executable: /bin/bash
       changed_when: true
@@ -374,8 +372,8 @@
           code_url: file:///nonexistent/code.git
           problems: ["Flux cannot read file:///nonexistent/code.git with its deploy key for the code"]
         - name: the code's tag is not on the remote
-          code_ref: refs/tags/v0.2.0-rc.1
-          problems: ["refs/tags/v0.2.0-rc.1 is not on the remote file://.*/code.git [(]the code[)]"]
+          code_ref: refs/tags/{{ mainbus_env.release }}-rc.1
+          problems: ["refs/tags/{{ mainbus_env.release }}-rc.1 is not on the remote file://.*/code.git [(]the code[)]"]
         - name: the code at a branch
           code_ref: refs/heads/master
         - name: a secret not pushed
@@ -383,10 +381,6 @@
           undo: rm -f repo/clusters/{{ mainbus_environment }}/secrets/mail/mail-new.sops.yaml
           typed_extra: true
           problems: ["Not in what Flux reads .*mail-new.sops.yaml. Commit and push"]
-        - name: the old in-cluster root's Certificate
-          sh: touch api-up secrets/kubeconfig && echo certificate.cert-manager.io/mainbus-ca > old-certificate
-          undo: rm -f api-up secrets/kubeconfig old-certificate
-          problems: ["old in-cluster root"]
         # Pod traffic encryption (https://docs.hardstaq.com/mainbus/node-firewall.html): no change of
         # flannel's backend on a running cluster unless asked.
         - name: encryption asked for a running cluster on VXLAN
@@ -409,9 +403,9 @@
           env_encrypt: true
         - name: encryption for a new cluster (it does not answer yet)
           env_encrypt: true
-        - name: the old root's Certificate while the cluster does not answer (skipped)
-          sh: echo certificate.cert-manager.io/mainbus-ca > old-certificate && touch secrets/kubeconfig
-          undo: rm -f old-certificate secrets/kubeconfig
+        - name: a kubeconfig whose cluster does not answer
+          sh: touch secrets/kubeconfig
+          undo: rm -f secrets/kubeconfig
           warnings: ["The cluster does not answer yet"]
         - name: a rebuild while the cluster does not answer
           sh: touch secrets/kubeconfig

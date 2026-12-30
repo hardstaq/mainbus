@@ -1,6 +1,6 @@
 ---
 # The health probe of Headlamp's console (README.md, "The health probe on
-# hcloud"). Headlamp 0.46.0 polls GET /clusters/<context>/healthz every 5
+# hcloud"). Headlamp 0.47.0 polls GET /clusters/<context>/healthz every 5
 # seconds (frontend/src/lib/k8s/api/v1/clusterApi.ts, testClusterHealth), also
 # on the sign-in dialog, where no token exists yet, and its backend forwards
 # the request to the API server as it came. On hcloud the API server admits

@@ -1,7 +1,6 @@
 """What Flux applies for an environment, built offline: the effective
 manifests, substituted (ADR-0044). Used by snapshot.py (the effective hashes
-of the samples, tests/render/effective.sha256) and scripts/sizing-diff.py
-(the effective diff of an environment between two code refs).
+of the samples, tests/render/effective.sha256).
 
 Three levels, as Flux runs them (ADR-0040, layouts/README.md):
 

@@ -10,7 +10,7 @@ spec:
     spec:
       chart: cloudnative-pg
       # Must match releases/<version>.yaml (db.cloudnative_pg).
-      # Chart 0.29.2 ships operator 1.30.2 (its appVersion, used as the image tag).
+      # The last chart of operator 1.30; its default is 1.30.2 (image below).
       version: 0.29.2
       sourceRef:
         kind: HelmRepository
@@ -29,6 +29,14 @@ spec:
     # survive an uninstall.
     crds:
       create: true
+    # Operator 1.30.3, which no chart carries (0.30.0 is operator 1.31).
+    # Multi-arch index digest, in the tag because the chart has no value for
+    # it; the chart gives the same string to the operator as the image of the
+    # instance manager it puts in every PostgreSQL pod. Must match
+    # releases/<version>.yaml (db.cloudnative_pg.image); mainbus test checks
+    # it. Goes away with a chart that carries the version.
+    image:
+      tag: 1.30.3@sha256:9f17767e19b273220953f92a5554da7ed6b4aef8c99eae64340c3f8215136357
     # Watches every namespace: customer database clusters get their own
     # Cluster in their own namespace, reconciled by this one operator.
     config:

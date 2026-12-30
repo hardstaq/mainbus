@@ -282,7 +282,7 @@ fi
 # others, in no organisation and no team here. An organisation opts in to
 # mainbus-ci's runners when one of its owners adds mainbus-ci to its Owners
 # team (typed in full: a private account is not offered in the search):
-# Forgejo 15.0.12 lets only an organisation's owners list its waiting jobs
+# Forgejo 15.0.15 lets only an organisation's owners list its waiting jobs
 # and register its runners (routers/api/v1/api.go, reqOrgOwnership). The
 # spawner signs in once per start to make its token (write:organization,
 # read:user) and uses only that.

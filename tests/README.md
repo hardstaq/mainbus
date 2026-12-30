@@ -242,8 +242,8 @@ reads another's output. A failure seen only with `--jobs`: run that suite
 alone before believing it.
 
 It is not the default: `mainbus test` and `mainbus release-tag` run the suites
-one at a time, in the order they are written. CI runs as many as its
-runner has CPUs (`mainbus test --jobs $(nproc)`), 4 on a
+one at a time, in the order they are written. CI and the release
+workflow run as many as their runner has CPUs (`mainbus test --jobs $(nproc)`), 4 on a
 GitHub-hosted `ubuntu-latest` runner. The whole run uses less than 1 GiB of
 memory.
 

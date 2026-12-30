@@ -34,11 +34,11 @@ spec:
       maxSurge: 0
       maxUnavailable: 1
   pgbouncer:
-    # PgBouncer 1.26.1, CloudNativePG 1.30.2's default (in the operator
-    # binary), pinned by digest. Must match releases/<version>.yaml
+    # PgBouncer 1.26.2, newer than CloudNativePG 1.30.3's default (1.26.1)
+    # for its security fixes; pinned by digest. Must match releases/<version>.yaml
     # (db.pgbouncer.image); mainbus test checks it.
     # yamllint disable-line rule:line-length
-    image: ghcr.io/cloudnative-pg/pgbouncer:1.26.1@sha256:9f648625e11f67f5171f1edd31648c7d02a1a4a5e1b8adf7d4a9db30dce8c22b
+    image: ghcr.io/cloudnative-pg/pgbouncer:1.26.2@sha256:8de393efefa500815547af9008474a8af5ae7b1d50ef2197a027443c345d7b28
     # A server connection is held for one transaction, not for a client's
     # life. authentik supports it with postgresql.use_pgbouncer (no
     # server-side cursors) and postgresql.direct for session state.

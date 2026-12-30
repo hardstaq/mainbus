@@ -107,8 +107,9 @@ release_drill_record_dir: >-
      | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/state', true) }}/mainbus/drills
 
 # Pods deleted right after an etcd restore, so they list again instead of
-# serving caches from after the snapshot (tasks/etcd_verify.yml). Each a
-# DaemonSet, waited for by its rollout.
+# serving caches from after the snapshot (tasks/etcd_verify.yml). Each
+# workload is waited for by its rollout.
 release_drill_etcd_restart_after:
-  - {namespace: longhorn-system, daemonset: longhorn-manager, selector: app=longhorn-manager}
-  - {namespace: kube-system, daemonset: rke2-traefik, selector: app.kubernetes.io/name=rke2-traefik}
+  - {namespace: longhorn-system, workload: daemonset/longhorn-manager, selector: app=longhorn-manager}
+  - {namespace: longhorn-system, workload: deployment/longhorn-global-manager, selector: app=longhorn-global-manager}
+  - {namespace: kube-system, workload: daemonset/rke2-traefik, selector: app.kubernetes.io/name=rke2-traefik}

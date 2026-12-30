@@ -99,12 +99,9 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
       # The code's pinned tools (kubectl, sops; checksummed downloads) and
       # its Python and Ansible collections, as the checked-out code installs
-      # them: older code, whose Makefile has the target and whose
-      # bin/mainbus has no tools command, runs make; any other runs
-      # bin/mainbus.
+      # them.
       - name: The code's tools
-        run: |
-          if grep -qs '^tools:' code/Makefile; then make -C code tools; else code/bin/mainbus tools; fi
+        run: code/bin/mainbus tools
       - name: yamllint
         working-directory: env
         run: uv run --quiet --project ../code yamllint .

@@ -16,7 +16,7 @@ spec:
     spec:
       chart: longhorn
       # Must match releases/<version>.yaml (storage.longhorn).
-      version: 1.12.2
+      version: 1.13.1
       sourceRef:
         kind: HelmRepository
         name: longhorn
@@ -58,7 +58,7 @@ spec:
         enable: true
         jobList: '[{"name":"backup","isGroup":true}]'
       # CDI picks the snapshot clone strategy for a class whose driver has a
-      # VolumeSnapshotClass (CDI 1.66.1, pkg/controller/clone/planner.go),
+      # VolumeSnapshotClass (CDI 1.67.0, pkg/controller/clone/planner.go),
       # and longhorn-offsite (backup/volumesnapshotclass.yaml) is a backup to
       # the store: every DataVolume clone would become a backup and a
       # restore. copy keeps CDI's host-assisted copy, its pick before the
@@ -97,7 +97,7 @@ spec:
       # Requests for the CSI pods longhorn-manager creates (README.md,
       # "Resources"): the setting system-managed-csi-components-resource-limits,
       # a JSON object of ResourceRequirements by container name, the seven
-      # names Longhorn 1.12.1 supports. Requests only, no limits. The plugin
+      # names Longhorn 1.13.1 supports. Requests only, no limits. The plugin
       # DaemonSet (longhorn-csi-plugin, node-driver-registrar,
       # longhorn-liveness-probe) measured
       # 47 to 48 MiB working set and under 2m CPU per
@@ -123,7 +123,7 @@ spec:
       # After a chart upgrade, move every volume to the new engine image by
       # itself, one volume per node at a time: a live upgrade for an
       # attached healthy volume, an offline one for a detached volume
-      # (Longhorn 1.12 docs, "Automatically Upgrading Longhorn Engine").
+      # (Longhorn 1.13 docs, "Automatically Upgrading Longhorn Engine").
       # Longhorn's default 0 leaves each volume on the engine it started
       # with until someone upgrades it by hand, so a fix in the engine (the
       # data path: longhorn-engine's controller and replica) would reach no
@@ -132,7 +132,7 @@ spec:
       # automatically (none here).
       concurrentAutomaticEngineUpgradePerNodeLimit: 1
       # Remove the snapshot of an on-demand backup (not a RecurringJob's)
-      # once the backup has completed (longhorn-manager v1.12.2,
+      # once the backup has completed (longhorn-manager v1.13.1,
       # controller/backup_controller.go, deleteSnapshotAfterBackupCompleted;
       # Longhorn's default false). A customer's VolumeSnapshot of the class
       # longhorn-offsite is such a backup: without it each one would also
@@ -151,7 +151,17 @@ spec:
       backupTarget: s3://longhorn@us-east-1/
       backupTargetCredentialSecret: longhorn-backup
       pollInterval: 300
-    # The only workload of the chart that takes resources. Sized from the
+    # The CSI controller sidecars have a ServiceAccount of their own, which
+    # the chart would let read every Secret in the cluster, for StorageClasses
+    # that name a provisioner or controller Secret (encrypted volumes). No
+    # class of MainBus does, and every reader of every Secret is one more
+    # reader of the platform CA's key (platform/mainbus-ca/key-readers.yaml).
+    # The node side of an encrypted volume does not use it. README.md,
+    # "1.12.2 to 1.13.1".
+    csi:
+      allowControllerSecretAccess: false
+    # Of the chart's workloads only this one and longhornGlobalManager below
+    # take resources. Sized from the
     # lab: median working set 161 to 221 MiB and 9 to 12m CPU per node over
     # 6 h, rounded up; 191 to 196 MiB and 12 to
     # 25m per pod, idle and at the load test's 2x step
@@ -172,6 +182,30 @@ spec:
         requests:
           cpu: ${sizing_longhorn_longhorn_manager_requests_cpu:=50m}
           memory: ${sizing_longhorn_longhorn_manager_requests_memory:=224Mi}
+    # The controllers that watch every pod and PersistentVolume of the
+    # cluster (nodeDownPodDeletionPolicy above is their work), one leader and
+    # a standby with a warm cache. Two replicas, one
+    # per node and never both drained (ADR-0032), instead of the chart's
+    # three. The chart writes the constraint as it is, selector included.
+    longhornGlobalManager:
+      replicas: 2
+      podDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              app: longhorn-global-manager
+          matchLabelKeys: [pod-template-hash]
+      # An estimate, not measured: its memory grows with the cluster's pods.
+      resources:
+        requests:
+          cpu: ${sizing_longhorn_longhorn_global_manager_requests_cpu:=10m}
+          memory: ${sizing_longhorn_longhorn_global_manager_requests_memory:=96Mi}
     # Off until validated with Canal (ADR-0015).
     networkPolicies:
       enabled: false

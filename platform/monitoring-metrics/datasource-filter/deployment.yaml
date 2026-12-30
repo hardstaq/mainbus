@@ -50,13 +50,13 @@ spec:
               app.kubernetes.io/name: datasource-filter
       containers:
         - name: nginx
-          # nginx-unprivileged 1.31 (nginx 1.31.10, the maintained
+          # nginx-unprivileged 1.31 (nginx 1.31.11, the maintained
           # nginx/nginx-unprivileged), multi-arch index pinned by digest: the
           # image the Loki chart's own gateway names. Must match
           # releases/<version>.yaml (monitoring.datasource_filter.image);
           # mainbus test checks it.
           # yamllint disable-line rule:line-length
-          image: docker.io/nginx/nginx-unprivileged:1.31.10-alpine3.24@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a
+          image: docker.io/nginx/nginx-unprivileged:1.31.11-alpine3.24@sha256:7ed6972cf804e680256d3dabe6e60e74eb47ea5ca385e9bb82e49d534cc9d6c5
           imagePullPolicy: IfNotPresent
           ports:
             - name: loki

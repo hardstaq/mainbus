@@ -30,7 +30,7 @@ mkdir -p /tmp/vw/scss /tmp/vw/data && cp user.vaultwarden.scss.hbs /tmp/vw/scss/
 docker run --rm -p 127.0.0.1:8080:8080 -e I_REALLY_WANT_VOLATILE_STORAGE=true -e ROCKET_PORT=8080 \
   -e SSO_ENABLED=true -e SSO_ONLY=true -e SSO_AUTHORITY=https://auth.invalid/ -e SSO_CLIENT_ID=x -e SSO_CLIENT_SECRET=x \
   -e TEMPLATES_FOLDER=/etc/mainbus-branding -v /tmp/vw/scss:/etc/mainbus-branding/scss:ro -v /tmp/vw/data:/data \
-  ghcr.io/dani-garcia/vaultwarden:1.37.5@sha256:4fe17f415f90087377d37c755e0ea3cf189dcc6794e49cdd2a9adbb4937d9e1f
+  ghcr.io/dani-garcia/vaultwarden:1.38.0@sha256:56a42f2a8c00a9cdc4ba9e4bcbbe752799d2fa602544b380aa487ca1013ff950
 curl -s http://127.0.0.1:8080/css/vaultwarden.css | grep -c 'Sign in with MainBus'
 ```
 

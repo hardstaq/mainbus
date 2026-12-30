@@ -70,6 +70,7 @@ node_base_vpn_address_conf: /etc/mainbus/vpn-address.conf
 # (node_textfile_scrape_error, the chart's NodeTextFileCollectorScrapeError).
 node_base_vpn_address_textfile: /run/mainbus-vpn-address.prom
 node_base_unit_dir: /etc/systemd/system
+node_base_keepalived_dropin: "{{ node_base_unit_dir }}/keepalived.service.d/50-mainbus-selinux.conf"
 node_base_nm_keyfile: /etc/NetworkManager/system-connections/mainbus-private.nmconnection
 # On aws (tasks/aws.yml): EC2's regional endpoint, which the reconcile
 # calls with the instance profile's role; the tests' harness when the

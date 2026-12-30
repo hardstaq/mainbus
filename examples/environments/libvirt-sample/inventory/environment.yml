@@ -21,7 +21,7 @@ all:
   vars:
     mainbus_env:
       # The MainBus release this environment runs (releases/<release>.yaml).
-      release: v0.2.0
+      release: v0.2.1
 
       # What kind of installation this is (ADR-0027), and so what tools
       # outside MainBus may do on it:

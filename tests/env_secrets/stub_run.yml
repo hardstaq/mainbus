@@ -13,8 +13,7 @@
 # - a domain with the prefix but without the metadata is not a node;
 # - a rebuild may replace a lost SSH key, never a lost token;
 # - with nodes, a lost root CA key is refused (ADR-0030), unless asked for
-#   with env_secrets_allow_new_ca, or unless mainbus-ca.crt is the copy of
-#   the old in-cluster CA (the migration's first run);
+#   with env_secrets_allow_new_ca, whatever certificate mainbus-ca.crt is;
 # - only the backup store VM (after a purge): a missing SSH key is refused
 #   (the store accepts only the key of its first boot), a missing token
 #   is fine; another environment's store under the same prefix (its
@@ -80,8 +79,8 @@
            token: true, ca: lost, refused: "mainbus-ca.key.age"}
         - {name: libvirt nodes and no CA at all, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: true,
            token: true, ca: none, refused: "mainbus-ca.key.age"}
-        - {name: the old in-cluster CA's copy is migrated, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: true,
-           token: true, ca: legacy, refused: ""}
+        - {name: a lost root CA key beside another CA's certificate, domains: "mbsample-node-1\n", xml: "{{ ours }}",
+           key: true, token: true, ca: other, refused: "mainbus-ca.key.age"}
         - {name: a new root CA asked for, domains: "mbsample-node-1\n", xml: "{{ ours }}", key: true, token: true,
            ca: lost, allow_new_ca: true, refused: ""}
         - {name: a new environment without a CA, domains: "", key: false, token: false, ca: none, refused: ""}

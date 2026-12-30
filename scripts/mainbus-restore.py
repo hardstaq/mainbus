@@ -823,6 +823,10 @@ def restore_claim(ns, claim, row, replicas, helm):
 def step2_forgejo(ctx):
     heading(2, "2. Forgejo's data")
     restore_claim("mainbus-forgejo", "forgejo-data", ctx["rows"].get(FORGEJO), ctx["replicas"], "forgejo")
+    # The CI spawner's Forgejo token was made in the database step 1 replaced:
+    # it answers 401 until a new pod's init container makes another. Not
+    # waited for: nothing after this needs CI.
+    change("-n", "mainbus-ci", "rollout", "restart", "deployment", "runner-spawner")
 
 
 def step3_vaultwarden(ctx):

@@ -237,6 +237,10 @@ longhorn:
     requests:
       cpu: 10m
       memory: 48Mi
+  longhorn-global-manager:
+    requests:
+      cpu: 10m
+      memory: 96Mi
   longhorn-liveness-probe:
     requests:
       cpu: 5m

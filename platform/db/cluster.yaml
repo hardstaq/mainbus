@@ -45,7 +45,7 @@ spec:
   # smart step is skipped, and leaves the fast shutdown time to wait for
   # WAL archiving. A switchover (drains, updates) is a fast shutdown
   # bounded by switchoverDelay and does not use this. At CloudNativePG
-  # 1.30.1 and 1.30.2 a deleted former primary can hang after PostgreSQL has stopped
+  # 1.30.1 to 1.30.3 a deleted former primary can hang after PostgreSQL has stopped
   # cleanly and is then killed only at stopDelay, after 30 minutes
   # (upstream cloudnative-pg 11982; MainBusDatabasePodStuckTerminating
   # watches it). Shortening stopDelay is not the way out: it also
@@ -232,7 +232,7 @@ spec:
         ensure: present
         login: true
         inherit: true
-        # The connection budget (README.md): wg-portal 2.3.1 has no pool
+        # The connection budget (README.md): wg-portal 2.4.0 has no pool
         # setting for PostgreSQL (it never calls SetMaxOpenConns), so this
         # is its only bound. It uses 2.
         connectionLimit: 5

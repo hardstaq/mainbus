@@ -53,12 +53,15 @@ For each of those:
 
 wg-portal's `PUT /peer/by-id/{id}` replaces the whole record, so the job
 sends back every field exactly as it read it and changes only `Disabled`,
-`DisabledReason` and `ExpiresAt`. wg-portal v2.3.1 declares the peer's
+`DisabledReason` and `ExpiresAt`. wg-portal v2.4.0 declares the peer's
 private key as required in that body (`binding:"required"`), and a peer
 created with a public key only (a key the user generated) has none. The job
-sends back whatever `GET` returned, so it sends an empty key for such a peer.
-Should wg-portal refuse it, the peer is reported as failed and the run exits 1:
-disable that peer by hand.
+sends back whatever `GET` returned, so it sends an empty key for such a peer,
+which v2.4.0 accepts. What v2.4.0 refuses is a peer whose stored private key
+does not belong to its public key: the peer is reported as failed, the run
+exits 1 and the tunnel stays up. Disabling that peer by hand is refused the
+same way: repair or delete it (platform/wg-portal/README.md, "Peers whose keys
+do not match").
 
 ## First run: dry run
 
@@ -85,10 +88,11 @@ Should the job ever stop being idempotent, set the annotation to `"false"`.
 
 A run reads authentik, then wg-portal, and exits 1 on any error reading
 authentik or on a refused update (above, "The rules"). The CronJob retries
-a failed pod twice (`backoffLimit: 2`, Kubernetes' backoff 10 s, then
-20 s), all within `activeDeadlineSeconds` 600, which is safe because a run
-is idempotent ("Re-run after a drill", above). So a short authentik outage
-(a 503 during a restart) does not leave a failed Job behind, which
+a failed pod five times (`backoffLimit: 5`, Kubernetes' backoff 10, 20, 40,
+80 and 160 s: about five minutes), all within `activeDeadlineSeconds` 600,
+which is safe because a run is idempotent ("Re-run after a drill", above).
+So an authentik that is not up yet (a 503 during a restart or after
+`mainbus start`) does not leave a failed Job behind, which
 `failedJobsHistoryLimit: 3` would keep and `KubeJobFailed` would report.
 
 Finished Jobs are deleted an hour after they end
@@ -113,7 +117,7 @@ Traefik.
 | API | Calls | As |
 |---|---|---|
 | authentik 2026.8.4 (`/api/v3`) | `GET /core/groups/?name=`, `GET /core/users/?groups_by_pk=&page=` | bearer token `mainbus-vpn-leavers` of the service account of the same name (read only, below) |
-| wg-portal (v2.3.1, `/api/v1`) | `GET /interface/all`, `GET /peer/by-interface/{id}`, `PUT /peer/by-id/{id}` | HTTP basic, `mainbus-admin` and its API token (as `mainbus up`'s operator peer does) |
+| wg-portal (v2.4.0, `/api/v1`) | `GET /interface/all`, `GET /peer/by-interface/{id}`, `PUT /peer/by-id/{id}` | HTTP basic, `mainbus-admin` and its API token (as `mainbus up`'s operator peer does) |
 
 ## Secrets
 

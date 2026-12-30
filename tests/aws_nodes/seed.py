@@ -29,6 +29,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/aws_stub"))
+sys.path.append(str(ROOT / "tests"))
+import newest_release  # noqa: E402
 import keys  # noqa: E402
 
 SAMPLE = ROOT / "examples/environments/aws-sample/inventory"
@@ -37,8 +39,8 @@ REGION = "eu-central-1"
 ZONE_ID = "euc1-az2"
 
 
-def release(name="v0.2.0"):
-    return yaml.safe_load((ROOT / f"releases/{name}.yaml").read_text())
+def release():
+    return yaml.safe_load(newest_release.PATH.read_text())
 
 
 def os_tags(rel=None):

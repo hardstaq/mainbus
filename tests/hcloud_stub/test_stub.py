@@ -26,6 +26,7 @@ import base64
 import json
 import os
 import random
+import re
 import string
 import subprocess
 import sys
@@ -42,8 +43,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from server import IMAGES, Stub  # noqa: E402
 
 VENV_BIN = Path(sys.executable).parent
-PINNED = next(c["version"] for c in yaml.safe_load((ROOT / "requirements.yml").read_text())["collections"]
-              if c["name"] == "hetzner.hcloud")
+# The release in the comment after the commit.
+PINNED = re.search(r"- name: hetzner\.hcloud\n(?:    .*\n)*?    version: [0-9a-f]{40}  # (\S+)\n",
+                   (ROOT / "requirements.yml").read_text())[1]
 # Installed from requirements.yml by mainbus deps and mainbus test, not committed.
 COLLECTION = ROOT.joinpath(".collections", "ansible_collections", "hetzner", "hcloud", "MANIFEST.json")
 failures = []

@@ -5,9 +5,7 @@
 # ca.crt. Signs a new intermediate on the workstation with the root kept
 # there when the cluster has none, when it does not chain to the root, or
 # when it has less than 90 days left; then re-issues every certificate of
-# mainbus-ca that still carries the previous one. Stops, changing nothing,
-# while the old in-cluster root's Certificate still exists (the migration:
-# push first).
+# mainbus-ca that still carries the previous one.
 - name: The platform CA's intermediate
   hosts: "{{ groups['rke2_servers'] | first }}"
   gather_facts: false

@@ -4,7 +4,7 @@
 # helm template; charts 2026.8.7 and 2026.11.0 render the same with these
 # values but for their version labels and, in 2026.11.0, the default paths of
 # the GeoIP databases the image now bundles (rendered and diffed; README.md,
-# "2026.11").
+# "2026.11"). Chart 2026.11.1 differs from 2026.11.0 in its versions only.
 #
 # ${mainbus_domain} is substituted by Flux from the ConfigMap
 # mainbus-environment (the environment's environment.yml). The Secrets
@@ -21,7 +21,7 @@ spec:
     spec:
       chart: authentik
       # Must match releases/<version>.yaml (identity.authentik).
-      version: 2026.11.0
+      version: 2026.11.1
       sourceRef:
         kind: HelmRepository
         name: authentik
@@ -35,7 +35,7 @@ spec:
       retries: 3
   values:
     global:
-      # authentik 2026.11.0, the chart's appVersion; pinned by digest as well
+      # authentik 2026.11.1, the chart's appVersion; pinned by digest as well
       # (multi-arch index). Must match releases/<version>.yaml
       # (identity.authentik.image). The database migration from 2026.8 is one
       # way: back up before the upgrade (CHANGELOG.md, "Upgrade notes").
@@ -43,8 +43,8 @@ spec:
       # and the worker's liveness probe need its bash.
       image:
         repository: ghcr.io/goauthentik/server
-        tag: "2026.11.0"
-        digest: sha256:2621c13c611ef730d1c8bbc807bd4d7e2e786738347352f1c9cc05dcbd005398
+        tag: "2026.11.1"
+        digest: sha256:14657b22a2a406c7f33bf4884c6bef5ae69ac328fd9e8df183adccd9b28f1c9d
 
       # The image runs as UID 1000 (USER 1000 in its Dockerfile). The root
       # file system stays writable: authentik keeps uploaded files under /data

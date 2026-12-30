@@ -48,8 +48,9 @@ from ipaddress import ip_address, ip_network
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tests/render"), str((ROOT / "scripts/cloudflare_ips.py").parent)]
+sys.path[:0] = [str(ROOT / "tests/render"), str((ROOT / "scripts/cloudflare_ips.py").parent), str(ROOT / "tests")]
 import cloudflare_ips  # noqa: E402
+import newest_release  # noqa: E402
 from flux_build import flux_kustomize  # noqa: E402
 from mainbus_docs import MDBOOK, RUNBOOKS, anchor, heading_anchors, runbook_url  # noqa: E402
 # The environments that run the platform, those with a release (an
@@ -105,7 +106,7 @@ if missing:
     sys.exit(1)
 
 # >>> The pinned tools are the release's Prometheus and Alertmanager >>>
-release = yaml.safe_load((ROOT / "releases/v0.2.0.yaml").read_text())
+release = yaml.safe_load(newest_release.PATH.read_text())
 bundles = release["monitoring"]["kube_prometheus_stack"]["bundles"]
 ws = release["toolchain"]["workstation"]
 check(ws["promtool"]["version"] == bundles["prometheus"] and ws["amtool"]["version"] == bundles["alertmanager"],
@@ -309,8 +310,8 @@ for env, env_dir, e, rcv, written in CASES:
               f"{env}: that is the one list of {DISCORD_EGRESS.relative_to(ROOT)} (scripts/cloudflare_ips.py reads it)")
 
     # The configuration as Flux substitutes it, merged into the chart's
-    # defaults (kube-prometheus-stack 94.4.2 values.yaml, alertmanager.config,
-    # the same as 92.3.1's).
+    # defaults (kube-prometheus-stack 96.9.5 values.yaml, alertmanager.config,
+    # the same as 94.4.2's).
     hr_text = substitute(built("monitoring-metrics", rcv), values)
     env_hr = next((d for d in yaml.safe_load_all(hr_text) if d and d.get("kind") == "HelmRelease"), {})
     env_am = ((env_hr.get("spec") or {}).get("values") or {}).get("alertmanager") or {}

@@ -7,18 +7,18 @@ apps, or a mail through the Mail Relay.
 
 | | |
 |---|---|
-| wg-portal | v2.3.1 (MIT), image `ghcr.io/h44z/wg-portal:v2.3.1`, pinned by digest |
+| wg-portal | v2.4.0 (MIT), image `ghcr.io/h44z/wg-portal:v2.4.0`, pinned by digest |
 | Deployed as | plain manifests in this directory: Deployment, two Services, Ingress, NetworkPolicy, ConfigMap from `config.yaml`; no chart |
 | WireGuard endpoint | UDP 51820 on the LoadBalancer address `vpn` (`${vpn_ip}`); what clients connect to is `vpn.endpoint` in environment.yml |
 | Web UI and API | `https://vpn.<domain>`, Traefik entrypoint from `exposure.wg_portal` (default `vpn`: only through the VPN) |
 | Sign-in | through authentik (OIDC, application `wg-portal`), for `mainbus-vpn-users`, `mainbus-admins` and `customer-admins`: a person's first sign-in, made by an administrator as that person, creates their wg-portal user without a local password, and an administrator gives them their peers; a person signs in only to see and download their own configuration (self provisioning is off). Local admin `mainbus-admin` as break-glass, the one local account |
-| Database | `wgportal` on the platform database, role `wgportal`, TLS (`sslmode=require`), role limit 5, its only bound: wg-portal 2.3.1 has no pool setting for PostgreSQL ([connection budget](../db/README.md#connection-budget)); private keys encrypted with a generated passphrase |
+| Database | `wgportal` on the platform database, role `wgportal`, TLS (`sslmode=require`), role limit 5, its only bound: wg-portal 2.4.0 has no pool setting for PostgreSQL ([connection budget](../db/README.md#connection-budget)); private keys encrypted with a generated passphrase |
 | Peers' network | `vpn.peer_cidr` in environment.yml (`${vpn_peer_cidr}`, `advanced.start_cidr_v4`; local's default `10.44.0.0/24`), masqueraded to the pod's address |
 | What peers reach | DNS `.53` (the VPN resolver, platform/vpn-dns) and AllowedIPs the cluster's service range `network.service_cidr` (`${service_cidr}`): the resolver and traefik-vpn (`.44`). On the default range `10.43.0.53`, `10.43.0.0/16` and `10.43.0.44` (https://docs.hardstaq.com/mainbus/environments.html#cluster-networks). The cluster CoreDNS (`.10`) answers peers whose file names it |
 | Flux Kustomizations | `namespaces`, `wg-portal-secrets`, `wg-portal-certificate`, `db-secrets`, `db`, `authentik`, then `wg-portal`; `wg-portal-monitoring` (after `wg-portal` and `monitoring-metrics`) |
 | Created by `mainbus up` | the server interface `wg0` and the operator's peer (`ansible/roles/vpn_operator_peer`), file `environments/<env>/.secrets/wg-<env>.conf` |
 
-The version comes from [releases/v0.2.0.yaml](../../releases/v0.2.0.yaml)
+The version comes from [the release file](../../releases)
 (`vpn.wg_portal`); `mainbus test` fails if an image here drifts from it.
 
 ## Why no chart
@@ -134,8 +134,8 @@ it stored. Keep it as long as the database.
    `environments/<env>/.secrets/wg-<env>.conf`, mode 0600, when the peer
    is new or the file is missing. An existing peer is never created again.
 
-The endpoints used (wg-portal v2.3.1, API v1, swagger at
-https://github.com/h44z/wg-portal/blob/v2.3.1/docs/documentation/rest-api/swagger.yaml): `GET /interface/by-id/{id}`,
+The endpoints used (wg-portal v2.4.0, API v1, swagger at
+https://github.com/h44z/wg-portal/blob/v2.4.0/docs/documentation/rest-api/swagger.yaml): `GET /interface/by-id/{id}`,
 `GET /interface/prepare`, `POST /interface/new`, `PUT /interface/by-id/{id}`,
 `GET /peer/by-interface/{id}`, `POST /provisioning/new-peer`,
 `GET /provisioning/data/peer-config?PeerId=`. Authentication is HTTP basic
@@ -247,7 +247,7 @@ provider layer:
   sign-in of a person makes their wg-portal user (`registration_enabled:
   true` in `config.yaml`, which has to stay: without it wg-portal refuses the
   sign-in, "registration disabled, cannot create missing user",
-  `internal/app/auth/auth.go` of v2.3.1, and the only way to make a user is the
+  `internal/app/auth/auth.go` of v2.4.0, and the only way to make a user is the
   administrator's form). `customer-admins` is not declared here: it belongs to
   ADR-0024's customer layer; the policy looks it up by name.
 - **Where a user comes from, and why it matters.** wg-portal records it per
@@ -269,7 +269,7 @@ provider layer:
   cannot add, rename, disable, delete or change the expiry of a peer, nor get
   an interface offered to add one to: wg-portal's service answers "no
   permission" to a non-admin's create, update and delete of a peer, and its
-  list of interfaces for a user is empty (v2.3.1, `internal/app/wireguard`,
+  list of interfaces for a user is empty (v2.4.0, `internal/app/wireguard`,
   `wireguard_peers.go` and `wireguard_interfaces.go`). A non-admin can also
   change their own profile where the source allows it (an `oauth` user:
   nothing but what authentik sends). The tunnel does not depend on any of
@@ -359,16 +359,50 @@ red until they are gone.
 
 ## Peer expiry
 
-wg-portal v2.3.1 has an expiry date per peer (`ExpiresAt`; a background
+wg-portal v2.4.0 has an expiry date per peer (`ExpiresAt`; a background
 check every `expiry_check_interval`, 15 minutes, disables expired peers),
 but **no default expiry**: there is no setting that gives new peers one
-(`internal/config` and `internal/domain` of v2.3.1). So the 90
+(`internal/config` and `internal/domain` of v2.4.0). So the 90
 days of ADR-0026 is a rule for admins, not a setting: set **Expires at** to
 90 days ahead when creating a peer for someone, and extend it on request.
 The operator's peer has no expiry, so the operator's own access does not
 lapse unnoticed. Once the leavers job runs (below), it sets the 90 days on
 every member's peer that has none, so a forgotten date is filled within the
 hour.
+
+## Peers whose keys do not match
+
+An admin who pastes a person's own public key into a peer (`editable_keys`)
+must empty its **Private key** field too. v2.3.1 accepted a peer whose stored
+private key did not belong to its public key; v2.4.0 refuses every change to
+such a peer ("invalid or mismatched peer private key") but keeps its tunnel
+up. So it cannot be disabled: not by hand, not with its user, not at its
+expiry and not by the leavers job, whose run then fails. Its configuration
+cannot be downloaded or mailed either.
+
+This names the public key of every such peer, then says how many it checked.
+Without that last line, or with fewer checked than stored, it did not finish:
+do not upgrade on it. The private keys do not leave the pod:
+
+```sh
+kubectl -n mainbus-vpn exec -i deploy/wg-portal -c wg-portal -- bash -s <<'EOS'
+set -euo pipefail
+peers=$(curl -sSf -K <(printf 'user = "%s:%s"\n' "$WG_PORTAL_CORE_ADMIN_USER" "$WG_PORTAL_CORE_ADMIN_API_TOKEN") \
+  http://127.0.0.1:8888/api/v1/peer/by-interface/wg0)
+stored=$({ grep -oE '"PrivateKey": *"[^"]+"' <<<"$peers" || true; } | wc -l)
+checked=0
+while IFS='"' read -r _ _ _ private _ _ _ public _; do
+  checked=$((checked + 1))
+  [ "$(wg pubkey <<<"$private")" = "$public" ] || echo "does not match: $public"
+done < <(grep -oE '"PrivateKey":"[^"]+","PublicKey":"[^"]*"' <<<"$peers")
+echo "$checked of $stored stored private keys checked"
+EOS
+```
+
+To repair a peer it names, empty **Private key** in the peer's form and save:
+the tunnel stays up and the peer can be disabled again. The stored private key
+was of no use, the person has their own. To cut off the peer instead,
+delete it, which v2.4.0 still allows.
 
 ## Leavers
 
@@ -440,7 +474,7 @@ own. These are the code defaults, overridable per environment as
 
 ## When the pod's node dies
 
-**Why one pod, and why not two.** wg-portal v2.3.1 writes a change to a peer
+**Why one pod, and why not two.** wg-portal v2.4.0 writes a change to a peer
 into the kernel of the process that served it, and reads the database back
 only when a process starts (its maintainer says in upstream issue 208 that
 sharing a database between instances "is not really working"). With two live
@@ -657,7 +691,8 @@ What an administrator must know:
 1. **A session lasts 24 hours** and is checked against wg-portal's own state
    only: signing a person out of authentik, deactivating them or removing them
    from a group does not end it. For an administrator it means the admin
-   rights last as long as the session.
+   rights last as long as the session, unless another administrator takes them
+   away in wg-portal: it reads the user's flag at every request, since v2.4.0.
 2. **The admin flag is refreshed only at a sign-in through authentik.** A
    customer admin who is demoted in authentik keeps the admin flag in wg-portal
    until their next sign-in, and during a session they have. With no local
@@ -726,7 +761,7 @@ the nodes' host network, whose addresses are per environment) are what the
 scrape needed. The pod's firewall does not filter 8787 towards `eth0`, only
 from `wg+` ("How it works").
 
-What v2.3.1 exports on 8787 (`internal/adapters/metrics.go`). Only these, no Go or
+What v2.4.0 exports on 8787 (`internal/adapters/metrics.go`). Only these, no Go or
 process metrics (its own registry); all of type gauge, even the `_total` ones:
 
 | Metric | Labels | Meaning |
@@ -741,8 +776,8 @@ e-mail address and `addresses` the peer's VPN addresses: the metrics name
 people. The PodMonitor drops `name`, `user` and `addresses` (metricRelabelings),
 so Prometheus keeps `interface` and `id`; after an installation or an upgrade of
 the collector, check that no `wireguard_peer_up` series carries them. A peer that
-is disabled or deleted keeps its series at the last value until the pod restarts (wg-portal never
-removes them), so nothing here alerts on one peer. For the same reason a
+is disabled keeps its series at the last value until the pod restarts (wg-portal
+removes only a deleted peer's, since v2.4.0), so nothing here alerts on one peer. For the same reason a
 peer that is renamed, or whose owner or addresses change, leaves its old
 series beside the new one in the same process, and with `name`, `user` and
 `addresses` dropped both have the same labels (`interface`, `id`): each scrape

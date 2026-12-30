@@ -38,17 +38,16 @@ installed once, an exported variable). Everything here starts from git:
 - Offline (the default): the run is in a network namespace of its own
   with only loopback (unshare; where the kernel refuses one, the run says
   so and goes on without it). Three caches are seeded instead of
-  downloaded, each a pinned, checksummed input: the release's tool
+  downloaded, each a pinned, checksummed input: the newest release's tool
   archives (copied into the test HOME's ~/.cache/mainbus/tools, so mainbus
   tools still checks, unpacks, installs and links them, and its chmod
   stays in the test directory), uv's cache and its Python installs
   (UV_OFFLINE=1: uv.lock's hashes and .python-version decide what is
   used; shared with the workstation, see below), and the Ansible
-  collections (only those requirements.yml pins and the dependencies
-  their MANIFEST.json declares, at those versions, copied into the clone's
-  .collections; an extra one installed by hand is not copied, so a
-  playbook that needs it fails here; ansible-galaxy's server is a dead
-  address). Before the namespace, prepare_offline makes sure uv's caches
+  collections (only those requirements.yml pins, at those releases, copied
+  into the clone's .collections with the record scripts/collections.sh
+  leaves there; an extra one installed by hand is not copied, so a
+  playbook that needs it fails here). Before the namespace, prepare_offline makes sure uv's caches
   hold .python-version's Python as a uv-managed install (the test's PATH
   has no system Python) and every wheel uv.lock pins for the hcloud
   extra: nothing is fetched where they are (the workstation), they are
@@ -390,12 +389,21 @@ def push_env(f, what):
     check(p.returncode == 0, f"env repository: {what} committed and pushed {tail(p)}")
 
 
-def seed_caches(f):
-    """Offline: the release's tool archives, pinned by sha256, where mainbus
-    tools downloads them; mainbus tools checks each against its pin."""
-    release_files = sorted((f.code / "releases").glob("v*.yaml"))
+def seed_caches(f, envs):
+    """Offline: the tool archives, pinned by sha256, where mainbus tools
+    downloads them; mainbus tools checks each against its pin. Those of the
+    newest release (mainbus deps installs its Rust; the synthetic
+    environments use it) and of the releases envs run (the registry's may
+    run an older one), never of every release file: a clean machine, a CI
+    runner, has no archives of old releases."""
+    newest = Path(f.run([f.code / "scripts/tools-bin.sh"]).stdout.strip()).name
+    releases = {newest} | {f.mainbus("locate", env, "--field", "release").stdout.strip() for env in envs}
     seeded, missing = 0, []
-    for rel in release_files:
+    for release in sorted(releases):
+        rel = f.code / "releases" / f"{release}.yaml"
+        if not release or not rel.is_file():
+            missing.append(f"release file {release or '(none named)'}")
+            continue
         tools = (yaml.safe_load(rel.read_text()).get("toolchain") or {}).get("workstation") or {}
         for name, t in tools.items():
             src = REAL_HOME / ".cache/mainbus/tools" / f"{name}-{t['version']}" / t["url"].rsplit("/", 1)[1]
@@ -414,47 +422,33 @@ def seed_caches(f):
 
 
 def seed_collections(f):
-    """The collections requirements.yml pins and the dependencies their
-    MANIFEST.json declares (what ansible-galaxy installs for it), from this
-    checkout's .collections (mainbus deps), each pinned one at its version.
-    Only those: one installed there by hand is not copied, so a playbook
-    that needs it fails here as on a new machine (mainbus deps does not
-    --force, it keeps what it finds)."""
-    want = {c["name"]: c["version"] for c in yaml.safe_load((f.code / "requirements.yml").read_text())["collections"]}
+    """The collections requirements.yml pins (their dependencies among them,
+    tests/collections), from this checkout's .collections (mainbus deps),
+    each at its release, and scripts/collections.sh's record of them. Only
+    those: one installed there by hand is not copied, so a playbook that
+    needs it fails here as on a new machine."""
+    # name, and the release in the comment after its commit.
+    want = dict(re.findall(r"- name: (\S+)\n(?:    .*\n)*?    version: [0-9a-f]{40}  # (\S+)\n", 
+                           (f.code / "requirements.yml").read_text()))
     # mainbus deps-lint's output, not a file of the repository (so no suite path).
     src = ROOT.joinpath(".collections", "ansible_collections")
     if not src.is_dir():
         check(False, f"setup: this checkout has the collections to seed ({src}: mainbus deps-lint)")
         return
-    have, deps = {}, {}
-    for info in src.glob("*.info/GALAXY.yml"):
-        doc = yaml.safe_load(info.read_text())
-        name = f"{doc['namespace']}.{doc['name']}"
-        have[name] = (doc["version"], info.parent.name)
-        manifest = src / doc["namespace"] / doc["name"] / "MANIFEST.json"
-        deps[name] = sorted(json.loads(manifest.read_text())["collection_info"].get("dependencies") or {}) \
-            if manifest.is_file() else []
-    wrong = {n: (have.get(n) or (None,))[0] for n, v in want.items() if (have.get(n) or (None,))[0] != v}
-    check(not wrong, f"setup: this checkout's .collections hold requirements.yml's versions {wrong or ''}")
-    closure, todo = set(), list(want)
-    while todo:
-        name = todo.pop()
-        if name not in closure:
-            closure.add(name)
-            todo.extend(deps.get(name, []))
-    missing = sorted(closure - set(have))
-    check(not missing, f"setup: this checkout's .collections hold every dependency of the pinned ones {missing or ''}")
+    have = {}
+    for manifest in src.glob("*/*/MANIFEST.json"):
+        info = json.loads(manifest.read_text())["collection_info"]
+        have[f"{info['namespace']}.{info['name']}"] = info["version"]
+    wrong = {n: have.get(n) for n, v in want.items() if have.get(n) != v}
+    check(not wrong, f"setup: this checkout's .collections hold requirements.yml's releases {wrong or ''}")
     dst = f.code / ".collections/ansible_collections"
-    for name in sorted(closure & set(have)):
+    for name in sorted(set(want) & set(have)):
         ns, coll = name.split(".", 1)
         shutil.copytree(src / ns / coll, dst / ns / coll, symlinks=True)
-        shutil.copytree(src / have[name][1], dst / have[name][1], symlinks=True)
-    extra = sorted(set(have) - closure)
+    shutil.copy2(f.code / "requirements.yml", dst.parent / "requirements.yml")
+    extra = sorted(set(have) - set(want))
     if extra:
-        print(f"     (not seeded, neither pinned nor a pinned one's dependency: {', '.join(extra)})", flush=True)
-    copied = {f"{i.parent.name.split('-')[0]}" for i in dst.glob("*.info/GALAXY.yml")}
-    check(copied == closure, f"setup: the clone's .collections are exactly the pinned ones and their dependencies "
-                             f"{sorted(copied ^ closure) or ''}")
+        print(f"     (not seeded, not pinned: {', '.join(extra)})", flush=True)
 
 
 # >>> the steps >>>
@@ -507,9 +501,9 @@ def before_anything(f):
 def deps_and_tools(f, envs=(HENV,)):
     if not ONLINE:
         seed_collections(f)
-        seeded, missing = seed_caches(f)
-        check(not missing, f"setup: the release's tool archives are in this machine's ~/.cache/mainbus/tools "
-                           f"to seed (mainbus tools --release newest) {missing or ''}")
+        seeded, missing = seed_caches(f, envs)
+        check(not missing, "setup: the tool archives of the newest release (and of the environments', where older) "
+                           f"are in this machine's ~/.cache/mainbus/tools to seed (mainbus tools) {missing or ''}")
     start = time.monotonic()
     p = f.mainbus("deps", "--extras", "hcloud")
     check(p.returncode == 0, f"bin/mainbus deps --extras hcloud in the clone {tail(p)}")

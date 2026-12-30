@@ -416,7 +416,7 @@ esac
 # administrator gives them their peers. A user an administrator made in the
 # form or through the API is "db", with a local password the password form
 # accepts without authentik; one who later signs in through authentik keeps
-# "db" and gets "oauth" added. GET /user/all (wg-portal v2.3.1, API v1, admin
+# "db" and gets "oauth" added. GET /user/all (wg-portal v2.4.0, API v1, admin
 # only) lists each user's AuthSources. The call is the one the role
 # vpn_operator_peer makes (files/api.sh, run in the pod by kubectl exec): the
 # admin's API token is read from the pod's own environment there, never here,
@@ -478,9 +478,18 @@ fi
 echo "== Alerts"
 am=$(k -n mainbus-monitoring get pods -l app.kubernetes.io/name=alertmanager -o name 2>/dev/null | head -1)
 if [[ -n $am ]]; then
-  firing=$(k -n mainbus-monitoring exec "${am#pod/}" -c alertmanager -- wget -qO- http://localhost:9093/api/v2/alerts?active=true 2>/dev/null \
-    | jq -r '.[] | select(.labels.alertname != "Watchdog" and .labels.alertname != "InfoInhibitor") | "\(.labels.alertname) \(.labels.namespace // "") \(.labels.severity // "")"' | sort | uniq -c)
-  [[ -z $firing ]] && ok "no alert firing besides Watchdog" || while read -r l; do warn "firing: $l"; done <<<"$firing"
+  # amtool, not wget: Alertmanager's image is distroless, with alertmanager and
+  # amtool only. -a -s -i -u: active, silenced, inhibited and unprocessed
+  # alerts, what the API answers by default (amtool alone leaves three out).
+  # An answer that is not a list is a warning, never "no alert".
+  if firing=$(k -n mainbus-monitoring exec "${am#pod/}" -c alertmanager -- \
+        amtool --alertmanager.url=http://localhost:9093 alert query -a -s -i -u -o json 2>/dev/null \
+      | jq -rse 'if length == 1 and (.[0] | type) == "array" then .[0] else error("no list of alerts") end
+          | [.[] | select(.labels.alertname != "Watchdog" and .labels.alertname != "InfoInhibitor")
+            | "\(.labels.alertname) \(.labels.namespace // "") \(.labels.severity // "")"] | join("\n")' 2>/dev/null); then
+    firing=$([[ -z $firing ]] || sort <<<"$firing" | uniq -c)
+    [[ -z $firing ]] && ok "no alert firing besides Watchdog" || while read -r l; do warn "firing: $l"; done <<<"$firing"
+  else warn "Alertmanager's alerts not read (amtool in pod ${am#pod/})"; fi
 else warn "Alertmanager pod not found"; fi
 
 echo

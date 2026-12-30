@@ -1,12 +1,12 @@
 """Proves in local Docker that mainbus kubeconfig signs a person in with the device code
-grant (RFC 8628) at authentik, on the image the release file pins (2026.11.0) with every
+grant (RFC 8628) at authentik, on the image the release file pins (2026.11.1) with every
 blueprint of this checkout, and that no device code yields a token
 without the person's consent click, every time (ADR-0017). No
 cluster, no installation, no lab is touched.
 
     uv run python tests/cluster_access/device_code_live.py [--keep]
 
-Needs docker, the images releases/v0.2.0.yaml pins (pulled when missing) and the pinned
+Needs docker, the images the newest release file pins (pulled when missing) and the pinned
 Rust: the CLI is the suites' debug build (tests/bin/under_test.py), bin/mainbus runs it
 through MAINBUS_CLI_BIN, since a release build never reads MAINBUS_KUBECONFIG_AUTHENTIK or
 MAINBUS_KUBECONFIG_UI (TEST_HOOKS). Not part of mainbus test, like its siblings
@@ -87,11 +87,12 @@ sys.path.insert(0, str(ROOT / "tests/bin"))
 import authentik_groups_live as g  # noqa: E402 (the scratch stack and the checks)
 import authentik_upgrade_live as u  # noqa: E402 (every blueprint, with its Flux values)
 import under_test  # noqa: E402 (the CLI's debug build, which reads the test variables)
+from newest_release import NAME as RELEASE  # noqa: E402 (g puts tests/ on the path)
 
 check = g.check
 ENV = "devproof"
 GRANT = "urn:ietf:params:oauth:grant-type:device_code"
-KUBECTL = Path.home() / ".cache/mainbus/bin/v0.2.0/kubectl"
+KUBECTL = Path.home() / f".cache/mainbus/bin/{RELEASE}/kubectl"
 # A CA and a client certificate in the scratch administrator kubeconfig: placeholders, the CLI
 # only checks the CA is a PEM certificate and must never copy the client's.
 CA_PEM = b"-----BEGIN CERTIFICATE-----\nMIIBscratchclusterca\n-----END CERTIFICATE-----\n"

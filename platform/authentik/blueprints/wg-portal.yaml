@@ -69,7 +69,7 @@ entries:
       grant_types:
         - authorization_code
       redirect_uris:
-        # wg-portal v2.3.1: <external_url>/api/v0/auth/login/<provider_name>/callback
+        # wg-portal v2.4.0: <external_url>/api/v0/auth/login/<provider_name>/callback
         # (https://github.com/h44z/wg-portal/blob/master/docs/documentation/usage/authentication.md); the provider
         # is named mainbus in config.yaml. make test checks both agree.
         - matching_mode: strict

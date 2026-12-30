@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use mainbus_cli::args::{self, Conf, Plan};
 use mainbus_cli::commands::{self, Env};
 use mainbus_cli::targets::{self, Ctx, Exit};
-use mainbus_cli::{conf, root, run};
+use mainbus_cli::{conf, root, run, version};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     let msg = msg.to_string();
@@ -54,7 +54,7 @@ fn wanted_env(plan: &Plan, get: conf::Getenv) -> Option<String> {
                 _ => None,
             }
         }
-        Plan::Help(_) | Plan::Conf(_) => None,
+        Plan::Help(_) | Plan::Version | Plan::Conf(_) => None,
     }
 }
 
@@ -125,6 +125,15 @@ fn main() -> ExitCode {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
+    if plan == Plan::Version {
+        return match found.and_then(|(root, _)| version::text(&root)) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        };
+    }
     // A config file that does not read stops every command: running without
     // its entries could pick another repository than the operator set.
     let cfg = match conf::load(&paths) {
@@ -165,7 +174,7 @@ fn main() -> ExitCode {
         Err(e) => return fail(e),
     };
     match plan {
-        Plan::Help(_) | Plan::Conf(_) => unreachable!("handled above"),
+        Plan::Help(_) | Plan::Version | Plan::Conf(_) => unreachable!("handled above"),
         Plan::Target { name, env, values, dry_run } => {
             let root = checkout.expect("checked above");
             let mut ctx = Ctx::new(root, cwd, &name, env, values, dry_run, repos);

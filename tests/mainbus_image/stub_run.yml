@@ -31,6 +31,7 @@
       mainbus_image_kubectl: "{{ stub_dir }}/kubectl"
       mainbus_image_ready_timeout: 2
       mainbus_image_poll_delay: 1
+      mainbus_image_registry_delay: 0
       mainbus_image_account_cmd: "{{ stub_account_cmd }}"
       mainbus_image_build_cmd: "python3 {{ stub_dir }}/build {dest}"
       mainbus_image_repository: mainbus-operator/mainbus
@@ -205,6 +206,14 @@
       ansible.builtin.copy:
         content: ""
         dest: "{{ calls }}"
+        mode: "0644"
+
+    # An upgrade restarts Forgejo while the role runs: the first run has to
+    # get through two refused calls.
+    - name: Forgejo's pod is restarting
+      ansible.builtin.copy:
+        content: "2"
+        dest: "{{ stub_dir }}/restarting"
         mode: "0644"
 
     - name: First run

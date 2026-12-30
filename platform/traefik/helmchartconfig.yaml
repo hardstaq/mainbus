@@ -1,8 +1,8 @@
 ---
 # Networking ingress. Traefik is installed by RKE2 itself (the rke2-traefik
 # HelmChart it ships, ADR-0002); this only overrides its values, the way RKE2
-# documents. Keys are those of rke2-traefik 40.1.29, the chart
-# v1.36.7+rke2r1 ships (releases/<version>.yaml, networking.traefik).
+# documents. Keys are those of rke2-traefik 40.1.31, the chart
+# v1.36.8+rke2r1 ships (releases/<version>.yaml, networking.traefik).
 #
 # ${ingress_ip} is substituted by Flux from the ConfigMap mainbus-environment
 # (loadbalancer.addresses.ingress in the environment's environment.yml).

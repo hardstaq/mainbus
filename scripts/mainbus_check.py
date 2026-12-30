@@ -216,7 +216,7 @@ def git(*args, where=CODE_DIR):
 
 # What Ansible and Flux run of a code checkout: a change there that is in
 # no commit is code Flux never reads.
-CODE_PATHS = ("ansible", "platform", "layouts", "bin", "cli", "scripts", "Makefile")
+CODE_PATHS = ("ansible", "platform", "layouts", "bin", "cli", "scripts")
 
 
 def code_ref_warnings(e, where=CODE_DIR):

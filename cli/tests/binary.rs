@@ -28,6 +28,7 @@ impl Checkout {
         exe(&dir.join("bin/mainbus"), "#!/bin/sh\nexit 99\n");
         exe(&dir.join("scripts/credentials.sh"), STUB);
         exe(&dir.join("scripts/trust-ca.sh"), "#!/bin/sh\nexit 3\n");
+        exe(&dir.join("scripts/collections.sh"), "#!/bin/sh\nexit 0\n");
         exe(&dir.join("stub/uv"), STUB);
         fs::write(dir.join("scripts/mainbus_locate.py"), "").unwrap();
         Checkout(dir.canonicalize().unwrap())
@@ -51,8 +52,7 @@ impl Checkout {
             .env_remove("XDG_DATA_HOME")
             .env_remove("MAINBUS_REPOS")
             .env_remove("MAINBUS_ENV")
-            .env_remove("MAINBUS_BIN")
-            .env_remove("DEPS_EXTRAS");
+            .env_remove("MAINBUS_BIN");
         c
     }
 
@@ -227,15 +227,12 @@ fn an_environment_that_is_no_name_runs_nothing() {
 }
 
 #[test]
-fn deps_takes_its_extras_from_the_flag_else_the_environment() {
+fn deps_takes_its_extras_from_the_flag_alone() {
     let c = Checkout::new("deps-extras");
+    let o = c.run(&c.0, &["-n", "deps", "--extras", "hcloud"]);
+    assert_eq!(stdout(&o).lines().next(), Some("uv sync --extra hcloud"), "{}", stderr(&o));
     let o = c.command(&c.0, &["-n", "deps"]).env("DEPS_EXTRAS", "libvirt").output().unwrap();
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(stdout(&o).lines().next(), Some("uv sync --extra libvirt"), "DEPS_EXTRAS exported, as make's ?=");
-    let o = c.command(&c.0, &["-n", "deps", "--extras", "hcloud"]).env("DEPS_EXTRAS", "libvirt").output().unwrap();
-    assert_eq!(stdout(&o).lines().next(), Some("uv sync --extra hcloud"), "the flag wins");
-    let o = c.run(&c.0, &["-n", "deps"]);
-    assert_eq!(stdout(&o).lines().next(), Some("uv sync --extra libvirt --extra hcloud"), "neither: both");
+    assert_eq!(stdout(&o).lines().next(), Some("uv sync --extra libvirt --extra hcloud"), "the shell's is not read");
 }
 
 #[test]
@@ -305,4 +302,36 @@ fn test_isolates_mainbus_config_from_workstation() {
     assert!(o.status.success(), "stdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
     assert!(stdout(&o).contains("\nscripts/credentials.sh local\n"), "{}", stdout(&o));
     assert!(!stdout(&o).contains("MAINBUS_REPOS="), "{}", stdout(&o));
+}
+
+#[test]
+fn version_names_a_release_only_at_its_tag() {
+    let c = Checkout::new("version");
+    exe(&c.0.join("scripts/tools-bin.sh"), "#!/bin/sh\necho /x/bin/v0.3.0\n");
+    let version = || {
+        let o = c.run(&c.0, &["--version"]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        stdout(&o)
+    };
+    assert_eq!(version(), "mainbus v0.3.0, from a copy without its Git history\n");
+    let git = |args: &[&str]| {
+        let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"];
+        all.extend(["-c", "tag.gpgsign=false", "-C", c.0.to_str().unwrap()]);
+        all.extend(args);
+        let o = Command::new("git").args(all).env("HOME", c.0.join("home")).output().unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        stdout(&o).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "one"]);
+    let commit = git(&["rev-parse", "--short=8", "HEAD"]);
+    assert_eq!(version(), format!("mainbus v0.3.0, not a release: commit {commit}\n"));
+    git(&["tag", "-a", "-m", "v0.2.0", "v0.2.0"]);
+    assert_eq!(version(), "mainbus v0.2.0\n");
+    fs::write(c.0.join("cli/Cargo.toml"), "changed\n").unwrap();
+    assert_eq!(version(), "mainbus v0.2.0, with local changes\n");
+    // Alone only: no command takes it.
+    let o = c.run(&c.0, &["--version", "up"]);
+    assert_eq!((o.status.code(), stdout(&o)), (Some(2), String::new()));
 }

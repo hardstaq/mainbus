@@ -4,7 +4,7 @@ on a copy of examples/environments/aws-sample named asample.
 
 First the judgement on fixtures (keep, wait, build, replace; another
 environment's AMIs never counted). Then the runs, the release's raw image a
-tiny raw.xz served on 127.0.0.1 (a copy of releases/v0.2.0.yaml with its url
+tiny raw.xz served on 127.0.0.1 (a copy of the newest release file with its url
 and sha256, through -e mainbus_release_file): a build writes only the
 non-zero blocks, completes the snapshot, tags its size and registers the AMI
 with the tags mainbus up looks for; a second run reads only; a release whose
@@ -30,6 +30,8 @@ sys.path.insert(0, str(HERE.parent / "aws_reserve"))
 sys.path.insert(0, str(HERE.parents[1] / "ansible/roles/aws_image/filter_plugins"))
 from driver import ENV, REPO, Lab, check, finish, seed_ami, tags  # noqa: E402
 from aws_image import aws_image_judge  # noqa: E402
+sys.path.append(str(HERE.parent))
+import newest_release  # noqa: E402
 
 OS = "openSUSE-Leap-Micro.x86_64-6.2-Base-Build12.9"
 BLOCK = 524288
@@ -80,7 +82,7 @@ class Files(BaseHTTPRequestHandler):
 
 
 def release_file(tmp, url, sha):
-    doc = yaml.safe_load((REPO / "releases/v0.2.0.yaml").read_text())
+    doc = yaml.safe_load(newest_release.PATH.read_text())
     doc["nodes"]["os"]["raw"].update(url=url, sha256=sha)
     path = Path(tmp) / f"release-{sha[:8]}.yaml"
     path.write_text(yaml.safe_dump(doc, sort_keys=False))

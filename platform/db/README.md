@@ -5,7 +5,7 @@ CloudNativePG.
 
 | | |
 |---|---|
-| Operator | CloudNativePG 1.30.2, chart `cloudnative-pg` 0.29.2, in `cnpg-system` ([platform/cnpg](../cnpg)) |
+| Operator | CloudNativePG 1.30.3, chart `cloudnative-pg` 0.29.2 with the image pinned in its values (no chart carries 1.30.3), in `cnpg-system` ([platform/cnpg](../cnpg)) |
 | Cluster | `Cluster/platform` in namespace `mainbus-db`, 3 instances |
 | PostgreSQL | 18.7, image `ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie`, pinned by digest |
 | Read-write service | `platform-rw.mainbus-db.svc:5432` (always the primary) |
@@ -14,7 +14,7 @@ CloudNativePG.
 | Component databases | `forgejo` (Forgejo), `authentik` (authentik), `vaultwarden` (Vaultwarden), `wgportal` (wg-portal), `grafana` (Grafana) |
 | Connection pool | `Pooler/platform-pooler-authentik` (PgBouncer, transaction mode), authentik's only; every client's bound is in [Connection budget](#connection-budget) |
 
-Versions come from [releases/v0.2.0.yaml](../../releases/v0.2.0.yaml)
+Versions come from [the release file](../../releases)
 (`db`), and `mainbus test` fails if the Cluster's image drifts from it.
 
 ## What it provides
@@ -85,7 +85,7 @@ they fit in `max_connections` with 5 to spare (ADR-0010).
 | `authentik` | 80 | 77, below ("authentik's bound"): 20 through its Pooler, 30 direct, 17 for a rolling update, 10 for request threads |
 | `forgejo` | 12 | `MAX_OPEN_CONNS` 10, `MAX_IDLE_CONNS` 2 ([platform/forgejo](../forgejo/helmrelease.yaml)) |
 | `vaultwarden` | 11 | `DATABASE_MAX_CONNS` 10, its default written down ([platform/vaultwarden](../vaultwarden/deployment.yaml)) |
-| `wgportal` | 5 | none: wg-portal 2.3.1 sets no pool for PostgreSQL (`internal/adapters/database.go`), so the role's limit is its bound; it uses 2 |
+| `wgportal` | 5 | none: wg-portal 2.4.0 sets no pool for PostgreSQL (`internal/adapters/database.go`), so the role's limit is its bound; it uses 2 |
 | `grafana` | 22 | 20, below ("Grafana's bound"): two pools of `max_open_conn` 5 per pod, 2 pods and no surge pod, plus 2 for a hand-run `grafana cli` |
 | `streaming_replica` | 3 | CloudNativePG: two replicas, one more while a replica joins. An overcount kept as margin: since PostgreSQL 12 a walsender takes no `max_connections` slot |
 | `cnpg_pooler_pgbouncer` | 20 | CloudNativePG's auth_query: each PgBouncer runs it through an ordinary pool for the auth database, up to `default_pool_size` and `max_db_connections` (10) per instance, 2 instances |
@@ -239,7 +239,7 @@ opening a backend each.
 
 | Pooler | |
 |---|---|
-| PgBouncer | 1.26.1, `ghcr.io/cloudnative-pg/pgbouncer`, CloudNativePG 1.30.2's default, pinned by digest in the release file (`db.pgbouncer.image`) |
+| PgBouncer | 1.26.2, `ghcr.io/cloudnative-pg/pgbouncer`, newer than CloudNativePG 1.30.3's default (1.26.1), pinned by digest in the release file (`db.pgbouncer.image`) |
 | Service | `platform-pooler-authentik.mainbus-db.svc:5432`, to `platform-rw` |
 | Mode | `transaction`; per instance `default_pool_size` 10, `max_db_connections` 10, no reserve pool, `max_client_conn` 500 |
 | Who may connect | `authentik` to the database `authentik`, over TLS (`hostssl`); the pooler's `pg_hba` rejects every other role and database |
@@ -400,7 +400,7 @@ and `timeout`): no extra image to pin, no RBAC.
 | Component | Where the wait runs | Requests |
 |---|---|---|
 | authentik (server and worker) | init container `wait-for-database`, the chart's `server.initContainers` and `worker.initContainers`, image through `tpl` from `global.image` | 10m CPU, 16Mi; limit 32Mi |
-| Forgejo | `initPreScript`: chart 17.3.3 has no extra init containers, so the loop runs at the start of its first init container, `init-directories` | the chart's init container resources, unchanged |
+| Forgejo | `initPreScript`: chart 17.3.5 has no extra init containers, so the loop runs at the start of its first init container, `init-directories` | the chart's init container resources, unchanged |
 | Vaultwarden | init container `wait-for-database`, the same image as the container | 10m CPU, 16Mi; limit 32Mi |
 
 An init container's requests do not add to the pod's: the scheduler takes the
@@ -432,7 +432,7 @@ back open transactions, which the components retry on reconnect. `stopDelay`
 stays at its default 1800 s: it is the pod's grace period and must stay above
 `smartShutdownTimeout`, or the operator skips the smart step. It is also the
 bound of a known upstream defect (cloudnative-pg 11982; present in
-CloudNativePG 1.30.1 and 1.30.2): a deleted former primary can hang after
+CloudNativePG 1.30.1 to 1.30.3): a deleted former primary can hang after
 PostgreSQL has stopped cleanly and stay Terminating until the kubelet kills
 it at `stopDelay`, 30 minutes. `MainBusDatabasePodStuckTerminating` watches
 it, and the runbook is in [Alerts](https://docs.hardstaq.com/mainbus/alerts.html).
@@ -734,7 +734,7 @@ kubectl get pooler -n mainbus-db                    # authentik's PgBouncer
 kubectl logs -n mainbus-db deploy/platform-pooler-authentik  # PgBouncer's log (log_stats is off)
 ```
 
-The `cnpg` kubectl plugin should match the operator's version (1.30.2).
+The `cnpg` kubectl plugin should match the operator's version (1.30.3).
 
 ### After the update from 18.6 to 18.7
 

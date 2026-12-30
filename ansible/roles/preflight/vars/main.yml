@@ -157,7 +157,6 @@ preflight_problems: >-
          ~ ' (mainbus start if it is stopped).']
         if 'cluster' in preflight_checks and preflight_cluster_required | bool
            and preflight_kubeconfig_exists | bool and not preflight_cluster_answers | bool else [])
-     + ([mainbus_ca_old_certificate_problem] if preflight_cluster_answers | bool else [])
      + (['The running cluster carries pod traffic over ' ~ preflight_pod_network_running ~ ', but '
          ~ mainbus_env_file ~ ' asks for ' ~ mainbus_pod_network_backend ~ ' (network.encrypt_pod_traffic: '
          ~ mainbus_pod_traffic_encryption | string | lower ~ '). Changing it on a running cluster cuts pods'

@@ -1,5 +1,5 @@
 ---
-# The hcloud values of RKE2's rke2-traefik chart (40.1.29), replacing
+# The hcloud values of RKE2's rke2-traefik chart (40.1.31), replacing
 # ../helmchartconfig.yaml's valuesContent whole. Equal to those values but
 # for two things, which mainbus test holds:
 #

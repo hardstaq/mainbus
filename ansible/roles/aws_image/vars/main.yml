@@ -24,7 +24,7 @@ aws_image_env_problems: >-
          ~ ' (releases/<release>.yaml, nodes.os.raw). Add release: like examples/environments/aws-sample.']
         if mainbus_env.release is not defined else [])
      + (['The release file ' ~ mainbus_release_file ~ ' has no nodes.os.raw with arch x86_64, image (.raw.xz),'
-         ~ ' url (https) and sha256 (the raw.xz mainbus node-image uploads; releases/v0.2.0.yaml has them).']
+         ~ ' url (https) and sha256 (the raw.xz mainbus node-image uploads).']
         if mainbus_env.release is defined and not aws_image_raw_complete | bool else []) }}
 aws_image_raw_complete: >-
   {{ mainbus_release_file is file

@@ -3,7 +3,7 @@
 # kubectl that keeps the cluster's state in files, with the real
 # scripts/mainbus-ca.sh, a throwaway age key and root in a temporary secrets
 # directory. The stub never stores tls.key; it notes only that one came.
-# - migration: the cluster has the old in-cluster self-signed CA. A new
+# - another root: the cluster has a CA that is not of this root. A new
 #   intermediate replaces it; both certificates of mainbus-ca are re-issued
 #   (status patch, as cmctl renew), not the one of another issuer; the pod
 #   that mounts a re-issued Secret is restarted, not a bare pod or one that
@@ -12,9 +12,7 @@
 # - an intermediate within the renewal threshold is renewed and its
 #   certificates re-issued, but no pod restarts (same root);
 # - a fresh cluster (no Secret, no cert-manager CRDs yet): created, nothing
-#   to re-issue;
-# - while the old in-cluster root's Certificate exists: refused, nothing
-#   written.
+#   to re-issue.
 - name: The platform CA's intermediate with a stub kubectl
   hosts: localhost
   gather_facts: false
@@ -29,14 +27,12 @@
     stub_kubectl: |
       #!/bin/bash
       # The cluster's state: $S/ca the Secret mainbus-ca as "name|tls|ca",
-      # $S/tls the TLS Secrets, $S/certs.json, $S/pods, $S/old (the old
-      # root's Certificate). Every call that changes something is logged.
+      # $S/tls the TLS Secrets, $S/certs.json, $S/pods. Every call that changes something is logged.
       S="{{ state }}"
       log() { echo "$*" >>"$S/calls"; }
       args="$*"
       case "$args" in
         "get namespace cert-manager -o name") echo namespace/cert-manager ;;
-        *"get certificates.cert-manager.io mainbus-ca"*) cat "$S/old" 2>/dev/null ;;
         *"get secret mainbus-ca"*) cat "$S/ca" ;;
         "create -f -"|"replace -f -")
           m="$(cat)"
@@ -94,8 +90,8 @@
       environment: "{{ mainbus_ca_script_env }}"
       changed_when: true
 
-    # Today's CA: self-signed in the cluster, tls.crt and ca.crt the same.
-    - name: The old in-cluster CA
+    # Another CA: self-signed, tls.crt and ca.crt the same.
+    - name: The CA of another root
       ansible.builtin.command:
         argv: [openssl, req, -x509, -newkey, ec, -pkeyopt, "ec_paramgen_curve:P-256", -nodes, -days, "30",
                -subj, /O=MainBus/CN=MainBus test root CA, -keyout, "{{ stub_dir }}/old.key",
@@ -105,7 +101,7 @@
     - name: Run the cases
       ansible.builtin.include_tasks: stub_case.yml
       loop:
-        - name: migration from the in-cluster CA
+        - name: a CA of another root
           ca: old
           certs: true
           calls:
@@ -126,12 +122,6 @@
           certs: false
           calls:
             - create mainbus-ca with a key
-        - name: the old root's Certificate still there
-          ca: old
-          certs: true
-          old: certificate.cert-manager.io/mainbus-ca
-          refused: old in-cluster root
-          calls: []
       loop_control:
         loop_var: case
         label: "{{ case.name }}"

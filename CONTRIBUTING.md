@@ -15,6 +15,9 @@ Issues are welcome: bug reports, questions and ideas alike. Say what you
 ran, what you expected and what happened instead, and the MainBus version
 (`mainbus --version`).
 
+A security problem is the exception: report it in private, as
+[SECURITY.md](SECURITY.md) says, never in an issue or a pull request.
+
 ## The Contributor License Agreement
 
 A pull request needs the

@@ -1,18 +1,38 @@
 ---
-# Ansible collections, pinned. Bumped only as part of a MainBus release
-# (ADR-0009), never floating.
+# Ansible collections, each from its Git repository at a commit. Bumped only
+# as part of a MainBus release (ADR-0009), never floating. Not from
+# galaxy.ansible.com: a commit names its content, and an installation does
+# not wait for Galaxy. scripts/collections.sh installs them without
+# resolving dependencies, so every dependency is named here too.
+# The comment after a commit is the release it is; mainbus test holds the
+# installed collection to it.
 collections:
   - name: community.libvirt
-    version: "2.4.0"
+    type: git
+    source: https://github.com/ansible-collections/community.libvirt.git
+    version: fe210d5a8e61e1d37ee137b24439c9d5455007fe  # 2.4.0
   - name: community.general
-    version: "14.1.0"
+    type: git
+    source: https://github.com/ansible-collections/community.general.git
+    version: cc761228a823927e5e9e85a6d8b0683aa0269ddd  # 14.1.0
   - name: ansible.posix
-    version: "2.2.2"
+    type: git
+    source: https://github.com/ansible-collections/ansible.posix.git
+    version: e98d9a0756458be1ac710988498000973889075c  # 2.2.2
   - name: kubernetes.core
-    version: "6.6.0"
+    type: git
+    source: https://github.com/ansible-collections/kubernetes.core.git
+    version: e91b3171ea9bb55f2fc0c3fc7ab06fb571f05ddc  # 6.6.0
   # The provider layer on Hetzner Cloud (ADR-0038): its modules run on the
   # controller with the pyproject extra `hcloud`. mainbus hcloud-smoke does not
   # use it (its own module, https://docs.hardstaq.com/mainbus/hcloud.html).
   # tests/hcloud_stub proves the stub API against them.
   - name: hetzner.hcloud
-    version: "7.3.0"
+    type: git
+    source: https://github.com/ansible-collections/hetzner.hcloud.git
+    version: 129c528dfcf34bbdcc9e430c8e3debe49cfe2acf  # 7.3.0
+  # A dependency of hetzner.hcloud.
+  - name: community.library_inventory_filtering_v1
+    type: git
+    source: https://github.com/ansible-collections/community.library_inventory_filtering.git
+    version: 5f70dd8678885157cb186e8b64382a30cab3e12f  # 1.1.5

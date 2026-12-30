@@ -453,7 +453,7 @@ def code_ref(tmp, mc):
     subprocess.run(["git", "init", "-q", "--bare", "-b", "master", str(origin)], env=genv, check=True)
     subprocess.run(["git", "clone", "-q", str(origin), str(code)], env=genv, check=True, capture_output=True)
     g("switch", "-q", "-c", "master")
-    for f in ("ansible/site.yml", "platform/x.yaml", "Makefile", "notes/today.md"):
+    for f in ("ansible/site.yml", "platform/x.yaml", "scripts/run.sh", "notes/today.md"):
         (code / f).parent.mkdir(parents=True, exist_ok=True)
         (code / f).write_text("one\n")
     g("add", "-A")
@@ -498,16 +498,16 @@ def code_ref(tmp, mc):
           f"code.ref: a branch origin has not (as last fetched) is said, the local branch not taken for it {w}")
 
     (code / "ansible/site.yml").write_text("dirty\n")
-    (code / "Makefile").write_text("staged\n")
-    g("add", "Makefile")
+    (code / "scripts/run.sh").write_text("staged\n")
+    g("add", "scripts/run.sh")
     (code / "ansible/untracked.yml").write_text("x\n")
     (code / "notes/today.md").write_text("not code\n")
     w = warns()
-    check(len(w) == 1 and "uncommitted changes" in w[0] and "ansible/site.yml" in w[0] and "Makefile" in w[0]
+    check(len(w) == 1 and "uncommitted changes" in w[0] and "ansible/site.yml" in w[0] and "scripts/run.sh" in w[0]
           and "untracked" not in w[0] and "notes/today.md" not in w[0],
           f"code.ref: uncommitted changes to tracked code files, staged or not, are a warning; untracked files and "
           f"files outside the code are not {w}")
-    g("checkout", "-q", "HEAD", "--", "ansible/site.yml", "Makefile")
+    g("checkout", "-q", "HEAD", "--", "ansible/site.yml", "scripts/run.sh")
     (code / "ansible/untracked.yml").unlink()
     g("checkout", "-q", "--", "notes/today.md")
     check(warns() == [], "code.ref: a clean checkout again no warning")

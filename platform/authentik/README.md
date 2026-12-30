@@ -5,8 +5,8 @@ server and worker, on the platform database (ADR-0008).
 
 | | |
 |---|---|
-| authentik | 2026.11.0 (below, "2026.11"); image `ghcr.io/goauthentik/server:2026.11.0`, pinned by digest (server and worker run the same image) |
-| Chart | `authentik` 2026.11.0 from `https://charts.goauthentik.io` (the official goauthentik/helm chart) |
+| authentik | 2026.11.1 (below, "2026.11"); image `ghcr.io/goauthentik/server:2026.11.1`, pinned by digest (server and worker run the same image) |
+| Chart | `authentik` 2026.11.1 from `https://charts.goauthentik.io` (the official goauthentik/helm chart) |
 | Web | `https://auth.<domain>`, Ingress class `traefik`, certificate from `mainbus-ca` |
 | Database | `authentik` on the platform database, role `authentik`, TLS (`sslmode=require`), through its connection pool `platform-pooler-authentik.mainbus-db.svc:5432` (PgBouncer, transaction mode) and direct to `platform-rw.mainbus-db.svc:5432` for session state (below, "Database connections") |
 | Start | waits until the database accepts connections: init container `wait-for-database` in server and worker ([platform/db/README.md](../db/README.md#start-order), "Start order") |
@@ -15,14 +15,15 @@ server and worker, on the platform database (ADR-0008).
 | Metrics | port 9300 on server and worker, ServiceMonitors `authentik-server` and `authentik-worker` (plain manifests in `monitoring/`); dashboards **authentik** (upstream) and **authentik under load** (below, "Under load: what to read") |
 | Flux Kustomizations | `namespaces`, `authentik-secrets`, `db-secrets`, `db`, `mainbus-ca`, then `authentik` (this directory), then `authentik-support` (`support/`, the support links on the login page) and `authentik-monitoring` (`monitoring/`, after `monitoring-metrics` too) |
 
-Versions come from [releases/v0.2.0.yaml](../../releases/v0.2.0.yaml)
+Versions come from [the release file](../../releases)
 (`identity.authentik`); `mainbus test` fails if the chart version or the image
 digest drift from it.
 
 ## 2026.11
 
 Upstream's SECURITY.md supports 2026.8.x and 2026.11.x; MainBus runs
-**2026.11.0**. **The database migration from 2026.8 is one way**: 2026.11 drops
+**2026.11.1**, which only fixes 2026.11.0: no database migration, no changed
+blueprint. **The database migration from 2026.8 is one way**: 2026.11 drops
 the tenant tables and moves passwords to password devices, and 2026.8 cannot
 run on the result, so back up before the upgrade. What 2026.11's changes mean
 for MainBus:
@@ -191,7 +192,7 @@ next query can run on another backend. Since
 it) and sets the client's value on whichever backend serves its next
 transaction, so `public` holds on every one; up to 1.25 it holds only because
 the default `"$user", public` resolves to `public` too. Not set:
-`ignore_startup_parameters = search_path`, which 1.26.1 offers to restore
+`ignore_startup_parameters = search_path`, which PgBouncer offers since 1.26.1 to restore
 1.25's behaviour. The open search_path bugs upstream concern an empty value
 (pg_dump through the pooler) and PostgreSQL 17 or older; authentik sends
 neither. It still breaks if a schema named `authentik` appears (the role's

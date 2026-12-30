@@ -1,0 +1,9 @@
+# Managed by MainBus. Changes here are overwritten.
+#
+# The API server may watch its authentication configuration only while the
+# directory carries this SELinux type. An OS update that brings a new SELinux
+# policy relabels the node at its next boot and gives it back etc_t: the API
+# server then reads the file and never reloads a changed one. So every start
+# of RKE2 labels it again. "-": RKE2 starts without it all the same.
+[Service]
+ExecStartPre=-+/usr/bin/chcon -R -t {{ cluster_access_selinux_type }} {{ cluster_access_host_dir }}

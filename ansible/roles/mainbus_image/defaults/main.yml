@@ -22,6 +22,11 @@ mainbus_image_ready_kustomization: forgejo-customer-objects
 mainbus_image_ready_timeout: 1800
 # Seconds between two checks; each one prints a retry line in `mainbus up`.
 mainbus_image_poll_delay: 20
+# An upgrade restarts Forgejo's one pod while this role runs, so a call its
+# registry does not answer is repeated, this many times and seconds apart. A
+# refused account (401) is not.
+mainbus_image_registry_retries: 12
+mainbus_image_registry_delay: 15
 
 # The registry account (user name and password), from its generated secret,
 # decrypted in memory with the environment's age key. A command that prints

@@ -36,12 +36,12 @@ spec:
   jobTemplate:
     spec:
       # A run is idempotent (rerun-safe, above), so a failed pod is
-      # retried twice, after Kubernetes' backoff of 10 s and 20 s, inside
-      # the same 600 s: one transient error (authentik's 503 during a
-      # restart) does not fail the
-      # hour. An error that lasts fails the Job, and the next hour tries
-      # again (README.md, "Failures").
-      backoffLimit: 2
+      # retried five times, after Kubernetes' backoff of 10, 20, 40, 80 and
+      # 160 s, inside the same 600 s: a run that starts before authentik
+      # answers (its restart, `mainbus start`) does not fail the hour. An
+      # error that lasts fails the Job, and the next hour tries again
+      # (README.md, "Failures").
+      backoffLimit: 5
       activeDeadlineSeconds: 600
       # A finished Job, failed or not, is deleted an hour after it ends,
       # just after the next run: kube-prometheus-stack's KubeJobFailed fires

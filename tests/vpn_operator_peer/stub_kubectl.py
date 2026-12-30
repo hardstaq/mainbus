@@ -4,7 +4,7 @@
 Answers `wait kustomization/wg-portal`, its `get` (the Ready message of a
 Kustomization that depends on authentik) and the wg-portal REST API calls the
 vpn_operator_peer role makes through `kubectl exec ... -- bash -c <script>
-api <METHOD> <PATH>`, the way wg-portal v2.3.1 answers them (status code on
+api <METHOD> <PATH>`, the way wg-portal v2.4.0 answers them (status code on
 the last line, as files/api.sh prints it). State lives in files next to this
 script: interface.json, peers.json, and ready (absent: Flux not Ready).
 The VPN resolver's gate reads the source's revision (revision, default
@@ -50,6 +50,10 @@ if "get" in args and "kustomization/wg-portal" in args:
     sys.exit(0)
 if "exec" not in args:
     sys.exit(1)
+# wg-portal's pod restarting: as many refused calls as the file says.
+if int(state("restarting", "0")):
+    (HERE / "restarting").write_text(str(int(state("restarting", "0")) - 1))
+    sys.exit("error: unable to upgrade connection: container not found")
 
 method, path = args[-2], args[-1]
 iface_f, peers_f = HERE / "interface.json", HERE / "peers.json"

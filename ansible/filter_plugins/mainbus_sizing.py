@@ -109,7 +109,7 @@ DEFAULTS_DOC = "platform/sizing-defaults.yml"
 # The Flux controllers the FluxInstance runs: their container is manager.
 FLUX_CONTAINER = "manager"
 # The CPU limit a directory's workloads have though the code sets none:
-# upstream's manifests of the Flux controllers (Flux v2.10.1, install.yaml)
+# upstream's manifests of the Flux controllers (Flux v2.10.2, install.yaml)
 # set 1000m, and flux_instance_patches() patches only what the section sets,
 # so a CPU request above it needs a limits.cpu of its own.
 UPSTREAM_CPU_LIMITS = {"flux": "1000m"}

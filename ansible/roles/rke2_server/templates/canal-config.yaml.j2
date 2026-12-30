@@ -5,7 +5,7 @@
 # start because the CNI cannot wait for Flux. Pod traffic between nodes:
 # {{ mainbus_pod_network_backend }} (environment.yml network.encrypt_pod_traffic,
 # https://docs.hardstaq.com/mainbus/node-firewall.html#pod-traffic-encryption). Keys of rke2-canal
-# 3.33.108-build20261130 (releases/<version>.yaml, networking.canal), the
+# 3.33.112-build20261209 (releases/<version>.yaml, networking.canal), the
 # same as v3.32.2-build2026090900's.
 {% if mainbus_provider == 'hcloud' %}
 # On Hetzner Cloud flannel uses the private Network's interface, found by

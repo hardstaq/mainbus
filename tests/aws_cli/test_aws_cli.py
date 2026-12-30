@@ -171,7 +171,7 @@ class Scratch:
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("AWS_", "MAINBUS_AWS_", "MAINBUS_LOCK_", "ANSIBLE_"))
-               and k not in ("MAINBUS_CODE_REF", "MAINBUS_FLUX_REF", "BREAK_LOCK", "MAINBUS_ENV", "MAINBUS_ENV_DIR",
+               and k not in ("MAINBUS_CODE_REF", "BREAK_LOCK", "MAINBUS_ENV", "MAINBUS_ENV_DIR",
                              "MAINBUS_DATA_ROOT", "MAINBUS_SECRETS_DIR", "MAINBUS_CODE_DIR", "MAINBUS_USE_PATH",
                              "OPERATOR_IDENTITIES", "SOPS", "SOPS_AGE_KEY", "SOPS_AGE_KEY_FILE", "MAKEFLAGS")}
         env.update(PATH=f"{self.stub_dir}:{os.environ['PATH']}", XDG_RUNTIME_DIR=str(self.run_dir),

@@ -20,8 +20,8 @@
     {{ (['id_ed25519'] if case.key else []) + (['rke2-token'] if case.token else [])
        + (['mainbus-ca.key.age'] if case.ca | default('key') == 'key' else []) }}
 
-# The root CA's certificate (ca: lost, the root's, its key gone; ca: legacy,
-# the copy of the old in-cluster CA, which has no marker OU). A throwaway
+# The root CA's certificate (ca: lost, the root's, its key gone; ca: other,
+# another CA's, which has no marker OU). A throwaway
 # pair; only the certificate's subject matters.
 - name: Write the CA certificate this case has ({{ case.name }})
   ansible.builtin.command:
@@ -37,14 +37,14 @@
       - -days
       - "1"
       - -subj
-      - "{{ '/O=MainBus/CN=MainBus test root CA' if case.ca == 'legacy'
+      - "{{ '/O=MainBus/CN=MainBus test root CA' if case.ca == 'other'
             else '/O=MainBus/OU=Root CA outside the cluster/CN=MainBus test root CA' }}"
       - -keyout
       - "{{ stub_dir }}/throwaway.key"
       - -out
       - "{{ mainbus_secrets_dir }}/mainbus-ca.crt"
   changed_when: true
-  when: case.ca | default('key') in ['lost', 'legacy']
+  when: case.ca | default('key') in ['lost', 'other']
 
 - name: Forget the throwaway key ({{ case.name }})
   ansible.builtin.file:

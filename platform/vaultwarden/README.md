@@ -6,7 +6,7 @@ and nothing else (single sign-on only, below). ADR-0007.
 
 | | |
 |---|---|
-| Vaultwarden | 1.37.5, image `ghcr.io/dani-garcia/vaultwarden:1.37.5` (Debian), pinned by digest; web vault 2026.10.1 |
+| Vaultwarden | 1.38.0, image `ghcr.io/dani-garcia/vaultwarden:1.38.0` (Debian), pinned by digest; web vault 2026.11.5 |
 | Deployed as | plain manifests in this directory: Deployment, Service, Ingress, PVC; no chart |
 | Web | `https://pass.<domain>`, Ingress class `traefik`, certificate from `mainbus-ca` |
 | Admin panel | `https://pass.<domain>/admin`, token in Secret `vaultwarden-admin`; it knows only the token, so it works with single sign-on only and while authentik is down |
@@ -16,7 +16,7 @@ and nothing else (single sign-on only, below). ADR-0007.
 | Storage | PVC `vaultwarden-data`, the environment's `vaultwarden.volume_gib` (1 GiB in the local environment), Longhorn, ReadWriteOnce, never pruned |
 | Flux Kustomizations | `namespaces`, `vaultwarden-secrets`, `vaultwarden-certificate` (`certificate/`), `db-secrets`, then `vaultwarden` (this directory) |
 
-The version comes from [releases/v0.2.0.yaml](../../releases/v0.2.0.yaml)
+The version comes from [the release file](../../releases)
 (`passwords.vaultwarden`); `mainbus test` fails if the image in
 [deployment.yaml](deployment.yaml) drifts from it.
 
@@ -326,14 +326,15 @@ only the admin token.
 The source references below are to Vaultwarden 1.37.4 (`src/config.rs`,
 `src/sso.rs`, `src/sso_client.rs`, `src/api/identity.rs`, at the tag) and
 authentik 2026.8.4, with Vaultwarden's wiki page "Enabling SSO support using
-OpenId Connect". They hold for 1.37.5: every
+OpenId Connect". They hold for 1.38.0, line numbers aside: every
 variable [deployment.yaml](deployment.yaml) sets has the same name and
 default there; only the integer types of the rate
 limits and `ICON_CACHE_TTL` are narrower, and the values set here fit them.
-In the sign-in code 1.37.5 changes
-log output (escaped error text, the user's claims logged only with
-`SSO_DEBUG_TOKENS`) and adds the registration endpoint
-`verification-email-clicked`; nothing in the sign-in flow.
+What 1.38.0 changes in the sign-in code: Vaultwarden checks the PKCE
+verifier itself as well; the userinfo answer must be about the same subject
+as the ID token, as authentik's is; and while authentik cannot be reached, or
+answers with a server error, a refresh gets HTTP 503 and the session stays
+("When authentik is down").
 
 ### What is configured
 
@@ -592,8 +593,9 @@ where access is decided here.
 Vaultwarden starts, passes its probes and serves everyone's vault and the
 admin panel (`/alive` and the `/admin` login answer 200). A sign-in, a new
 device and a refresh fail with
-"Failed to discover OpenID provider" (HTTP 400). What a Bitwarden
-client does with a refresh that fails is the client's own behaviour.
+"Failed to discover OpenID provider" (HTTP 503 since 1.38.0, 400 before). A
+refresh that fails this way does not end the session: 1.37 answered it as a
+rejected session, on which the clients sign out.
 authentik itself is
 replicated (two servers, two workers, ADR-0032) and the first break-glass
 below needs no authentik.

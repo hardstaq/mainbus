@@ -43,7 +43,9 @@ echo stub-value
 # the pod for the admin's name (printenv) and for files/api.sh run with the
 # arguments GET /user/all, answered as the script does, the body and on the
 # last line the HTTP status (STUB_WGP_STATUS, 200 by default). Every such call
-# is logged, whole, to STUB_KUBECTL_LOG.
+# is logged, whole, to STUB_KUBECTL_LOG. Alertmanager's pod is there when
+# STUB_ALERTS is set: that text is what amtool prints in it, and any other
+# program is not in its image (distroless: alertmanager and amtool only).
 STUB_KUBECTL = r"""#!PYTHON
 import os, sys
 args = [a for a in sys.argv[1:] if not a.startswith("--request-timeout")]
@@ -81,6 +83,13 @@ elif args[:5] == ["-n", "mainbus-vpn", "exec", "deploy/wg-portal", "-c"] and "ST
         print(os.environ.get("STUB_WGP_STATUS", "200"), end="")
     else:
         sys.exit(1)
+elif args == ["-n", "mainbus-monitoring", "get", "pods", "-l", "app.kubernetes.io/name=alertmanager", "-o", "name"] \
+        and "STUB_ALERTS" in os.environ:
+    print("pod/alertmanager-0")
+elif args[:6] == ["-n", "mainbus-monitoring", "exec", "alertmanager-0", "-c", "alertmanager"] and "STUB_ALERTS" in os.environ:
+    if args[6:8] != ["--", "amtool"]:
+        sys.exit(127)
+    print(os.environ["STUB_ALERTS"], end="")
 else:
     sys.exit(1)
 """
@@ -375,7 +384,7 @@ def smoke_team_access_cases(s):
 
 
 def wgp_user(identifier, sources):
-    # What GET /user/all of wg-portal v2.3.1 answers per user (models.User):
+    # What GET /user/all of wg-portal v2.4.0 answers per user (models.User):
     # no password and no API token in a list; AuthSources is the sources of
     # the user's Authentications.
     return {"Identifier": identifier, "Email": identifier if "@" in identifier else "", "AuthSources": sources,
@@ -430,6 +439,31 @@ def smoke_wgp_users_cases(s):
           f"smoke: an API that refuses fails the check, it does not pass it {r.stdout[-500:]!r}")
 
 
+def smoke_alerts_cases(s):
+    # The firing alerts are asked of amtool in Alertmanager's pod, whose image
+    # has no wget; an answer that cannot be read is a warning, never "ok".
+    if not (s.repo / "environments" / "lab").exists():
+        s.environment("lab", "lab.example.test", "https://192.0.2.1:6443")
+    none = "ok   no alert firing besides Watchdog"
+
+    def run(answer):
+        out = s.run("smoke.sh", "lab", STUB_NODES="node-1 10.77.0.11\n", STUB_ALERTS=answer).stdout
+        return out.split("== Alerts\n")[-1].splitlines()
+
+    watchdog = {"labels": {"alertname": "Watchdog", "severity": "none"}}
+    down = {"labels": {"alertname": "NodeDown", "namespace": "x", "severity": "critical"}}
+    for answer in ([], [watchdog]):
+        out = run(json.dumps(answer))
+        check(none in out, f"smoke alerts: {len(answer)} alerts, none but Watchdog, passes {out}")
+    out = run(json.dumps([watchdog, down, down]))
+    check(none not in out and any(re.fullmatch(r"WARN firing: 2 NodeDown x critical", ln) for ln in out),
+          f"smoke alerts: a firing alert warns, counted {out}")
+    for answer in ("", "null", "Error: connection refused"):
+        out = run(answer)
+        check(none not in out and "WARN Alertmanager's alerts not read (amtool in pod alertmanager-0)" in out,
+              f"smoke alerts: the answer {answer!r} warns, it does not pass {out}")
+
+
 def main():
     s = Scratch()
     try:
@@ -437,6 +471,7 @@ def main():
         smoke_cases(s)
         smoke_oom_cases(s)
         smoke_wgp_users_cases(s)
+        smoke_alerts_cases(s)
         smoke_team_access_cases(s)
     finally:
         shutil.rmtree(s.dir, ignore_errors=True)

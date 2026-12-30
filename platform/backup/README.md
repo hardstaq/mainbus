@@ -9,14 +9,14 @@ restore on a non-production installation before you depend on it.
 
 | | |
 |---|---|
-| What | rclone v1.76.0 `serve s3` over a `crypt` remote on the environment's object store (`environment.yml`, `backup_store`) |
+| What | rclone v1.76.1 `serve s3` over a `crypt` remote on the environment's object store (`environment.yml`, `backup_store`) |
 | Where | `Deployment/backup-gateway` in `mainbus-backup`, two replicas spread one per node with a PDB (ADR-0032), stateless (VFS cache off: an acknowledged upload is in the store); the Service has `sessionAffinity: ClientIP`, since a multipart upload streams inside the replica that started it |
 | Endpoint | `http://backup-gateway.mainbus-backup.svc:8080`, ClusterIP pinned at `${backup_gateway_ip}`, `.45` of the service CIDR (10.43.0.45 on local; RKE2 reaches it from the host network) |
 | Clients | Longhorn's backup target (bucket `longhorn`), the Barman Cloud plugin (`db`), RKE2's etcd snapshots (`etcd/daily`) |
 | Customer gateway | `Deployment/customer-backup-gateway` (`customer/`, ADR-0045): the same image, store and crypt keys, its own key, serving only `customer/`, for customer databases ("The customer gateway", below) |
 | Also | `CronJob/etcd-weekly`: Sunday 03:00, copies the last day's etcd snapshots to `etcd/weekly`, keeps the environment's `backups.etcd.weekly` (four in the libvirt sample); `CronJob/backup-object-lock` (`object-lock/`): daily 06:30 UTC, the bucket's Object Lock, on hcloud stage `pre` and `prod` only ("Object Lock", below) |
 | Keys | `backup-store` (the store), `backup-encryption` (crypt), `backup-gateway` (its clients), `customer-backup-gateway` (the customer gateway's clients), all generated |
-| Image | `docker.io/rclone/rclone:1.76.0` by digest, the release file's `backup.rclone`; the Object Lock check `docker.io/curlimages/curl:8.23.0` by digest, `backup.object_lock_check` (`mainbus test` checks both) |
+| Image | `docker.io/rclone/rclone:1.76.1` by digest, the release file's `backup.rclone`; the Object Lock check `docker.io/curlimages/curl:8.24.0` by digest, `backup.object_lock_check` (`mainbus test` checks both) |
 
 ## What it does and does not do
 
@@ -183,13 +183,19 @@ own command (a crypt remote over a local directory, the buckets made with
 | PUT of an object where a directory of that name holds keys | 500 | 400 |
 | A directory after its last key is deleted | removed | removed (unchanged) |
 
+1.76.1 fixes `serve s3` and changes none of these rows by its changelog. With
+the same command, a store written by 1.76.0 reads back unchanged; single and
+multipart uploads, a range, the weekly copy and a missing key (`NoSuchKey`)
+answer as before. By the changelog, an error reading the store is now
+answered as an error, no longer as `NoSuchKey` or `NoSuchBucket`.
+
 What that means for the clients: RKE2 skips size 0 keys when it lists its
 snapshots, and its retention lists under the snapshot name prefix, which
 `daily/` does not match (k3s `pkg/etcd/s3/s3.go`);
 Longhorn and the Barman Cloud plugin list with a delimiter or under their
 own paths, which `rclone mkdir` does not create. The flags the Deployment
 passes (`--vfs-cache-mode off`, both `--multipart-streaming-buffer-*`,
-`--metrics-addr`) are in 1.76.0's help. `--no-cleanup`, now a deprecated
+`--metrics-addr`) are the same in 1.76.1. `--no-cleanup`, now a deprecated
 alias of `--directory-markers`, is not used here. On AWS's S3 (an
 `amazonaws.com` endpoint) the gateway sets `no_check_bucket`: rclone asks
 S3 to create the store bucket before its first write unless told the

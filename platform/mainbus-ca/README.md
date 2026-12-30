@@ -80,8 +80,7 @@ constrained even then: `mainbus up` renews one that is not.
 ### What `mainbus up` does
 
 1. env_secrets: creates the root if there is none and the environment has
-   no nodes (or `mainbus-ca.crt` is the old in-cluster CA's copy, below);
-   otherwise checks that the certificate belongs to the key.
+   no nodes; otherwise checks that the certificate belongs to the key.
 2. `42-mainbus-ca.yml`, after Flux: waits for the namespace `cert-manager`,
    reads the Secret's `tls.crt` and `ca.crt` (never `tls.key`) and checks
    them on the workstation (`mainbus-ca.sh check`). A new intermediate when
@@ -124,28 +123,6 @@ kubectl -n cert-manager get secret mainbus-ca -o jsonpath='{.data.tls\.crt}' | b
 
 "Certificate will expire" means the next `mainbus up` renews it; run one
 before the end date. `mainbus up` does this check itself on every run.
-
-### Migration from the in-cluster root
-
-For an environment whose root cert-manager generated in the cluster
-(Certificate `cert-manager/mainbus-ca`, issuer `mainbus-selfsigned`), once per
-environment:
-
-1. Move the environment to this version. Flux prunes that Certificate and the
-   self-signed issuer; the Secret stays and keeps signing with the old CA.
-   `42-mainbus-ca.yml` refuses to run, changing nothing, while the
-   Certificate exists.
-2. `mainbus up`. The root is created (over `mainbus-ca.crt`, which was only the
-   copy of the old CA that `mainbus trust-ca` wrote), the intermediate written,
-   every certificate re-issued, the pods that read `ca.crt` restarted, and
-   the API server given the new root.
-3. `mainbus trust-ca` on every workstation, and the new root wherever the old
-   CA was copied by hand (`~/.kube/mainbus-ca-<env>.crt`, phones, other
-   browsers).
-
-An environment whose old CA was never copied to `mainbus-ca.crt` is
-refused at step 2 (a missing root key next to existing nodes looks like a
-lost one): run that first `mainbus up` with `-e env_secrets_allow_new_ca=true`.
 
 <!-- <<< Root and intermediate (ADR-0030) <<< -->
 

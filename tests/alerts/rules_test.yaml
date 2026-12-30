@@ -355,7 +355,7 @@ tests:
         alertname: MainBusVPNMetricsMissing
         exp_alerts: []
 
-  # No peer at all in a ready pod (wg0 missing or disabled: wg-portal v2.3.1
+  # No peer at all in a ready pod (wg0 missing or disabled: wg-portal v2.4.0
   # saves the interface as disabled before creating wg0 and reloads it so at
   # every start, deleting its peers; the web port opens all the same). The
   # target answers (up 1), wireguard_peer_up has no series: critical after 15

@@ -35,6 +35,8 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tests"))
+import newest_release  # noqa: E402
 CUSTOMER = ROOT / "platform/backup/customer"
 PLATFORM = ROOT / "platform/backup"
 NAME = "customer-backup-gateway"
@@ -97,7 +99,7 @@ check(all(d["metadata"].get("labels", {}).get("app.kubernetes.io/name") == NAME 
       and dep.get("spec", {}).get("selector", {}).get("matchLabels") == {"app.kubernetes.io/name": NAME},
       f"the pods are labelled {POD_LABELS}, the Deployment selects them by name")
 
-release = yaml.safe_load((ROOT / "releases/v0.2.0.yaml").read_text())
+release = yaml.safe_load(newest_release.PATH.read_text())
 image = release["backup"]["rclone"]["image"]
 check(len(containers) == 1 and not ps.get("initContainers") and c.get("name") == "rclone"
       and c.get("image") == image and "@sha256:" in image,

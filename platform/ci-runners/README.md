@@ -70,7 +70,7 @@ the organisation's runner calls: the spawner skips the organisation, says
 so once in its log ("organisation skipped") and counts it in
 `mainbus_ci_organisations_not_owner`.
 
-Why Owners: Forgejo 15.0.12 lets only an organisation's owners (or a site
+Why Owners: Forgejo 15.0.15 lets only an organisation's owners (or a site
 administrator) list its waiting jobs and register or delete its runners
 (`routers/api/v1/api.go`, `addActionsRoutes` with `reqOrgOwnership`; the
 repository-level routes need the repository's owner). No narrower team

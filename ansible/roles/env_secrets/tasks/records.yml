@@ -7,9 +7,7 @@
 # running cluster; so with existing nodes a missing one stops the run here,
 # before anything is generated. A new environment (no nodes) goes on and
 # gets new ones. The same for the root CA's key (ADR-0030), which every
-# client trusts, except for the copy of the old in-cluster CA that the first
-# mainbus up after the move replaces (vars/main.yml). The age key has its own
-# check (age.yml).
+# client trusts. The age key has its own check (age.yml).
 
 - name: List the environment's libvirt domains
   ansible.builtin.command:
@@ -46,16 +44,6 @@
   register: env_secrets_probe
   changed_when: false
   failed_when: false
-
-# Which CA mainbus-ca.crt is, if any: the root (with its marker OU) or the
-# copy of the old in-cluster CA (vars/main.yml, env_secrets_ca_legacy).
-- name: Read the subject of the environment's CA certificate
-  ansible.builtin.command:
-    argv: [openssl, x509, -noout, -subject, -in, "{{ mainbus_ca_root_crt }}"]
-  register: env_secrets_ca_subject
-  changed_when: false
-  failed_when: false
-  check_mode: false
 
 # Read-only. Not a failure here: the preflight (roles/preflight) reports it
 # with every other problem, and tasks/main.yml stops on it when no

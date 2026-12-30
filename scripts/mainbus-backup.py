@@ -56,8 +56,8 @@ ARCHIVED = re.compile(r"^([0-9A-Fa-f]{24})(\.[0-9A-Fa-f]{8}\.backup)?$")
 # k8s/pkg/apis/longhorn/v1beta2/backup.go: Completed, Error, Unknown, and
 # Deleting is also considered final).
 ENDED = ("Completed", "Error", "Unknown", "Deleting")
-# Longhorn's webhook (1.12.2) denies deleting a Snapshot whose name is longer
-# (platform/longhorn/README.md, "1.12.1 to 1.12.2").
+# Longhorn's webhook up to 1.12.2 denies deleting a Snapshot whose name is
+# longer (longhorn/longhorn#14562, fixed in 1.13.1).
 NAME_MAX = 63
 FORGEJO, VAULTWARDEN = "mainbus-forgejo/forgejo-data", "mainbus-vaultwarden/vaultwarden-data"
 DRY = False

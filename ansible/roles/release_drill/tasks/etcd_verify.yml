@@ -28,12 +28,15 @@
 # Clients that watched before the restore keep serving caches from after
 # the snapshot: the restored etcd's resource versions are older than what
 # they hold. Most controllers fail their watch, exit and come back; these
-# two do not: Longhorn's managers report
+# do not: Longhorn's managers report
 # one node's running engines as stopped, so the CSI plugin refuses to mount
 # ("hasn't been attached yet") and pods stay not Ready, and Traefik
-# answers 503 for every tool from its old EndpointSlices. Deleting their
+# answers 503 for every tool from its old EndpointSlices. Longhorn's global
+# manager is here from its source, not from a drill: every replica fills its
+# caches before it stands for leader, and a standby keeps them
+# (longhorn-manager v1.13.1, app/global.go). Deleting their
 # pods makes them list again (the engines and instance managers keep
-# running); the DaemonSets stay as Flux and RKE2 applied them.
+# running); the workloads stay as Flux and RKE2 applied them.
 - name: Restart the watchers that keep stale caches after a restore
   ansible.builtin.command:
     cmd: >-
@@ -41,7 +44,7 @@
       -l {{ item.selector }} --wait=true --timeout=300s
   loop: "{{ release_drill_etcd_restart_after }}"
   loop_control:
-    label: "{{ item.namespace }}/{{ item.daemonset }}"
+    label: "{{ item.namespace }}/{{ item.workload }}"
   register: release_drill_etcd_restarted
   changed_when: "'deleted' in release_drill_etcd_restarted.stdout"
 
@@ -49,10 +52,10 @@
   ansible.builtin.command:
     cmd: >-
       {{ env_power_kubectl }} -n {{ item.namespace }} rollout status
-      daemonset/{{ item.daemonset }} --timeout=600s
+      {{ item.workload }} --timeout=600s
   loop: "{{ release_drill_etcd_restart_after }}"
   loop_control:
-    label: "{{ item.namespace }}/{{ item.daemonset }}"
+    label: "{{ item.namespace }}/{{ item.workload }}"
   changed_when: false
 
 - name: Wait until the cluster is healthy after the restore

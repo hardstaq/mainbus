@@ -1,4 +1,4 @@
-== authentik 2026.11.0, every blueprint of this checkout (17)
+== authentik 2026.11.1, every blueprint of this checkout (17)
 ok   every blueprint applied (MainBus - Device code among them)
 ok   the provider kubernetes-device has the device code grant alone (['urn:ietf:params:oauth:grant-type:device_code']), kubelogin's kubernetes its two without it (['authorization_code', 'refresh_token'])
 ok   kubernetes-device: its access token (hence ID token) lives 24 hours, a code 10 minutes, no offline_access among its scopes (['email', 'openid', 'profile']); kubelogin keeps its 30-day refresh token
@@ -16,7 +16,7 @@ ok   [dev1, signed in] code 3, the complete URL: no sign-in asked, the flow stop
 ok   [dev1, signed in] code 3: after the click, the ID token of kubernetes-device, no refresh token (GET /device 302 -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: ak-provider-oauth2-device-code-finish)
 ok   [dev1, signed in] code 4, the code typed at /device: no sign-in asked, the flow stops at the consent with the warning, and the token endpoint answers authorization_pending (400 authorization_pending)
 ok   [dev1, signed in] code 4: after the click, the ID token of kubernetes-device, no refresh token (GET /device 302 -> flow mainbus-device-code: ak-provider-oauth2-device-code -> flow mainbus-device-code: xak-flow-redirect -> flow mainbus-cluster-authorization: ak-stage-consent -> flow mainbus-cluster-authorization: ak-provider-oauth2-device-code-finish)
-ok   offline_access asked for on kubernetes-device: an ID token, NO refresh token (scope 'openid profile email', keys ['access_token', 'expires_in', 'id_token', 'scope', 'token_type'])
+ok   offline_access asked for on kubernetes-device: an ID token, NO refresh token (scope 'openid email profile', keys ['access_token', 'expires_in', 'id_token', 'scope', 'token_type'])
 ok   the client kubernetes (kubelogin's) gets no device code (400 invalid_client)
 == A customer's developer, the complete URL
 ok   [dev1] the CLI shows the verification URL, the user code and the complete URL

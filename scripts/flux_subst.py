@@ -1,7 +1,7 @@
 """Flux's postBuild variable substitution, offline: the one helper every
 tool of this repository that substitutes Flux variables uses
 (tests/render/validate.py, tests/render/effective.py, scripts/backup-restore.py,
-scripts/sizing-diff.py, scripts/mainbus_check.py, the sizing filters of
+scripts/mainbus_check.py, the sizing filters of
 ansible/filter_plugins/mainbus_sizing.py; ADR-0044).
 
 kustomize-controller substitutes a resource as text (fluxcd/pkg,

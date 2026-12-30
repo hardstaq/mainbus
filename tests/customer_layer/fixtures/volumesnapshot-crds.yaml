@@ -1,9 +1,10 @@
 # yamllint disable-file
 # (upstream files, vendored byte for byte: their own line lengths and indentation)
 # The VolumeSnapshot CRDs of kubernetes-csi/external-snapshotter v8.7.0: the
-# version RKE2 v1.36.7+rke2r1 installs (its charts/chart_versions.yaml pins
-# rke2-snapshot-controller-crd 5.4.4, appVersion v8.7.0, whose three
-# snapshot.storage.k8s.io files are byte for byte these). Vendored for
+# version RKE2 v1.36.8+rke2r1 installs (its charts/chart_versions.yaml pins
+# rke2-snapshot-controller-crd 5.4.5, appVersion v8.7.0, whose three
+# snapshot.storage.k8s.io files are byte for byte these, and v8.7.1's, the
+# version of its controller image). Vendored for
 # tests/customer_layer/policy_live.py (mainbus
 # test-customer-policy, a throwaway kind cluster), which checks each part
 # against its sha256 below before applying it. Never applied to an

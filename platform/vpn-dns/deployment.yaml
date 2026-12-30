@@ -51,7 +51,7 @@ spec:
       containers:
         - name: coredns
           # yamllint disable-line rule:line-length
-          image: docker.io/rancher/hardened-coredns:v1.14.7-build20261126@sha256:6b0a4e82f24885e5e54364c7c52b0e432b4f03b3e317cc167d2bc50d6b8cbf7a
+          image: docker.io/rancher/hardened-coredns:v1.14.7-build20261208@sha256:1e4133e1abd1d41064324ab023c287e6f859c063df17dd87e1e10b0cf4657770
           args: [-conf, /etc/coredns/Corefile]
           ports:
             - name: dns

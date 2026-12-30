@@ -9,7 +9,7 @@ deployment" and the three checks after it).
 | | |
 |---|---|
 | Code | `rust/src/bin/mainbus-ui.rs` (the program), `rust/src/ui` (pages, cookies, metrics, the command line page), `rust/src/oidc.rs` (sign-in), `rust/src/customer` (customer namespaces: the rules, the files, Forgejo and the Kubernetes API), `rust/src/backups` (the backups pages' library: the Kubernetes API client with the person's token, the read model, the objects, the forms' rules, the YAML), `rust/src/http.rs` (the HTTP server); the crates of ADR-0033 only, pinned by `rust/Cargo.lock` |
-| Image | `git.<domain>/mainbus-operator/mainbus:<version>@<digest>` (with `vpn-leavers`), in the installation's own Forgejo registry; pinned in `releases/v0.2.0.yaml` `mainbus`, pushed by `mainbus up` (ADR-0029) |
+| Image | `git.<domain>/mainbus-operator/mainbus:<version>@<digest>` (with `vpn-leavers`), in the installation's own Forgejo registry; pinned in the release file's `mainbus`, pushed by `mainbus up` (ADR-0029) |
 | Deployed as | plain manifests in this directory: Deployment, Service, Ingress, NetworkPolicy; the certificate in `certificate/`; the PodMonitor in `monitoring/` |
 | Namespace | `mainbus-ui`, Pod Security `restricted` enforced |
 | Address | `https://ui.<domain>` (key `mainbus_ui`, https://docs.hardstaq.com/mainbus/naming.html), Traefik entrypoint from `exposure.mainbus_ui` (default `vpn`) |
@@ -449,9 +449,10 @@ that kind in the namespace has it.
    policy requires of every customer Cluster. The running database is never
    touched. A deleted database's archive has no Cluster to tell its
    PostgreSQL: the new database runs CloudNativePG's default major version,
-   which every database these pages create runs, and the form says that an
-   archive of another major version needs the preview's YAML with that
-   version's `imageName`, applied with kubectl.
+   and the form says that an archive of another major version needs the
+   preview's YAML with that version's `imageName`, applied with kubectl. The
+   default is the one these pages gave a new database at the time: 18 up to
+   MainBus v0.2.0, 19 from v0.2.1 (CloudNativePG 1.30.3).
 
 The objects are ADR-0045's canonical examples E2 to E7 built from the form;
 a Rust test compares the builders with them for the canonical inputs, and
